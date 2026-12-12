@@ -194,6 +194,35 @@ try {
   await restore(target, 'replace', [], 409, { 'X-OmniLink-Workspace': 'different-test-workspace' });
   assert.deepEqual((await target.request(allRoute, 200)).body, merged);
 
+  const subscription = {
+    url: 'https://smoke.invalid/hnrss.org/feed.xml', siteUrl: 'https://smoke.invalid/',
+    title: 'Shared title', autoAiExtract: false, initialSync: false,
+    defaultTags: ['custom'], pollIntervalMinutes: 360,
+  };
+  const createFeed = async url => (await target.request('/api/rss/feeds', 201, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...subscription, url }),
+  })).body.feed;
+  const first = await createFeed(subscription.url);
+  const second = await createFeed('https://smoke.invalid/other/feed.xml');
+  assert.notEqual(first.id, second.id);
+  assert.equal(first.lastFetchedAt, undefined);
+  assert.equal(first.autoAiExtract, false);
+  assert.equal(first.pollIntervalMinutes, 360);
+  assert.deepEqual(first.defaultTags, ['custom']);
+  const rssItem = { isRssFeedItem: true, feedTitle: first.title, feedId: first.id };
+  await restore(target, 'replace', [
+    { ...active, ...rssItem }, { ...archived, ...rssItem, readStatus: 'unread' },
+    { ...extra, ...rssItem, feedId: second.id, readStatus: 'read' },
+  ]);
+  const feeds = (await target.request('/api/rss/feeds', 200)).body.feeds;
+  const counts = id => {
+    const { unreadCount, repoItemsCount } = feeds.find(feed => feed.id === id);
+    return [unreadCount, repoItemsCount];
+  };
+  assert.deepEqual(counts(first.id), [1, 2]);
+  assert.deepEqual(counts(second.id), [0, 1]);
+
   const large = fixture('large-snapshot', false, '2026-01-04T00:00:00.000Z');
   const snapshotLength = 10 * 1024 * 1024 + 1;
   large.readerSnapshot.contentMarkdown = 'x'.repeat(snapshotLength);
@@ -215,6 +244,10 @@ try {
   await writeLegacyLibrary(targetDir, backup.body.links);
   const restarted = await runServer(targetDir);
   assert.deepEqual((await restarted.request(allRoute, 200)).body, emptyLibrary);
+  const savedFeed = (await restarted.request('/api/rss/feeds', 200)).body.feeds.find(feed => feed.id === first.id);
+  assert.equal(savedFeed.autoAiExtract, false);
+  assert.equal(savedFeed.lastFetchedAt, undefined);
+  assert.equal(savedFeed.unreadCount, 0);
   console.log('Library smoke test passed: backup round trip, filters, ETags, invalid restores, merge, HEAD, workspace guard, large snapshot, and restart.');
 } finally {
   await Promise.all(servers.map(server => server.stop()));
