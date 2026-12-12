@@ -88,10 +88,20 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         <h1 className="font-medium text-slate-900 dark:text-ink">Settings</h1>
       </div>
 
-      <div className="flex-1 min-h-0 flex flex-col md:flex-row">
+      <div className="flex-1 min-h-0 flex flex-col lg:flex-row">
+        <label className="shrink-0 lg:hidden border-b border-[var(--card-border)] px-4 py-2">
+          <span className="sr-only">Settings section</span>
+          <select
+            value={active}
+            onChange={(event) => onSelectSection(event.target.value as SettingsSection)}
+            className="w-full rounded-lg border border-[var(--input-border)] bg-surface p-2 text-base"
+          >
+            {sections.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+          </select>
+        </label>
         <nav
           aria-label="Settings sections"
-          className="shrink-0 md:w-56 border-b md:border-b-0 md:border-r border-black/10 dark:border-white/10 p-2 md:p-3 flex md:flex-col gap-0.5 overflow-x-auto"
+          className="hidden lg:flex shrink-0 w-56 border-r border-black/10 dark:border-white/10 p-3 flex-col gap-0.5 overflow-y-auto"
         >
           {sections.map((s) => (
             <button
