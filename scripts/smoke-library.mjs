@@ -194,6 +194,25 @@ try {
   await restore(target, 'replace', [], 409, { 'X-OmniLink-Workspace': 'different-test-workspace' });
   assert.deepEqual((await target.request(allRoute, 200)).body, merged);
 
+  const save = (path, method, body, status = 200) => target.request(path, status, {
+    method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const edited = await save('/api/links/extra', 'PUT', { notes: 'First note' });
+  assert.equal(edited.body.link.notes, 'First note');
+  await save('/api/links/extra', 'PUT', { readStatus: 'invalid' }, 400);
+  const combined = await save('/api/links/merge/extra', 'POST', {
+    mode: 'smart', tags: ['second'], notes: 'Second note', autoAiExtract: false,
+  });
+  assert.deepEqual(combined.body.link.tags, ['smoke', 'second']);
+  assert.match(combined.body.link.notes, /First note[\s\S]*Second note/);
+  const updated = (await target.request(allRoute, 200)).body.links.find(link => link.id === 'extra');
+  assert.equal(updated.notes, combined.body.link.notes);
+  assert.equal(updated.readStatus, 'unread');
+  const deletion = await target.request('/api/links/extra', 200, { method: 'DELETE' });
+  assert.deepEqual(deletion.body, { success: true, id: 'extra' });
+  await target.request('/api/links/extra', 404, { method: 'DELETE' });
+  assert.deepEqual((await target.request(allRoute, 200)).body, backup.body);
+
   const subscription = {
     url: 'https://smoke.invalid/hnrss.org/feed.xml', siteUrl: 'https://smoke.invalid/',
     title: 'Shared title', autoAiExtract: false, initialSync: false,
