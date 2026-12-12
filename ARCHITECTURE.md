@@ -60,4 +60,6 @@ Local mode provides a single `local-default` workspace and binds to loopback by 
 
 Multi-user MCP requires a service token at startup. It checks the token's workspace, scope and validity on each invocation. [server/aiUsage.ts](server/aiUsage.ts) applies workspace AI quotas and records provider attempts for the HTTP and MCP paths that call Gemini.
 
+HTTP and MCP share SQLite quota reservations. [The database](server/db.ts) transfers the initial request reservation to the first provider attempt inside one immediate transaction. Each attempt renews independently every minute, including background embedding work that outlives an HTTP response. Balances ignore holds after five minutes without renewal. The next admission in that workspace marks expired rows released. Old databases use the creation timestamp until a hold is renewed. Completed usage stays charged to the month in which it was recorded.
+
 [server/validators.ts](server/validators.ts) supplies Zod schemas for API request validation. [server/outboundUrlPolicy.ts](server/outboundUrlPolicy.ts) controls outbound URL fetches used for metadata, reader extraction, and RSS. The reader converts extracted article content to Markdown. [src/services/crypto.ts](src/services/crypto.ts) provides client-side passphrase encryption for encrypted exports using PBKDF2 and AES-GCM.

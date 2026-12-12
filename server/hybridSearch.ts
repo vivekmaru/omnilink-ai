@@ -90,28 +90,25 @@ export class HybridSearchEngine {
     }
 
     if (genAi) {
-      let attemptReservationId: string | undefined;
+      const attempt = { model: 'gemini-embedding-001', inputCharacters: text.length };
+      const reservationId = beginAiProviderAttempt(attempt);
+      let vector: number[] | undefined;
       try {
-        attemptReservationId = beginAiProviderAttempt({ model: 'gemini-embedding-001', inputCharacters: text.length });
-        const response = await (genAi as any).models.embedContent({
-          model: 'gemini-embedding-001',
+        type Vector = { values?: number[] };
+        const response: { embeddings?: Vector[]; embedding?: Vector } = await genAi.models.embedContent({
+          model: attempt.model,
           contents: text,
-          config: {
-            outputDimensionality: 768,
-          },
+          config: { outputDimensionality: 768 },
         });
-
-        const embeddingValues =
-          response?.embeddings?.[0]?.values || response?.embedding?.values;
-        if (embeddingValues && Array.isArray(embeddingValues)) {
-          recordAiProviderAttempt({ model: 'gemini-embedding-001', inputCharacters: text.length, status: 'completed', attempt: 1, reservationId: attemptReservationId });
-          return embeddingValues;
-        }
+        const values = response?.embeddings?.[0]?.values ?? response?.embedding?.values;
+        if (Array.isArray(values) && values.length > 0) vector = values;
       } catch (err) {
         if (err instanceof AiQuotaExceededError) throw err;
-        recordAiProviderAttempt({ model: 'gemini-embedding-001', inputCharacters: text.length, status: 'failed', attempt: 1, reservationId: attemptReservationId });
         console.warn('[HybridSearch] Gemini embedding failed, falling back to term hash vector:', err);
+      } finally {
+        recordAiProviderAttempt({ ...attempt, status: vector ? 'completed' : 'failed', attempt: 1, reservationId });
       }
+      if (vector) return vector;
     }
 
     // Fallback deterministic pseudo-vector (384/768-d term frequency hashing) for offline operation

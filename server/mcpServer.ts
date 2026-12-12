@@ -114,9 +114,7 @@ export function createOmniLinkMcpServer(options: OmniLinkMcpServerOptions = {}):
       Number(process.env.OMNILINK_AI_QUOTA_MONTHLY_UNITS),
       Math.max(1, Math.ceil(inputCharacters / 4)),
     );
-    return runWithAiUsagePermit(permit, action).finally(() => {
-      if (permit.reservationId && !permit.reservationReleased) omniDb.releaseAiUsageReservation(permit.reservationId);
-    });
+    return runWithAiUsagePermit(permit, action);
   };
 
   const server = new McpServer({

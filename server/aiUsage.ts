@@ -17,6 +17,7 @@ export interface AiUsagePermit {
   quotaMonthlyUnits?: number;
   reservationId?: string;
   reservationReleased?: boolean;
+  renewals?: Map<string, NodeJS.Timeout>;
 }
 
 export class AiQuotaExceededError extends Error {
@@ -30,6 +31,27 @@ export class AiQuotaExceededError extends Error {
 }
 
 const permits = new AsyncLocalStorage<AiUsagePermit>();
+
+// Each attempt may outlive its HTTP response or finish before a sibling.
+function keepReservationAlive(permit: AiUsagePermit, id: string): void {
+  if (permit.renewals?.has(id)) return;
+  const timer = setInterval(() => {
+    try {
+      if (!permit.db.renewAiUsageReservation(permit.workspaceId, id)) stopRenewal(permit, id);
+    } catch {
+      // A transient SQLite lock can clear before the five-minute lease ends.
+      console.warn('[AI usage] Reservation renewal failed. Retrying in one minute.');
+    }
+  }, 60_000);
+  timer.unref();
+  permit.renewals ??= new Map();
+  permit.renewals.set(id, timer);
+}
+
+function stopRenewal(permit: AiUsagePermit, id: string): void {
+  clearInterval(permit.renewals?.get(id));
+  permit.renewals?.delete(id);
+}
 
 export function createAiAdmissionMiddleware(runtime: RuntimeConfig, db: OmniLinkDB): RequestHandler {
   return (req: Request, res: Response, next: NextFunction) => {
@@ -69,6 +91,7 @@ export function createAiAdmissionMiddleware(runtime: RuntimeConfig, db: OmniLink
         return;
       }
       permit.reservationId = reservationId;
+      keepReservationAlive(permit, reservationId);
       res.once('finish', () => releaseReservation(permit));
       res.once('close', () => releaseReservation(permit));
     }
@@ -80,8 +103,13 @@ export function currentAiUsagePermit(): AiUsagePermit | undefined {
   return permits.getStore();
 }
 
-export function runWithAiUsagePermit<T>(permit: AiUsagePermit, operation: () => Promise<T>): Promise<T> {
-  return permits.run(permit, operation);
+export async function runWithAiUsagePermit<T>(permit: AiUsagePermit, operation: () => Promise<T>): Promise<T> {
+  if (permit.reservationId && !permit.reservationReleased) keepReservationAlive(permit, permit.reservationId);
+  try {
+    return await permits.run(permit, operation);
+  } finally {
+    releaseReservation(permit);
+  }
 }
 
 /** Reserve an individual provider attempt immediately before the API call. */
@@ -90,11 +118,7 @@ export function beginAiProviderAttempt(input: { model: string; inputCharacters: 
   if (!permit || permit.unlimited) return undefined;
   if (!permit.quotaMonthlyUnits || permit.quotaMonthlyUnits <= 0) throw new AiQuotaExceededError();
 
-  if (permit.reservationId && !permit.reservationReleased) {
-    permit.db.releaseAiUsageReservation(permit.reservationId);
-    permit.reservationReleased = true;
-  }
-
+  const parentId = permit.reservationReleased ? undefined : permit.reservationId;
   const reservationId = `reserve_${randomUUID()}`;
   const inputTokens = estimateTokens(input.inputCharacters);
   const reserved = permit.db.tryReserveAiUsage({
@@ -108,8 +132,13 @@ export function beginAiProviderAttempt(input: { model: string; inputCharacters: 
     inputTokens,
     outputTokens: 0,
     weightedUnits: weightedTokens(Math.max(1, inputTokens), input.model),
-  }, permit.quotaMonthlyUnits);
+  }, permit.quotaMonthlyUnits, parentId);
+  if (parentId) {
+    stopRenewal(permit, parentId);
+    permit.reservationReleased = true;
+  }
   if (!reserved) throw new AiQuotaExceededError();
+  keepReservationAlive(permit, reservationId);
   return reservationId;
 }
 
@@ -126,6 +155,7 @@ export function recordAiProviderAttempt(input: {
   const inputTokens = estimateTokens(input.inputCharacters);
   const outputTokens = estimateTokens(input.outputCharacters || 0);
   const reservationId = input.reservationId || (permit.reservationReleased ? undefined : permit.reservationId);
+  if (reservationId) stopRenewal(permit, reservationId);
   permit.db.recordAiUsageReplacingReservation(reservationId, {
     id: `usage_${randomUUID()}`,
     actorId: permit.actorId,
@@ -252,6 +282,7 @@ function weightedTokens(tokens: number, model: string): number {
 
 function releaseReservation(permit: AiUsagePermit): void {
   if (permit.reservationId && !permit.reservationReleased) {
+    stopRenewal(permit, permit.reservationId);
     permit.db.releaseAiUsageReservation(permit.reservationId);
     permit.reservationReleased = true;
   }
