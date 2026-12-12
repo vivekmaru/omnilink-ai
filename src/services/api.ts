@@ -20,20 +20,55 @@ import { checkDuplicateInLinks, normalizeUrl } from '../utils/url';
 
 const STORAGE_KEY = 'omnilink_local_cache_v1';
 const ETAG_KEY = 'omnilink_etag_links_v1';
+const REPOSITORY_CACHE_KEY = 'omnilink_repository_cache_v1';
 const STATS_STORAGE_KEY = 'omnilink_stats_cache_v1';
 const STATS_ETAG_KEY = 'omnilink_etag_stats_v1';
 const PENDING_SYNC_KEY = 'omnilink_pending_sync_v1';
 const CACHE_NAMESPACE_KEY = 'omnilink_cache_workspace_v1';
-const CACHE_KEYS = [STORAGE_KEY, ETAG_KEY, STATS_STORAGE_KEY, STATS_ETAG_KEY, PENDING_SYNC_KEY] as const;
+const LEGACY_CACHE_KEYS = [STORAGE_KEY, ETAG_KEY, STATS_STORAGE_KEY, STATS_ETAG_KEY, PENDING_SYNC_KEY] as const;
+const CACHE_KEYS = [...LEGACY_CACHE_KEYS, REPOSITORY_CACHE_KEY] as const;
 
 export const AUTHENTICATION_REQUIRED_EVENT = 'omnilink:authentication-required';
 
 interface WorkspaceCacheKeys {
   links: string | null;
   linksEtag: string | null;
+  repository: string | null;
   stats: string | null;
   statsEtag: string | null;
   pendingSync: string | null;
+}
+
+interface LinksResult {
+  links: LinkItem[];
+  total: number;
+  isOffline?: boolean;
+  notModified?: boolean;
+}
+
+interface RepositorySnapshot {
+  links: LinkItem[];
+  total: number;
+  etag?: string;
+}
+
+// Old offline saves used this text before an explicit draft marker existed.
+const offlineSummary = 'Saved locally while the server is unreachable. This item is not synchronized automatically.';
+export function isLocalDraft(link: LinkItem): boolean {
+  return link?.id?.startsWith('local-') &&
+    ('localDraft' in link ? link.localDraft === true : link.summary?.tldr === offlineSummary);
+}
+
+// A restored server row can have a legacy offline ID and summary.
+function markServerBookmark(link: LinkItem): void {
+  if (isLocalDraft(link)) Object.assign(link, { localDraft: false });
+}
+
+export interface ImportLinksResult {
+  success: true;
+  count: number;
+  skipped: number;
+  total: number;
 }
 
 /**
@@ -74,6 +109,26 @@ export class ApiService {
   private static serviceToken: string | null = null;
   private static workspaceNamespace: string | null = null;
   private static workspaceGeneration = 0;
+  private static repositoryRequest = 0;
+  private static libraryRevision = 0;
+  private static readonly pendingWrites = new Set<string>();
+
+  static isWritingBookmark(id: string): boolean {
+    return this.pendingWrites.has(`${this.workspaceGeneration}:${id}`);
+  }
+
+  private static async withWrite<T>(ids: string[], perform: () => Promise<T>): Promise<T> {
+    const keys = ids.map(id => `${this.workspaceGeneration}:${id}`);
+    if (keys.some(key => this.pendingWrites.has(key))) {
+      throw new Error('A change is already in progress for this bookmark. Try again when it finishes.');
+    }
+    keys.forEach(key => this.pendingWrites.add(key));
+    try {
+      return await perform();
+    } finally {
+      keys.forEach(key => this.pendingWrites.delete(key));
+    }
+  }
 
   /**
    * Select the authenticated workspace before rendering repository UI. All
@@ -113,6 +168,16 @@ export class ApiService {
 
   static getWorkspaceNamespace(): string | null {
     return this.workspaceNamespace;
+  }
+
+  static getWorkspaceGeneration(): number {
+    return this.workspaceGeneration;
+  }
+
+  static assertWorkspace(generation: number): void {
+    if (generation !== this.workspaceGeneration) {
+      throw new Error('The workspace changed while the operation was in progress.');
+    }
   }
 
   /**
@@ -155,6 +220,7 @@ export class ApiService {
     return {
       links: this.namespacedKey(STORAGE_KEY),
       linksEtag: this.namespacedKey(ETAG_KEY),
+      repository: this.namespacedKey(REPOSITORY_CACHE_KEY),
       stats: this.namespacedKey(STATS_STORAGE_KEY),
       statsEtag: this.namespacedKey(STATS_ETAG_KEY),
       pendingSync: this.namespacedKey(PENDING_SYNC_KEY),
@@ -165,18 +231,95 @@ export class ApiService {
     if (!key) return [];
     try {
       const raw = localStorage.getItem(key);
-      return raw ? JSON.parse(raw) : [];
+      const links = raw ? JSON.parse(raw) : null;
+      return Array.isArray(links) ? links : [];
     } catch {
       return [];
     }
   }
 
-  private static writeLinksToKey(key: string | null, links: LinkItem[]): void {
+  private static readRepository(key: string | null): RepositorySnapshot | null {
+    if (!key) return null;
+    try {
+      const raw = localStorage.getItem(key);
+      const snapshot = raw ? JSON.parse(raw) : null;
+      if (!Array.isArray(snapshot?.links) || snapshot.total !== snapshot.links.length) return null;
+      if (snapshot.etag) snapshot.links.forEach(markServerBookmark);
+      return snapshot;
+    } catch {
+      return null;
+    }
+  }
+
+  private static writeRepository(key: string | null, snapshot: RepositorySnapshot): boolean {
+    if (!key) return false;
+    try {
+      // Store the validator and its payload together so a storage failure cannot
+      // attach a current ETag to an older payload.
+      localStorage.setItem(key, JSON.stringify(snapshot));
+    } catch {
+      // Keep searchable metadata if full reader snapshots exceed browser quota.
+      // Never associate this reduced copy with a complete response validator.
+      const links = snapshot.links.map(({ readerSnapshot, ...metadata }) => metadata);
+      try {
+        localStorage.setItem(key, JSON.stringify({ links, total: links.length }));
+      } catch {
+        // Drop server rows before sacrificing the only copy of a device draft.
+        const drafts = snapshot.links.filter(isLocalDraft);
+        if (drafts.length) {
+          try {
+            localStorage.setItem(key, JSON.stringify({ links: drafts, total: drafts.length }));
+            return true;
+          } catch {
+            // setItem is atomic. Keep previously saved drafts if storage is full.
+            console.warn('Browser storage cannot hold the device drafts.');
+            return false;
+          }
+        }
+        if (!this.readRepository(key)?.links.some(isLocalDraft)) this.removeCacheKey(key);
+        console.warn('Browser storage cannot hold the workspace listing.');
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static removeCacheKey(key: string | null): void {
     if (!key) return;
     try {
+      localStorage.removeItem(key);
+    } catch {
+      // Storage is best effort.
+    }
+  }
+
+  private static readOfflineLinks(keys: WorkspaceCacheKeys): LinkItem[] {
+    return this.readRepository(keys.repository)?.links ?? this.readLinksFromKey(keys.links);
+  }
+
+  private static writeOfflineLinks(keys: WorkspaceCacheKeys, links: LinkItem[]): void {
+    const saved = this.storeChangedLinks(keys, links);
+    if (!saved) throw new Error('Could not save this draft on this device. Check browser storage and try again.');
+    this.libraryRevision += 1;
+    this.repositoryRequest += 1;
+  }
+
+  private static storeChangedLinks(keys: WorkspaceCacheKeys, links: LinkItem[]): boolean {
+    if (this.readRepository(keys.repository)) {
+      return this.writeRepository(keys.repository, { links, total: links.length });
+    }
+    this.removeCacheKey(keys.linksEtag);
+    return this.writeLinksToKey(keys.links, links);
+  }
+
+  private static writeLinksToKey(key: string | null, links: LinkItem[]): boolean {
+    if (!key) return false;
+    try {
       localStorage.setItem(key, JSON.stringify(links));
+      return true;
     } catch (e) {
       console.warn('LocalStorage save failed:', e);
+      return false;
     }
   }
 
@@ -207,7 +350,7 @@ export class ApiService {
   }
 
   private static migrateLegacyLocalCache(workspaceId: string): void {
-    for (const base of CACHE_KEYS) {
+    for (const base of LEGACY_CACHE_KEYS) {
       const legacyValue = localStorage.getItem(base);
       const target = this.namespacedKey(base, workspaceId);
       if (legacyValue !== null && target && localStorage.getItem(target) === null) {
@@ -247,7 +390,9 @@ export class ApiService {
    * Authorization header only.
    */
   private static async request(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+    const generation = this.workspaceGeneration;
     const headers = new Headers(init.headers);
+    if (this.workspaceNamespace) headers.set('X-OmniLink-Workspace', this.workspaceNamespace);
     if (this.serviceToken && !headers.has('Authorization')) {
       headers.set('Authorization', `Bearer ${this.serviceToken}`);
     }
@@ -257,7 +402,14 @@ export class ApiService {
       headers,
       credentials: init.credentials ?? 'same-origin',
     });
+    this.assertWorkspace(generation);
 
+    if (res.status === 409 && (await res.clone().json().catch(() => null))?.code === 'WORKSPACE_CHANGED') {
+      this.assertWorkspace(generation);
+      this.clearWorkspaceNamespace();
+      this.notifyAuthenticationRequired();
+      throw new ApiHttpError(409, 'The signed-in workspace changed. Reload before continuing.');
+    }
     if (res.status === 401) {
       this.clearWorkspaceNamespace();
       this.notifyAuthenticationRequired();
@@ -275,11 +427,11 @@ export class ApiService {
 
   // Load from local storage cache
   static getLocalCache(): LinkItem[] {
-    return this.readLinksFromKey(this.currentCacheKeys().links);
+    return this.readOfflineLinks(this.currentCacheKeys());
   }
 
   static setLocalCache(links: LinkItem[]): void {
-    this.writeLinksToKey(this.currentCacheKeys().links, links);
+    this.writeOfflineLinks(this.currentCacheKeys(), links);
   }
 
   // Load from local stats cache
@@ -291,8 +443,67 @@ export class ApiService {
     this.writeStatsToKey(this.currentCacheKeys().stats, stats);
   }
 
-  // Fetch all links with filter queries & ETag / 304 Not Modified optimization
-  static async fetchLinks(filters?: Partial<FilterState>): Promise<{ links: LinkItem[]; total: number; isOffline?: boolean; notModified?: boolean }> {
+  static async fetchAllLinks(
+    { fresh = false, cacheResult = true }: { fresh?: boolean; cacheResult?: boolean } = {},
+  ): Promise<LinksResult> {
+    const cacheKeys = this.currentCacheKeys();
+    const generation = this.workspaceGeneration;
+    const requestId = cacheResult ? ++this.repositoryRequest : null;
+    const revision = this.libraryRevision;
+    const cached = fresh ? null : this.readRepository(cacheKeys.repository);
+
+    try {
+      const url = '/api/links?isArchived=all';
+      const headers = cached?.etag ? { 'If-None-Match': cached.etag } : undefined;
+      let res = await this.request(url, { headers, cache: 'no-store' });
+      this.assertWorkspace(generation);
+      if (revision !== this.libraryRevision) throw new Error('Library changed during refresh.');
+      if (res.status === 304) {
+        const current = this.readRepository(cacheKeys.repository);
+        if (cached?.etag && typeof cached.etag === 'string' && current?.etag === cached.etag) {
+          return { links: current.links, total: current.total, notModified: true };
+        }
+        res = await this.request(url, { cache: 'no-store' });
+      }
+      if (!res.ok) throw new ApiHttpError(res.status, `Could not load the workspace links (HTTP ${res.status}).`);
+      const data = await res.json();
+      this.assertWorkspace(generation);
+      if (revision !== this.libraryRevision) throw new Error('Library changed during refresh.');
+      if (!Array.isArray(data?.links) || data.total !== data.links.length) {
+        throw new Error('The server returned an incomplete workspace link list.');
+      }
+      const { links, total }: RepositorySnapshot = data;
+      // A feed sync refreshes the server list. Keep unsent drafts on this
+      // device, outside verified exports and any server ETag.
+      if (cacheResult) {
+        links.forEach(markServerBookmark);
+        const current = this.readRepository(cacheKeys.repository);
+        const previous = current?.links ?? this.readLinksFromKey(cacheKeys.links);
+        const drafts = previous.filter(isLocalDraft);
+        if (drafts.length) {
+          const ids = new Set(links.map(link => link.id));
+          const retained = drafts.filter(draft => !ids.has(draft.id));
+          if (retained.length) {
+            const combined = [...retained, ...links];
+            const snapshot = { links: combined, total: combined.length };
+            if (requestId === this.repositoryRequest) this.writeRepository(cacheKeys.repository, snapshot);
+            return snapshot;
+          }
+        }
+      }
+      if (requestId === this.repositoryRequest) {
+        this.writeRepository(cacheKeys.repository, { links, total, etag: res.headers.get('etag') ?? undefined });
+      }
+      return { links, total };
+    } catch (err) {
+      if (revision !== this.libraryRevision || fresh || generation !== this.workspaceGeneration || this.isAuthenticationError(err)) throw err;
+      const links = this.readOfflineLinks(cacheKeys);
+      return { links, total: links.length, isOffline: true };
+    }
+  }
+
+  // Fetch links using the API's active-only default with optional filters.
+  static async fetchLinks(filters?: Partial<FilterState>): Promise<LinksResult> {
     const isDefaultFetch =
       !filters ||
       (!filters.searchQuery &&
@@ -301,7 +512,8 @@ export class ApiService {
         (!filters.tag || filters.tag === 'all') &&
         (!filters.readStatus || filters.readStatus === 'all') &&
         !filters.onlyFavorites &&
-        !filters.includeArchived);
+        !filters.includeArchived &&
+        !filters.sortBy);
 
     const params = new URLSearchParams();
     if (filters?.searchQuery) params.append('q', filters.searchQuery);
@@ -335,7 +547,7 @@ export class ApiService {
 
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
-      if (cacheGeneration !== this.workspaceGeneration) return { links: data.links, total: data.total };
+      if (cacheGeneration !== this.workspaceGeneration) return { links: [], total: 0 };
       
       const newEtag = res.headers.get('etag');
       if (newEtag && isDefaultFetch) {
@@ -346,12 +558,13 @@ export class ApiService {
 
       // Update local offline cache
       if (isDefaultFetch) {
+        data.links.forEach(markServerBookmark);
         this.writeLinksToKey(cacheKeys.links, data.links);
       }
       return { links: data.links, total: data.total };
     } catch (err) {
-      if (cacheGeneration !== this.workspaceGeneration) return { links: [], total: 0 };
       if (this.isAuthenticationError(err)) throw err;
+      if (cacheGeneration !== this.workspaceGeneration) return { links: [], total: 0 };
       console.warn('Server fetch failed, falling back to local cache:', err);
       let local = this.readLinksFromKey(cacheKeys.links);
       
@@ -421,6 +634,11 @@ export class ApiService {
         throw new ApiHttpError(res.status, err.error || `Failed to add link (HTTP ${res.status})`);
       }
       const data = await res.json();
+      this.assertWorkspace(cacheGeneration);
+      if (!data?.link?.id || typeof data.link.url !== 'string') {
+        throw new ApiHttpError(res.status, 'The server did not confirm the new bookmark.');
+      }
+      this.recordConfirmedWrite(data.link.id, data.link);
       return data.link;
     } catch (err) {
       if (cacheGeneration !== this.workspaceGeneration) throw err;
@@ -433,7 +651,8 @@ export class ApiService {
       // explicitly offline browser state.
       if (this.isOnline()) throw err;
       // Offline fallback: create item locally
-      const localItem: LinkItem = {
+      const localItem: LinkItem & { localDraft: true } = {
+        localDraft: true,
         id: 'local-' + Date.now(),
         url: payload.url,
         title: payload.title || payload.url,
@@ -441,7 +660,7 @@ export class ApiService {
         category: payload.category || 'Dev & Tech',
         tags: payload.tags || ['offline-queued'],
         summary: {
-          tldr: 'Saved locally while the server is unreachable. This item is not synchronized automatically.',
+          tldr: offlineSummary,
           keyTakeaways: ['Offline bookmark; save again when the server is available'],
         },
         isFavorite: false,
@@ -451,37 +670,69 @@ export class ApiService {
         updatedAt: new Date().toISOString(),
         notes: payload.notes || '',
       };
-      const cache = this.readLinksFromKey(cacheKeys.links);
-      this.writeLinksToKey(cacheKeys.links, [localItem, ...cache]);
+      const cache = this.readOfflineLinks(cacheKeys);
+      this.writeOfflineLinks(cacheKeys, [localItem, ...cache]);
       return localItem;
     }
   }
 
-  // Update existing link
-  static async updateLink(id: string, updates: Partial<LinkItem>): Promise<LinkItem> {
-    const cacheKeys = this.currentCacheKeys();
-    const cacheGeneration = this.workspaceGeneration;
-    try {
-      const res = await this.request(`/api/links/${id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updates),
-      });
-      if (!res.ok) throw new Error('Update failed');
-      const data = await res.json();
-      return data.link;
-    } catch (err) {
-      if (cacheGeneration !== this.workspaceGeneration) throw err;
-      if (this.isAuthenticationError(err)) throw err;
-      const cache = this.readLinksFromKey(cacheKeys.links);
-      const idx = cache.findIndex(l => l.id === id);
-      if (idx !== -1) {
-        cache[idx] = { ...cache[idx], ...updates, updatedAt: new Date().toISOString() };
-        this.writeLinksToKey(cacheKeys.links, cache);
-        return cache[idx];
-      }
-      throw err;
+  private static findDraft(id: string): LinkItem | undefined {
+    if (!id.startsWith('local-')) return undefined;
+    return this.getLocalCache().find(link => link.id === id && isLocalDraft(link));
+  }
+
+  private static saveDraft(draft: LinkItem, updates: Partial<LinkItem>): LinkItem {
+    const changed = { ...draft, ...updates, id: draft.id, localDraft: true, updatedAt: new Date().toISOString() };
+    this.writeOfflineLinks(this.currentCacheKeys(), this.getLocalCache().map(link => link.id === draft.id ? changed : link));
+    return changed;
+  }
+
+  private static recordConfirmedWrite(id: string, updated?: LinkItem): void {
+    this.libraryRevision += 1;
+    const keys = this.currentCacheKeys();
+    const cached = this.readOfflineLinks(keys);
+    const index = cached.findIndex(link => link.id === id);
+    if (index === -1 && !updated) return;
+    if (index === -1 && updated) cached.unshift(updated);
+    else if (updated) cached[index] = updated;
+    else cached.splice(index, 1);
+    // The server has committed. Failure to refresh the optional browser copy
+    // must not cause a second submission of the same write.
+    if (!this.storeChangedLinks(keys, cached)) {
+      // An older active-only cache must not resurrect the pre-edit server row.
+      const legacy = this.readLinksFromKey(keys.links);
+      this.removeCacheKey(keys.linksEtag);
+      if (!legacy.some(isLocalDraft)) this.removeCacheKey(keys.links);
+      else this.writeLinksToKey(keys.links, legacy.filter(isLocalDraft));
     }
+  }
+
+  private static async writeBookmark(id: string, method: 'PUT' | 'POST', body: object): Promise<LinkItem> {
+    const generation = this.workspaceGeneration;
+    const path = method === 'PUT' ? '/api/links/' : '/api/links/merge/';
+    const res = await this.request(path + encodeURIComponent(id), {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => null);
+    this.assertWorkspace(generation);
+    if (!res.ok) throw new ApiHttpError(res.status, data?.error || `Could not save bookmark (HTTP ${res.status}).`);
+    const link = data?.link;
+    if (link?.id !== id || typeof link.url !== 'string' || typeof link.title !== 'string' ||
+        typeof link.category !== 'string' || !Array.isArray(link.tags) || typeof link.summary?.tldr !== 'string' ||
+        typeof link.isFavorite !== 'boolean' || typeof link.isArchived !== 'boolean' ||
+        !['unread', 'reading', 'read'].includes(link.readStatus)) {
+      throw new Error('The server did not confirm the bookmark change. Reload to verify it.');
+    }
+    markServerBookmark(link);
+    this.recordConfirmedWrite(id, link);
+    return link;
+  }
+
+  static async updateLink(id: string, updates: Partial<LinkItem>): Promise<LinkItem> {
+    const draft = this.findDraft(id);
+    return draft ? this.saveDraft(draft, updates) : this.withWrite([id], () => this.writeBookmark(id, 'PUT', updates));
   }
 
   // Check duplicate link in background (offline cache + server validation)
@@ -529,94 +780,87 @@ export class ApiService {
       autoAiExtract?: boolean;
     }
   ): Promise<LinkItem> {
-    const cacheKeys = this.currentCacheKeys();
-    const cacheGeneration = this.workspaceGeneration;
-    try {
-      const res = await this.request(`/api/links/merge/${id}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.error || 'Failed to merge link');
-      }
-      const data = await res.json();
-      return data.link;
-    } catch (err) {
-      if (cacheGeneration !== this.workspaceGeneration) throw err;
-      if (this.isAuthenticationError(err)) throw err;
-      // Offline fallback: perform local merge
-      const cache = this.readLinksFromKey(cacheKeys.links);
-      const idx = cache.findIndex((l) => l.id === id);
-      if (idx !== -1) {
-        const existing = cache[idx];
-        let mergedTitle = payload.title || existing.title;
-        let mergedCategory = payload.category || existing.category;
-        let mergedTags = payload.tags
-          ? Array.from(new Set([...existing.tags, ...payload.tags]))
-          : existing.tags;
-        let mergedNotes = existing.notes || '';
-
-        if (payload.mode === 'overwrite') {
-          if (payload.title) mergedTitle = payload.title;
-          if (payload.category) mergedCategory = payload.category;
-          if (payload.tags) mergedTags = payload.tags;
-          if (payload.notes !== undefined) mergedNotes = payload.notes;
-        } else if (payload.notes && payload.notes.trim()) {
-          const dateStr = new Date().toLocaleDateString('en-US', {
-            month: 'short',
-            day: 'numeric',
-            year: 'numeric',
-          });
-          mergedNotes = mergedNotes
-            ? `${mergedNotes}\n\n[Merged Update • ${dateStr}]:\n${payload.notes.trim()}`
-            : payload.notes.trim();
-        }
-
-        const mergedItem: LinkItem = {
-          ...existing,
-          title: mergedTitle,
-          category: mergedCategory,
-          tags: mergedTags,
-          notes: mergedNotes,
-          updatedAt: new Date().toISOString(),
-        };
-
-        cache[idx] = mergedItem;
-        this.writeLinksToKey(cacheKeys.links, cache);
-        return mergedItem;
-      }
-      throw err;
+    const draft = this.findDraft(id);
+    if (!draft) {
+      return this.withWrite([id], () => this.writeBookmark(id, 'POST', {
+        ...payload,
+        mode: payload.mode === 'overwrite' ? 'overwrite' : 'smart',
+      }));
     }
+
+    const overwrite = payload.mode === 'overwrite';
+    const tags = overwrite ? payload.tags ?? draft.tags : [...new Set([...draft.tags, ...(payload.tags ?? [])])];
+    let notes = draft.notes || '';
+    if (overwrite) {
+      notes = payload.notes ?? notes;
+    } else if (payload.notes?.trim() && !notes.includes(payload.notes.trim())) {
+      const date = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+      notes = notes ? `${notes}\n\n[Merged Update • ${date}]:\n${payload.notes.trim()}` : payload.notes.trim();
+    }
+    return this.saveDraft(draft, {
+      title: payload.title || draft.title,
+      category: payload.category || draft.category,
+      tags,
+      notes,
+    });
   }
 
-  // Delete link
   static async deleteLink(id: string): Promise<boolean> {
-    const cacheKeys = this.currentCacheKeys();
-    const cacheGeneration = this.workspaceGeneration;
-    try {
-      const res = await this.request(`/api/links/${id}`, { method: 'DELETE' });
-      if (!res.ok) throw new Error('Delete failed');
-      return true;
-    } catch (err) {
-      if (cacheGeneration !== this.workspaceGeneration) throw err;
-      if (this.isAuthenticationError(err)) throw err;
-      const cache = this.readLinksFromKey(cacheKeys.links).filter(l => l.id !== id);
-      this.writeLinksToKey(cacheKeys.links, cache);
+    if (this.findDraft(id)) {
+      this.writeOfflineLinks(this.currentCacheKeys(), this.getLocalCache().filter(link => link.id !== id));
       return true;
     }
+    return this.withWrite([id], async () => {
+      const generation = this.workspaceGeneration;
+      const res = await this.request(`/api/links/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const data = await res.json().catch(() => null);
+      this.assertWorkspace(generation);
+      if (!res.ok) throw new ApiHttpError(res.status, data?.error || `Could not delete bookmark (HTTP ${res.status}).`);
+      if (data?.success !== true || data.id !== id) {
+        throw new Error('The server did not confirm the deletion. Reload to verify it.');
+      }
+      this.recordConfirmedWrite(id);
+      return true;
+    });
   }
 
   // Batch operations
-  static async batchAction(ids: string[], action: string, value?: any): Promise<boolean> {
+  static async batchAction(ids: string[], action: string, value?: unknown): Promise<boolean> {
+    return this.withWrite(ids, () => this.applyBatch(ids, action, value));
+  }
+
+  private static async applyBatch(ids: string[], action: string, value: unknown): Promise<boolean> {
     try {
-      const res = await this.request('/api/links/batch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ids, action, value }),
-      });
-      return res.ok;
+      const keys = this.currentCacheKeys();
+      const selected = new Set(ids);
+      const drafts = new Set(ids.some(id => id.startsWith('local-'))
+        ? this.readOfflineLinks(keys).filter(link => selected.has(link.id) && isLocalDraft(link)).map(link => link.id)
+        : []);
+      const remote = ids.filter(id => !drafts.has(id));
+      if (remote.length || !drafts.size) {
+        const res = await this.request('/api/links/batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ids: remote, action, value }),
+        });
+        if (!res.ok) return false;
+        this.libraryRevision += 1;
+      }
+      if (drafts.size) {
+        const updated = this.readOfflineLinks(keys).filter(link => {
+          if (!drafts.has(link.id) || !isLocalDraft(link)) return true;
+          if (action === 'delete') return false;
+          if (action === 'markRead' || action === 'markUnread') link.readStatus = action === 'markRead' ? 'read' : 'unread';
+          else if (action === 'archive' || action === 'unarchive') link.isArchived = action === 'archive';
+          else if (action === 'setCategory' && value) link.category = String(value);
+          else if (action === 'addTag' && value) link.tags = [...new Set([...link.tags, String(value).trim().toLowerCase()])];
+          else throw new Error('Unsupported draft action');
+          link.updatedAt = new Date().toISOString();
+          return true;
+        });
+        this.writeOfflineLinks(keys, updated);
+      }
+      return true;
     } catch (err) {
       if (this.isAuthenticationError(err)) throw err;
       return false;
@@ -758,14 +1002,48 @@ export class ApiService {
     }
   }
 
-  // Import links to repository
-  static async importLinks(links: LinkItem[], mode: 'merge' | 'replace'): Promise<boolean> {
+  private static async requestImport(links: LinkItem[], mode: 'merge' | 'replace'): Promise<Response> {
+    const generation = this.workspaceGeneration;
     const res = await this.request('/api/import', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ links, mode }),
     });
-    return res.ok;
+    this.assertWorkspace(generation);
+    if (res.ok) {
+      // A committed import supersedes snapshots and GETs started before it.
+      const cacheKeys = this.currentCacheKeys();
+      this.repositoryRequest += 1;
+      const snapshot = this.readRepository(cacheKeys.repository);
+      if (snapshot?.etag) {
+        this.writeRepository(cacheKeys.repository, { links: snapshot.links, total: snapshot.total });
+      }
+      this.removeCacheKey(cacheKeys.linksEtag);
+      this.removeCacheKey(cacheKeys.statsEtag);
+    }
+    return res;
+  }
+
+  // Keep the boolean form for callers that only check the HTTP outcome.
+  static async importLinks(links: LinkItem[], mode: 'merge' | 'replace'): Promise<boolean> {
+    return (await this.requestImport(links, mode)).ok;
+  }
+
+  static async importLinksWithResult(links: LinkItem[], mode: 'merge' | 'replace'): Promise<ImportLinksResult> {
+    const generation = this.workspaceGeneration;
+    const res = await this.requestImport(links, mode);
+    const result = await res.json().catch(() => null);
+    this.assertWorkspace(generation);
+    if (!res.ok) {
+      const message = typeof result?.error === 'string' ? result.error : `Import failed (HTTP ${res.status}).`;
+      throw new ApiHttpError(res.status, message);
+    }
+    if (result?.success !== true || ![result.count, result.skipped, result.total].every(
+      (value) => Number.isSafeInteger(value) && value >= 0,
+    )) {
+      throw new Error('The server did not confirm the restore counts. Check the repository before retrying.');
+    }
+    return result;
   }
 
   // =====================================
@@ -812,7 +1090,7 @@ export class ApiService {
 
   // Update feed settings
   static async updateRssFeed(id: string, updates: Partial<RssFeed>): Promise<RssFeed> {
-    const res = await this.request(`/api/rss/feeds/${id}`, {
+    const res = await this.request(`/api/rss/feeds/${encodeURIComponent(id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(updates),
@@ -827,7 +1105,7 @@ export class ApiService {
 
   // Delete feed subscription
   static async deleteRssFeed(id: string, deleteAssociatedLinks = false): Promise<boolean> {
-    const res = await this.request(`/api/rss/feeds/${id}?deleteAssociatedLinks=${deleteAssociatedLinks}`, {
+    const res = await this.request(`/api/rss/feeds/${encodeURIComponent(id)}?deleteAssociatedLinks=${deleteAssociatedLinks}`, {
       method: 'DELETE',
     });
     return res.ok;
@@ -849,7 +1127,7 @@ export class ApiService {
 
   // Sync single feed
   static async syncRssFeed(id: string): Promise<RssSyncResult> {
-    const res = await this.request(`/api/rss/feeds/${id}/sync`, {
+    const res = await this.request(`/api/rss/feeds/${encodeURIComponent(id)}/sync`, {
       method: 'POST',
     });
     if (!res.ok) {
@@ -950,7 +1228,7 @@ export class ApiService {
 
   // Get or extract offline reader mode article snapshot
   static async getReaderSnapshot(linkId: string): Promise<ReaderSnapshot> {
-    const res = await this.request(`/api/links/${linkId}/reader`);
+    const res = await this.request(`/api/links/${encodeURIComponent(linkId)}/reader`);
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || 'Failed to fetch article content');
@@ -961,7 +1239,7 @@ export class ApiService {
 
   // Force capture fresh offline reader snapshot
   static async captureReaderSnapshot(linkId: string): Promise<ReaderSnapshot> {
-    const res = await this.request(`/api/links/${linkId}/reader/snapshot`, {
+    const res = await this.request(`/api/links/${encodeURIComponent(linkId)}/reader/snapshot`, {
       method: 'POST',
     });
     if (!res.ok) {

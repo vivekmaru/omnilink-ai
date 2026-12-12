@@ -21,156 +21,144 @@ interface BackupModalProps {
   onClose: () => void;
   /** 'page' renders inline in the Settings page instead of as a pop-up. */
   variant?: 'modal' | 'page';
-  links: LinkItem[];
-  onLinksRestored: (restoredLinks: LinkItem[]) => void;
+  onRestore: (links: LinkItem[], generation: number) => Promise<{ message: string; refreshed: boolean }>;
+}
+
+function downloadBackup(content: string, filename: string, type: string): void {
+  const url = URL.createObjectURL(new Blob([content], { type }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
+}
+
+function formatMarkdownDigest(links: LinkItem[]): string {
+  let md = `# OmniLink AI - Knowledge Repository Digest\nExported: ${new Date().toLocaleString()}\nTotal Bookmarks: ${links.length}\n\n---\n\n`;
+  for (const link of links) {
+    md += `### [${link.title}](${link.url})\n`;
+    md += `- **Platform:** ${link.platform}\n`;
+    md += `- **Category:** ${link.category}\n`;
+    md += `- **Tags:** ${link.tags.map((t) => `#${t}`).join(' ')}\n`;
+    md += `- **Status:** ${link.readStatus}\n\n`;
+
+    if (link.summary?.tldr) {
+      md += `> **TL;DR:** ${link.summary.tldr}\n\n`;
+    }
+    if (link.summary?.keyTakeaways?.length) {
+      md += `**Takeaways:**\n`;
+      link.summary.keyTakeaways.forEach((takeaway) => (md += `- ${takeaway}\n`));
+      md += '\n';
+    }
+    if (link.notes) {
+      md += `**Notes:** ${link.notes}\n\n`;
+    }
+    md += `---\n\n`;
+  }
+  return md;
 }
 
 export const BackupModal: React.FC<BackupModalProps> = ({
   isOpen,
   onClose,
-  links,
-  onLinksRestored,
+  onRestore,
   variant = 'modal',
 }) => {
   const [passphrase, setPassphrase] = useState('');
   const [confirmPassphrase, setConfirmPassphrase] = useState('');
-  const [encrypting, setEncrypting] = useState(false);
   const [decryptPassphrase, setDecryptPassphrase] = useState('');
-  const [decrypting, setDecrypting] = useState(false);
+  const [operation, setOperation] = useState<'exporting' | 'restoring' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  const [warning, setWarning] = useState<string | null>(null);
 
   if (!isOpen) return null;
   const isPage = variant === 'page';
 
-  // Handle AES-GCM Encrypted Export
-  const handleExportEncrypted = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!passphrase || passphrase.length < 6) {
+  const handleExport = async (format: 'encrypted' | 'json' | 'markdown') => {
+    if (operation) return;
+    setError(null);
+    setSuccess(null);
+    setWarning(null);
+    if (format === 'encrypted' && passphrase.length < 6) {
       setError('Passphrase must be at least 6 characters long.');
       return;
     }
-    if (passphrase !== confirmPassphrase) {
+    if (format === 'encrypted' && passphrase !== confirmPassphrase) {
       setError('Passphrases do not match.');
       return;
     }
 
-    setEncrypting(true);
-    setError(null);
+    const generation = ApiService.getWorkspaceGeneration();
+    setOperation('exporting');
     try {
-      const encryptedData = await encryptBackup(links, passphrase);
-      const jsonStr = JSON.stringify(encryptedData, null, 2);
-      const blob = new Blob([jsonStr], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `omnilink-encrypted-vault-${new Date().toISOString().slice(0, 10)}.enc`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-
-      setSuccess(`Successfully exported ${links.length} links with AES-256-GCM encryption!`);
-      setPassphrase('');
-      setConfirmPassphrase('');
-    } catch (err: any) {
-      setError(err.message || 'Encryption failed');
+      const { links } = await ApiService.fetchAllLinks({ fresh: true, cacheResult: false });
+      const date = new Date().toISOString().slice(0, 10);
+      let content: string;
+      let filename: string;
+      if (format === 'encrypted') {
+        content = JSON.stringify(await encryptBackup(links, passphrase), null, 2);
+        filename = `omnilink-encrypted-vault-${date}.enc`;
+      } else if (format === 'json') {
+        content = JSON.stringify(links, null, 2);
+        filename = `omnilink-backup-${date}.json`;
+      } else {
+        content = formatMarkdownDigest(links);
+        filename = `omnilink-knowledge-digest-${date}.md`;
+      }
+      ApiService.assertWorkspace(generation);
+      downloadBackup(content, filename, format === 'markdown' ? 'text/markdown' : 'application/json');
+      setSuccess(`Exported ${links.length} ${links.length === 1 ? 'link' : 'links'}.`);
+      if (format !== 'markdown' && new Blob([JSON.stringify({ links, mode: 'merge' })]).size > 50 * 1024 * 1024) {
+        setWarning('This backup exceeds the 50 MiB restore limit. Keep the file and split the decrypted links into smaller JSON arrays before importing.');
+      }
+      if (format === 'encrypted') {
+        setPassphrase('');
+        setConfirmPassphrase('');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not download the workspace backup.');
     } finally {
-      setEncrypting(false);
+      setOperation(null);
     }
   };
 
-  // Handle Restore from Encrypted or Plain JSON File
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
+    e.target.value = '';
+    if (!file || operation) return;
 
+    const generation = ApiService.getWorkspaceGeneration();
+    setOperation('restoring');
     setError(null);
     setSuccess(null);
+    setWarning(null);
 
-    const reader = new FileReader();
-    reader.onload = async (event) => {
-      try {
-        const content = event.target?.result as string;
-        const parsed = JSON.parse(content);
-
-        // Check if it's an encrypted backup
-        if (parsed.ciphertext && parsed.iv && parsed.salt) {
-          if (!decryptPassphrase) {
-            setError('Please enter your decrypt passphrase above, then upload the file.');
-            return;
-          }
-          setDecrypting(true);
-          const decryptedLinks = await decryptBackup(parsed, decryptPassphrase);
-          await ApiService.importLinks(decryptedLinks, 'merge');
-          onLinksRestored(decryptedLinks);
-          setSuccess(`Decrypted and restored ${decryptedLinks.length} links into your repository!`);
-        } else if (Array.isArray(parsed) || Array.isArray(parsed.links)) {
-          // Plain JSON
-          const linksToImport = Array.isArray(parsed) ? parsed : parsed.links;
-          await ApiService.importLinks(linksToImport, 'merge');
-          onLinksRestored(linksToImport);
-          setSuccess(`Imported ${linksToImport.length} links successfully!`);
-        } else {
-          throw new Error('Unrecognized backup format.');
-        }
-      } catch (err: any) {
-        setError(err.message || 'Failed to parse or decrypt backup file.');
-      } finally {
-        setDecrypting(false);
+    try {
+      const parsed = JSON.parse(await file.text());
+      let links: LinkItem[];
+      if (parsed?.ciphertext && parsed.iv && parsed.salt) {
+        if (!decryptPassphrase) throw new Error('Enter the backup passphrase and choose the file again.');
+        links = await decryptBackup(parsed, decryptPassphrase);
+      } else if (Array.isArray(parsed) || Array.isArray(parsed?.links)) {
+        links = Array.isArray(parsed) ? parsed : parsed.links;
+      } else {
+        throw new Error('Unrecognized backup format.');
       }
-    };
-    reader.readAsText(file);
-  };
-
-  // Export Plain JSON
-  const handleExportPlainJson = () => {
-    const jsonStr = JSON.stringify(links, null, 2);
-    const blob = new Blob([jsonStr], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `omnilink-backup-${new Date().toISOString().slice(0, 10)}.json`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  };
-
-  // Export Markdown Digest
-  const handleExportMarkdown = () => {
-    let md = `# OmniLink AI - Knowledge Repository Digest\nExported: ${new Date().toLocaleString()}\nTotal Bookmarks: ${links.length}\n\n---\n\n`;
-
-    for (const link of links) {
-      md += `### [${link.title}](${link.url})\n`;
-      md += `- **Platform:** ${link.platform}\n`;
-      md += `- **Category:** ${link.category}\n`;
-      md += `- **Tags:** ${link.tags.map((t) => `#${t}`).join(' ')}\n`;
-      md += `- **Status:** ${link.readStatus}\n\n`;
-
-      if (link.summary?.tldr) {
-        md += `> **TL;DR:** ${link.summary.tldr}\n\n`;
-      }
-      if (link.summary?.keyTakeaways?.length) {
-        md += `**Takeaways:**\n`;
-        link.summary.keyTakeaways.forEach((k) => (md += `- ${k}\n`));
-        md += '\n';
-      }
-      if (link.notes) {
-        md += `**Notes:** ${link.notes}\n\n`;
-      }
-      md += `---\n\n`;
+      const result = await onRestore(links, generation);
+      if (result.refreshed) setSuccess(result.message);
+      else setWarning(`${result.message} The links could not refresh. Reload to see the restored links.`);
+      setDecryptPassphrase('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not restore the backup.');
+    } finally {
+      setOperation(null);
     }
-
-    const blob = new Blob([md], { type: 'text/markdown' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `omnilink-knowledge-digest-${new Date().toISOString().slice(0, 10)}.md`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
   };
 
   return (
@@ -219,15 +207,21 @@ export const BackupModal: React.FC<BackupModalProps> = ({
 
         {/* Status Alerts */}
         {error && (
-          <div className="mx-6 mt-4 p-3 bg-rose-500/10 border border-rose-500/20 rounded-xl text-rose-600 dark:text-rose-400 text-xs flex items-center gap-2">
+          <div role="alert" className="mx-6 mt-4 p-3 bg-rose-500/10 border border-rose-500/20 rounded-xl text-rose-600 dark:text-rose-400 text-xs flex items-center gap-2">
             <AlertCircle className="w-4 h-4 shrink-0" />
             <span>{error}</span>
           </div>
         )}
         {success && (
-          <div className="mx-6 mt-4 p-3 bg-emerald-500/10 border border-emerald-500/20 rounded-xl text-emerald-600 dark:text-emerald-400 text-xs flex items-center gap-2">
+          <div role="status" className="mx-6 mt-4 p-3 bg-emerald-500/10 border border-emerald-500/20 rounded-xl text-emerald-600 dark:text-emerald-400 text-xs flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 shrink-0" />
             <span>{success}</span>
+          </div>
+        )}
+        {warning && (
+          <div role="status" className="mx-6 mt-4 p-3 bg-amber-500/10 border border-amber-500/20 rounded-xl text-amber-800 dark:text-amber-400 text-xs flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{warning}</span>
           </div>
         )}
 
@@ -245,7 +239,10 @@ export const BackupModal: React.FC<BackupModalProps> = ({
               Your links are encrypted with a passphrase you choose (AES-256). Keep it safe: without it the backup can't be restored.
             </p>
 
-            <form onSubmit={handleExportEncrypted} className="space-y-3">
+            <form onSubmit={(event) => {
+              event.preventDefault();
+              void handleExport('encrypted');
+            }} className="space-y-3">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <input
                   type="password"
@@ -267,11 +264,11 @@ export const BackupModal: React.FC<BackupModalProps> = ({
 
               <button
                 type="submit"
-                disabled={encrypting}
+                disabled={operation !== null}
                 className="flex items-center justify-center gap-2 w-full py-2.5 bg-accent hover:bg-accent-hover text-on-accent text-xs font-semibold rounded-xl shadow-xs transition-all disabled:opacity-50 active:scale-[0.99]"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>{encrypting ? 'Encrypting…' : `Download backup (${links.length} ${links.length === 1 ? 'link' : 'links'})`}</span>
+                <span>{operation === 'exporting' ? 'Preparing download…' : 'Download encrypted backup'}</span>
               </button>
             </form>
           </div>
@@ -296,11 +293,12 @@ export const BackupModal: React.FC<BackupModalProps> = ({
 
               <label className="flex items-center justify-center gap-2 w-full py-2.5 bg-black/5 dark:bg-white/5 hover:bg-black/10 dark:hover:bg-white/10 text-slate-800 dark:text-slate-200 rounded-xl text-xs font-semibold cursor-pointer transition-colors border border-black/10 dark:border-white/10">
                 <Upload className="w-3.5 h-3.5" />
-                <span>Choose a .enc or .json backup file</span>
+                <span>{operation === 'restoring' ? 'Restoring…' : 'Choose a .enc or .json backup file'}</span>
                 <input
                   type="file"
                   accept=".json,.enc"
                   onChange={handleFileUpload}
+                  disabled={operation !== null}
                   className="hidden"
                 />
               </label>
@@ -314,14 +312,16 @@ export const BackupModal: React.FC<BackupModalProps> = ({
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <button
-                onClick={handleExportPlainJson}
+                onClick={() => void handleExport('json')}
+                disabled={operation !== null}
                 className="flex items-center justify-center gap-2 p-3.5 rounded-xl bg-white dark:bg-surface border border-black/10 dark:border-white/10 hover:border-accent text-xs font-semibold text-slate-800 dark:text-slate-200 transition-all shadow-2xs"
               >
                 <FileJson className="w-4 h-4 text-accent" />
                 <span>Export Standard JSON</span>
               </button>
               <button
-                onClick={handleExportMarkdown}
+                onClick={() => void handleExport('markdown')}
+                disabled={operation !== null}
                 className="flex items-center justify-center gap-2 p-3.5 rounded-xl bg-white dark:bg-surface border border-black/10 dark:border-white/10 hover:border-accent text-xs font-semibold text-slate-800 dark:text-slate-200 transition-all shadow-2xs"
               >
                 <FileText className="w-4 h-4 text-amber-500" />

@@ -13,7 +13,7 @@ import {
   runWithAiUsagePermit,
 } from '../server/aiUsage';
 import type { RuntimeConfig } from '../server/runtimeConfig';
-import type { RequestContext } from '../server/securityBoundary';
+import { classifyEndpointPolicy, type RequestContext } from '../server/securityBoundary';
 import { HybridSearchEngine } from '../server/hybridSearch';
 import { getPersistedOrchestratorStats } from '../server/orchestratorStats';
 import { ModelOrchestrator } from '../server/modelOrchestrator';
@@ -35,7 +35,7 @@ const context: RequestContext = {
 };
 
 describe('AI quota admission and accounting', () => {
-  it('denies exhausted requests before the provider path runs', () => {
+  it.each(['/api/ai/ask', '/API/SHARE/QUICK/'])('denies exhausted requests to %s before the provider path runs', (path) => {
     const db = database();
     db.ensureWorkspace('workspace-1');
     db.recordAiUsage({
@@ -43,7 +43,11 @@ describe('AI quota admission and accounting', () => {
       inputTokens: 10, outputTokens: 0, weightedUnits: 10, status: 'completed',
     });
     const runtime = { mode: 'multi-user', quotaMonthlyUnits: 10 } as RuntimeConfig;
-    const request: any = { path: '/api/ai/ask', method: 'POST', body: { question: 'hello' }, endpointPolicy: 'ai:execute', securityContext: context, serviceTokenScopes: ['ai:execute'], get: () => undefined };
+    const request: any = {
+      path, method: 'POST', body: {}, securityContext: context,
+      serviceTokenScopes: ['repository:write', 'ai:execute'], get: () => undefined,
+    };
+    request.endpointPolicy = classifyEndpointPolicy(request);
     const response: any = { statusCode: 200, status(code: number) { this.statusCode = code; return this; }, json() { return this; } };
     const providerPath = vi.fn();
     createAiAdmissionMiddleware(runtime, db)(request, response, providerPath);
@@ -51,14 +55,24 @@ describe('AI quota admission and accounting', () => {
     expect(providerPath).not.toHaveBeenCalled();
   });
 
-  it('requires ai:execute in addition to a compound repository-write scope', () => {
+  it.each([
+    ['POST', '/api/links'],
+    ['POST', '/API/LINKS/'],
+    ['PUT', '/API/LINKS/123/'],
+    ['POST', '/API/SHARE/QUICK/'],
+    ['POST', '/API/RSS/FEEDS/'],
+    ['POST', '/API/RSS/FEEDS/123/SYNC/'],
+    ['POST', '/API/RSS/OPML/IMPORT/'],
+    ['POST', '/API/AI/EMBEDDINGS/REINDEX/'],
+  ])('requires ai:execute in addition to the repository scope for %s %s', (method, path) => {
     const db = database();
     db.ensureWorkspace('workspace-1');
     const runtime = { mode: 'multi-user', quotaMonthlyUnits: 1000 } as RuntimeConfig;
     const request: any = {
-      path: '/api/links', method: 'POST', body: { url: 'https://example.test' }, endpointPolicy: 'repository:write',
-      securityContext: context, serviceTokenScopes: ['repository:write'], get: () => undefined,
+      path, method, body: { url: 'https://example.test' },
+      securityContext: context, serviceTokenScopes: ['repository:write', 'repository:admin'], get: () => undefined,
     };
+    request.endpointPolicy = classifyEndpointPolicy(request);
     const response: any = { statusCode: 200, status(code: number) { this.statusCode = code; return this; }, json() { return this; } };
     const next = vi.fn();
     createAiAdmissionMiddleware(runtime, db)(request, response, next);

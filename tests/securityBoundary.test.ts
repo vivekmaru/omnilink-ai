@@ -23,20 +23,34 @@ describe('security boundary', () => {
     expect(req.securityContext?.authMethod).toBe('local');
   });
 
-  it('classifies read, write, destructive, admin, and AI policies', () => {
-    expect(classifyEndpointPolicy(request('/api/links'))).toBe('repository:read');
-    expect(classifyEndpointPolicy(request('/api/links', 'POST'))).toBe('repository:write');
-    expect(classifyEndpointPolicy(request('/api/links/123', 'DELETE'))).toBe('repository:delete');
-    expect(classifyEndpointPolicy(request('/api/ai/ask', 'POST'))).toBe('ai:execute');
-    expect(classifyEndpointPolicy(request('/api/ai/embeddings/reindex', 'POST'))).toBe('repository:admin');
-    expect(classifyEndpointPolicy(request('/api/links/suggest-tags', 'POST'))).toBe('ai:execute');
-    expect(classifyEndpointPolicy(request('/api/links/check-duplicate', 'POST'))).toBe('repository:read');
-    expect(classifyEndpointPolicy(request('/api/rss/discover', 'POST'))).toBe('repository:read');
-    expect(classifyEndpointPolicy(request('/api/rss/feeds', 'POST'))).toBe('repository:write');
-    expect(classifyEndpointPolicy(request('/api/rss/feeds/1/sync', 'POST'))).toBe('repository:admin');
-    expect(classifyEndpointPolicy(request('/api/import', 'POST'))).toBe('repository:admin');
-    expect(classifyEndpointPolicy(request('/api/links/batch', 'POST'))).toBe('repository:admin');
-    expect(classifyEndpointPolicy(request('/api/links/merge/1', 'POST'))).toBe('repository:admin');
+  it.each([
+    ['GET', '/api/links', 'repository:read'],
+    ['POST', '/api/links', 'repository:write'],
+    ['DELETE', '/api/links/123', 'repository:delete'],
+    ['POST', '/api/ai/ask', 'ai:execute'],
+    ['POST', '/api/ai/embeddings/reindex', 'repository:admin'],
+    ['POST', '/api/links/suggest-tags', 'ai:execute'],
+    ['POST', '/api/links/check-duplicate', 'repository:read'],
+    ['POST', '/api/rss/discover', 'repository:read'],
+    ['POST', '/api/rss/feeds', 'repository:write'],
+    ['HEAD', '/api/rss/feeds', 'repository:read'],
+    ['POST', '/api/rss/feeds/1/sync', 'repository:admin'],
+    ['POST', '/api/import', 'repository:admin'],
+    ['POST', '/api/links/batch', 'repository:admin'],
+    ['POST', '/api/links/merge/1', 'repository:admin'],
+    ['POST', '/api/share/quick', 'repository:write'],
+    ['GET', '/api/share/quick', 'repository:write'],
+    ['HEAD', '/api/share/quick', 'repository:write'],
+    ['POST', '/auth/logout', 'repository:read'],
+    ['GET', '/auth/session', 'repository:read'],
+    ['GET', '/api/auth/session', 'repository:read'],
+    ['POST', '/api/auth/tokens', 'repository:admin'],
+    ['GET', '/health', 'health:read'],
+    ['GET', '/api/health', 'health:read'],
+  ])('classifies %s %s and its Express path variants as %s', (method, path, expected) => {
+    for (const variant of [path, path.toUpperCase(), `${path}/`, `${path.toUpperCase()}/`]) {
+      expect(classifyEndpointPolicy(request(variant, method))).toBe(expected);
+    }
   });
 
   it('attaches an endpoint policy for middleware consumers', () => {

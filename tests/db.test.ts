@@ -26,11 +26,16 @@ function makeLink(id: string, url = `https://example.test/${id}`): LinkItem {
   };
 }
 
-function openTempDb(): OmniLinkDB {
+function createTempDb(): { db: OmniLinkDB; dir: string; filename: string } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnilink-db-'));
-  const db = new OmniLinkDB(path.join(dir, 'test.db'));
+  const filename = path.join(dir, 'test.db');
+  const db = new OmniLinkDB(filename);
   handles.push({ db, dir });
-  return db;
+  return { db, dir, filename };
+}
+
+function openTempDb(): OmniLinkDB {
+  return createTempDb().db;
 }
 
 afterEach(() => {
@@ -40,7 +45,207 @@ afterEach(() => {
   }
 });
 
+describe('RSS counts', () => {
+  it('scopes counts to the active workspace and excludes archived links from unread', () => {
+    const db = openTempDb();
+    db.ensureWorkspace('neighbor');
+    const feed = { feedId: 'shared-id', feedTitle: 'News', isRssFeedItem: true };
+    db.insertLink({ ...makeLink('active'), ...feed });
+    db.insertLink({ ...makeLink('archived'), ...feed, isArchived: true });
+    db.insertLink({ ...makeLink('neighbor'), ...feed }, 'neighbor');
+    db.insertLink(makeLink('unrelated'));
+    expect(db.getFeedCounts(LOCAL_WORKSPACE_ID)).toEqual(new Map([
+      ['shared-id', { repoItemsCount: 2, unreadCount: 1 }],
+    ]));
+    expect(db.getFeedCounts('neighbor').get('shared-id')).toEqual({ repoItemsCount: 1, unreadCount: 1 });
+  });
+});
+
+describe('workspace library restore', () => {
+  it('merges new URLs without reassigning existing links or losing colliding entries', () => {
+    const db = openTempDb();
+    db.ensureWorkspace('workspace-a');
+    db.ensureWorkspace('workspace-b');
+    db.insertLink(makeLink('existing'), 'workspace-a');
+    db.insertLink(makeLink('neighbor'), 'workspace-b');
+
+    const links = [
+      makeLink('overwritten', 'https://example.test/existing'),
+      makeLink('existing', 'https://example.test/new'),
+      makeLink('duplicate', 'https://example.test/new'),
+      makeLink('neighbor'),
+      makeLink('preserved'),
+      makeLink('preserved', 'https://example.test/another'),
+    ];
+    expect(db.importLinks(links, 'merge', 'workspace-a')).toEqual({ count: 4, skipped: 2, total: 5 });
+    expect(db.getLinkById('existing', 'workspace-a')?.title).toBe('Link existing');
+    expect(db.getLinkByUrl('https://example.test/new', 'workspace-a')?.id).not.toBe('existing');
+    expect(db.getLinkByUrl('https://example.test/neighbor', 'workspace-a')?.id).not.toBe('neighbor');
+    expect(db.getLinkById('neighbor', 'workspace-b')?.url).toBe('https://example.test/neighbor');
+    expect(db.getLinkByUrl('https://example.test/preserved', 'workspace-a')?.id).toBe('preserved');
+    expect(db.getLinkByUrl('https://example.test/another', 'workspace-a')?.id).not.toBe('preserved');
+    expect(db.importLinks(links, 'merge', 'workspace-a')).toEqual({ count: 0, skipped: 6, total: 5 });
+  });
+
+  it('replaces links and updates FTS and embeddings only in the target workspace', () => {
+    const db = openTempDb();
+    db.ensureWorkspace('workspace-a');
+    db.ensureWorkspace('workspace-b');
+    db.insertLink(makeLink('original'), 'workspace-a');
+    db.storeEmbedding('original', [1, 0], 'test-model', 'A', 'workspace-a');
+    db.insertLink(makeLink('neighbor'), 'workspace-b');
+    db.storeEmbedding('neighbor', [0, 1], 'test-model', 'B', 'workspace-b');
+
+    const restored = { ...makeLink('restored'), id: 'original', aiScore: 0 };
+    expect(db.importLinks([restored], 'replace', 'workspace-a')).toEqual({ count: 1, skipped: 0, total: 1 });
+    expect(db.getLinkById('original', 'workspace-a')).toMatchObject(restored);
+    expect(db.searchFts('Restored', 10, 'workspace-a').map((entry) => entry.id)).toEqual(['original']);
+    expect(db.searchFts('Original', 10, 'workspace-a')).toEqual([]);
+    expect(db.getEmbedding('original', 'workspace-a')).toBeNull();
+    expect(db.getUnindexedLinkIds('workspace-a')).toEqual(['original']);
+    expect(db.getEmbedding('neighbor', 'workspace-b')?.textChunk).toBe('B');
+    expect(db.searchFts('Neighbor', 10, 'workspace-b').map((entry) => entry.id)).toEqual(['neighbor']);
+  });
+
+  it('skips a late embedding result when replacement reuses the ID for a different URL', () => {
+    const db = openTempDb();
+    const original = db.insertLink(makeLink('original'));
+    const restored = { ...makeLink('restored'), id: original.id };
+    db.importLinks([restored], 'replace', LOCAL_WORKSPACE_ID);
+
+    db.storeEmbedding(restored.id, [0, 1], 'test-model', 'Restored', LOCAL_WORKSPACE_ID, restored.url);
+    db.storeEmbedding(original.id, [1, 0], 'test-model', 'Original', LOCAL_WORKSPACE_ID, original.url);
+
+    expect(db.getEmbedding(restored.id)?.textChunk).toBe('Restored');
+  });
+
+  it('skips a late reader snapshot when replacement reuses the ID for a different URL', () => {
+    const db = openTempDb();
+    const original = db.insertLink(makeLink('original'));
+    const restored = { ...makeLink('restored'), id: original.id };
+    db.importLinks([restored], 'replace', LOCAL_WORKSPACE_ID);
+    const readerSnapshot = {
+      title: 'Article',
+      contentMarkdown: 'Article text',
+      readingTimeMinutes: 1,
+      wordCount: 2,
+      extractedAt: original.createdAt,
+    };
+
+    expect(db.updateLink(original.id, { readerSnapshot }, LOCAL_WORKSPACE_ID, original.url)).toBeNull();
+    expect(db.getLinkById(restored.id)?.readerSnapshot).toBeUndefined();
+    expect(db.updateLink(restored.id, { readerSnapshot }, LOCAL_WORKSPACE_ID, restored.url)?.readerSnapshot)
+      .toEqual(readerSnapshot);
+  });
+
+  it('rolls back link deletions, FTS changes, and embedding cascades on an insert failure', () => {
+    const { db, filename } = createTempDb();
+    db.insertLink(makeLink('original'));
+    db.storeEmbedding('original', [1, 0], 'test-model', 'Original');
+
+    const connection = new Database(filename);
+    try {
+      connection.exec(`
+        CREATE TRIGGER require_test_title BEFORE INSERT ON links WHEN new.title = 'Fail restore' BEGIN
+          SELECT RAISE(ABORT, 'Test insert rejected');
+        END;
+      `);
+    } finally {
+      connection.close();
+    }
+
+    const restored = makeLink('restored');
+    expect(() => db.importLinks([restored, { ...makeLink('invalid'), title: 'Fail restore' }], 'replace', LOCAL_WORKSPACE_ID))
+      .toThrow('Test insert rejected');
+    expect(db.getAllLinks().map((link) => link.id)).toEqual(['original']);
+    expect(db.searchFts('Original').map((entry) => entry.id)).toEqual(['original']);
+    expect(db.searchFts('Restored')).toEqual([]);
+    expect(db.getEmbedding('original')?.textChunk).toBe('Original');
+  });
+
+  it('rejects duplicate URLs in a replacement and preserves the existing library', () => {
+    const db = openTempDb();
+    db.insertLink(makeLink('original'));
+    const restored = makeLink('restored');
+    expect(() => db.importLinks([restored, makeLink('duplicate', restored.url)], 'replace', LOCAL_WORKSPACE_ID))
+      .toThrow('duplicate URLs');
+    expect(db.getAllLinks().map((link) => link.id)).toEqual(['original']);
+  });
+});
+
+describe('one-time local library bootstrap', () => {
+  it('continues to respect an empty legacy backup after reopening SQLite', () => {
+    const { db, dir, filename } = createTempDb();
+    const legacyFile = path.join(dir, 'repository.json');
+    fs.writeFileSync(legacyFile, '[]');
+    db.migrateIfNeeded([makeLink('seed')]);
+    expect(db.count()).toBe(0);
+    db.close();
+    fs.writeFileSync(legacyFile, JSON.stringify([makeLink('legacy')]));
+
+    const reopened = new OmniLinkDB(filename);
+    handles.push({ db: reopened, dir });
+    reopened.migrateIfNeeded([makeLink('seed')]);
+    expect(reopened.count()).toBe(0);
+  });
+
+  it('records an existing local database as initialized before the last link is deleted', () => {
+    const { db, dir, filename } = createTempDb();
+    db.insertLink(makeLink('existing'));
+    fs.writeFileSync(path.join(dir, 'repository.json'), JSON.stringify([makeLink('legacy')]));
+    db.migrateIfNeeded([makeLink('seed')]);
+    expect(db.getAllLinks().map((link) => link.id)).toEqual(['existing']);
+    db.deleteLink('existing');
+    db.close();
+
+    const reopened = new OmniLinkDB(filename);
+    handles.push({ db: reopened, dir });
+    reopened.migrateIfNeeded([makeLink('seed')]);
+    expect(reopened.count()).toBe(0);
+  });
+
+  it('seeds a fresh SQLite database once when there is no legacy backup', () => {
+    const db = openTempDb();
+    db.migrateIfNeeded([makeLink('seed')]);
+    expect(db.getAllLinks().map((link) => link.id)).toEqual(['seed']);
+    expect(db.importLinks([], 'replace', LOCAL_WORKSPACE_ID)).toEqual({ count: 0, skipped: 0, total: 0 });
+    db.migrateIfNeeded([makeLink('seed')]);
+    expect(db.count()).toBe(0);
+  });
+
+  it('surfaces corrupt legacy data and migrates it once the file is repaired', () => {
+    const { db, dir } = createTempDb();
+    const legacyFile = path.join(dir, 'repository.json');
+    fs.writeFileSync(legacyFile, '[');
+    expect(() => db.migrateIfNeeded([makeLink('seed')])).toThrow('Invalid repository.json');
+    fs.writeFileSync(legacyFile, JSON.stringify([makeLink('legacy'), {}]));
+    expect(() => db.migrateIfNeeded([makeLink('seed')])).toThrow('Invalid repository.json');
+    expect(db.count()).toBe(0);
+
+    fs.writeFileSync(legacyFile, JSON.stringify([makeLink('legacy')]));
+    db.migrateIfNeeded([makeLink('seed')]);
+    expect(db.getAllLinks().map((link) => link.id)).toEqual(['legacy']);
+  });
+});
+
 describe('tenant-scoped SQLite persistence', () => {
+  it('changes the database version for both local writes and writes from another connection', () => {
+    const { db, dir, filename } = createTempDb();
+    const other = new OmniLinkDB(filename);
+    handles.push({ db: other, dir });
+
+    const initialVersion = db.getChangeVersion();
+    expect(db.getChangeVersion()).toBe(initialVersion);
+    db.insertLink(makeLink('local-write'));
+    const localVersion = db.getChangeVersion();
+    expect(localVersion).not.toBe(initialVersion);
+    expect(db.getChangeVersion()).toBe(localVersion);
+
+    other.insertLink(makeLink('external-write'));
+    expect(db.getChangeVersion()).not.toBe(localVersion);
+    expect(db.count()).toBe(2);
+  });
+
   it('isolates links, embeddings, search, and stats by workspace', () => {
     const db = openTempDb();
     db.ensureWorkspace('workspace-a', 'Workspace A');

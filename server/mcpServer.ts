@@ -11,7 +11,7 @@ import { AiQuotaExceededError, beginAiProviderAttempt, createServiceAiPermit, re
 import type { RequestContext } from './securityBoundary.js';
 import { loadRuntimeConfig } from './runtimeConfig.js';
 
-dotenv.config();
+dotenv.config({ quiet: true });
 
 const GEMINI_HTTP_TIMEOUT_MS = 30_000;
 
@@ -257,7 +257,7 @@ export function createOmniLinkMcpServer(options: OmniLinkMcpServerOptions = {}):
       }
       ReadabilityService.extractFromUrl(newLink.url).then((snapshot) => {
         if (snapshot) {
-          omniDb.updateLink(newLink.id, { readerSnapshot: snapshot }, workspaceId);
+          omniDb.updateLink(newLink.id, { readerSnapshot: snapshot }, workspaceId, newLink.url);
         }
       }).catch(() => {});
 
@@ -324,7 +324,7 @@ ${snap.contentMarkdown || snap.excerpt || 'No snapshot content available.'}`,
       }
 
       if (link) {
-        omniDb.updateLink(link.id, { readerSnapshot: liveSnapshot }, workspaceId);
+        omniDb.updateLink(link.id, { readerSnapshot: liveSnapshot }, workspaceId, targetUrl);
       }
 
       return {

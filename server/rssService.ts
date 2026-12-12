@@ -1,3 +1,4 @@
+import { DATA_DIR } from './dataDirectory';
 import fs from 'fs';
 import path from 'path';
 import { GoogleGenAI, Type } from '@google/genai';
@@ -11,12 +12,7 @@ import { OutboundUrlPolicyError, assertResponseMediaType, readResponseText, read
 type StoredRssFeed = RssFeed & { workspaceId: string };
 
 // Storage paths
-const DATA_DIR = path.join(process.cwd(), 'data');
 const RSS_FEEDS_FILE = path.join(DATA_DIR, 'rss_feeds.json');
-
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-}
 
 // Initial Curated Subscriptions Seed
 export const CURATED_DEV_FEEDS: Array<Omit<RssFeed, 'id' | 'createdAt' | 'updatedAt' | 'totalFetchedCount'>> = [
@@ -360,14 +356,12 @@ export function parseFeedXml(xmlContent: string, feedUrl: string): {
     }
   }
 
-  // Derive siteUrl from feedUrl if missing
-  if (!siteUrl) {
-    try {
-      const parsed = new URL(feedUrl);
-      siteUrl = `${parsed.protocol}//${parsed.host}`;
-    } catch {
-      siteUrl = feedUrl;
-    }
+  // A channel may link to a relative homepage such as /blog.
+  try {
+    const homepage = new URL(siteUrl || '/', feedUrl);
+    siteUrl = ['https:', 'http:'].includes(homepage.protocol) ? homepage.href : feedUrl;
+  } catch {
+    siteUrl = feedUrl;
   }
 
   if (!feedTitle) {
@@ -403,13 +397,7 @@ export class RssFeedManager {
         const raw = fs.readFileSync(RSS_FEEDS_FILE, 'utf-8');
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
-          this.feeds = parsed.map((f) => {
-            const scoped = { ...f, workspaceId: f.workspaceId || LOCAL_WORKSPACE_ID };
-            if (f.url && f.url.includes('hnrss.org') && f.autoAiExtract === false) {
-              return { ...scoped, autoAiExtract: true };
-            }
-            return scoped;
-          });
+          this.feeds = parsed.map((f) => ({ ...f, workspaceId: f.workspaceId || LOCAL_WORKSPACE_ID }));
           this.initialized = true;
           return this.feeds;
         }
@@ -887,20 +875,28 @@ Guidelines:
 
   // Sync All Enabled Feeds
   static async syncAllEnabledFeeds(
-    existingLinks: LinkItem[],
+    existingLinks: LinkItem[] | (() => LinkItem[]),
     genAiClient?: GoogleGenAI | null,
     workspaceId: string = LOCAL_WORKSPACE_ID,
+    scheduledAt?: number,
   ): Promise<{
     processedCount: number;
     newLinks: LinkItem[];
     errors: string[];
   }> {
-    const feeds = this.loadFeeds().filter((f) => f.enabled && f.workspaceId === workspaceId);
+    const feeds = this.loadFeeds().filter((feed) => {
+      if (!feed.enabled || feed.workspaceId !== workspaceId) return false;
+      // Explicit sync requests always run. The background timer checks due feeds only.
+      if (scheduledAt === undefined) return true;
+      const last = Date.parse(feed.lastFetchedAt || feed.createdAt);
+      return !Number.isFinite(last) || scheduledAt - last >= (feed.pollIntervalMinutes || 30) * 60_000;
+    });
     const allNewLinks: LinkItem[] = [];
     const errors: string[] = [];
+    if (!feeds.length) return { processedCount: 0, newLinks: [], errors };
 
     // Current working links list to prevent duplicate insertion across multiple feeds
-    let currentLinks = [...existingLinks];
+    const currentLinks = typeof existingLinks === 'function' ? existingLinks() : [...existingLinks];
 
     for (const feed of feeds) {
       try {

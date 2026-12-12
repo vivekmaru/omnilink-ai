@@ -43,10 +43,11 @@ async function startServer(env: Record<string, string> = {}) {
   app.use(...stack.middleware, stack.router);
   app.get('/api/links', (req, res) => res.json({ workspace: req.securityContext?.workspace.id }));
 
-  const call = (pathname: string, init: { method?: string; body?: unknown; cookie?: string; origin?: string | null } = {}) => {
+  const call = (pathname: string, init: { method?: string; body?: unknown; cookie?: string; origin?: string | null; workspace?: string } = {}) => {
     const headers: Record<string, string> = { Accept: 'application/json' };
     if (init.body !== undefined) headers['Content-Type'] = 'application/json';
     if (init.cookie) headers.Cookie = init.cookie;
+    if (init.workspace) headers['X-OmniLink-Workspace'] = init.workspace;
     if (init.origin !== null && init.method === 'POST') headers.Origin = init.origin ?? origin;
     return fetch(origin + pathname, {
       signal: AbortSignal.timeout(5_000),
@@ -173,6 +174,20 @@ describe('password sign-up and sign-in over HTTP', () => {
 
     const duplicate = await call('/auth/password/signup', { method: 'POST', body: { email: 'A@example.test', password: 'some other password' } });
     expect(duplicate.status).toBe(409);
+  });
+
+  it('rejects token management from a stale tab before listing or creating tokens', async () => {
+    const { call } = await startServer();
+    const signup = await call('/auth/password/signup', {
+      method: 'POST', body: { email: 'owner@example.test', password: 'a long enough password' },
+    });
+    const cookie = sessionCookieFrom(signup);
+    const stale = { cookie, workspace: 'old-workspace' };
+    expect((await call('/api/auth/tokens', stale)).status).toBe(409);
+    expect((await call('/api/auth/tokens', {
+      ...stale, method: 'POST', body: { name: 'Test', scopes: ['repository:read'] },
+    })).status).toBe(409);
+    expect(await (await call('/api/auth/tokens', { cookie })).json()).toEqual({ tokens: [] });
   });
 
   it('rejects cross-site and origin-less password posts', async () => {

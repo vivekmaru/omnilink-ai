@@ -2,7 +2,7 @@
 
 OmniLink AI exposes a RESTful API with runtime **Zod** schema validation, global error boundaries, and SQLite transaction safety.
 
-Base URL: `http://localhost:3000`
+The development server defaults to `http://127.0.0.1:4000`. The container listens on port 3000. Multi-user requests require an authenticated browser session or a scoped service token. Session writes require the configured origin. The web client sends its expected workspace ID as `X-OmniLink-Workspace`. A mismatch returns HTTP 409 before the operation runs. Only the authenticated context selects the workspace.
 
 ---
 
@@ -11,14 +11,14 @@ Base URL: `http://localhost:3000`
 ### `GET /api/links`
 Retrieve bookmarks with optional sorting and filtering.
 - **Query Parameters**:
-  - `search` (string): Search query
+  - `q` (string): Search query
   - `category` (string): Filter by category
   - `platform` (string): Filter by platform (`github`, `paper`, `article`, `youtube`, `reddit_post`, `instagram_short`, etc.)
   - `tag` (string): Filter by tag
   - `readStatus` (string): `unread` | `reading` | `read` | `all`
-  - `onlyFavorites` (boolean): `true` | `false`
-  - `includeArchived` (boolean): `true` | `false`
-- **Response**: `{ "links": LinkItem[] }`
+  - `isFavorite` (boolean): `true` | `false`
+  - `isArchived` defaults to active links. Use `true` for archived links only, or `all` for a complete listing.
+- **Response**: `{ "links": LinkItem[], "total": number }`
 
 ### `POST /api/links`
 Add a new bookmark with automatic AI metadata extraction and background vector indexing.
@@ -40,6 +40,10 @@ Update an existing bookmark's metadata or status.
 - **Request Body (Zod `UpdateLinkSchema`)**: Partial `LinkItem` fields.
 - **Response**: `{ "link": LinkItem }`
 
+### `POST /api/links/merge/:id`
+
+Send `{"mode":"smart","tags":["news"],"notes":"Second note"}` to combine tags and append a new note. Use `"overwrite"` to replace supplied fields. The server returns the updated bookmark in `link`. Clients should check the returned bookmark ID before replacing a cached copy. If the response is lost, refresh the library before retrying.
+
 ### `DELETE /api/links/:id`
 Permanently delete a bookmark and its associated vector embeddings.
 - **Response**: `{ "success": true, "id": string }`
@@ -50,12 +54,47 @@ Perform batch status changes, categorization, or deletion across multiple links.
   ```json
   {
     "ids": ["link-1", "link-2"],
-    "action": "mark_read" | "mark_unread" | "mark_reading" | "archive" | "unarchive" | "favorite" | "unfavorite" | "delete" | "change_category" | "add_tag" | "remove_tag",
-    "value": "Optional string value for change_category / add_tag"
+    "action": "markRead"
   }
   ```
 
+Supported actions are `delete`, `archive`, `unarchive`, `markRead`, `markUnread`, `setCategory` and `addTag`. Pass `value` for a category or tag.
+
+### `POST /api/import`
+
+Requires an owner session or `repository:admin` service token in multi-user mode. Supply `{"links": [...], "mode": "merge"}` as JSON. Use the records returned by `GET /api/links?isArchived=all`. The browser decrypts encrypted backups locally before upload. The import request limit is 50 MiB. A malformed record returns 400 with its position. An oversized request returns 413.
+
+| Existing URLs | Input URLs | Mode | Result |
+| --- | --- | --- | --- |
+| A | A, B, B | `merge` or omitted | A, B with `count=1`, `skipped=2`, `total=2` |
+| A | B, C | `replace` | B, C with `count=2`, `skipped=0`, `total=2` |
+| A | B, B | `replace` | 400 and A remains |
+| A | empty array | `replace` | Empty library, including after restart |
+
+Only use `replace` to overwrite the current workspace. The entire change commits in one transaction. Existing URLs in a merge retain their metadata. Colliding IDs for distinct links are regenerated. Success returns `{ "success": true, "count": 1, "skipped": 2, "total": 2 }` for the first example. The server rebuilds the text index during insertion. Vector embeddings are separate and may require reindexing.
+
 ---
+
+### `GET /api/rss/feeds`
+
+Returns the workspace subscriptions. Each feed has a stable `id`. Match it to the bookmark's `feedId`, since multiple feeds may have the same title. `unreadCount` excludes archived posts. `repoItemsCount` includes every post from that feed.
+
+### `POST /api/rss/feeds`
+
+Send the feed URL and optional title, site URL, description, category, default tags, AI preference, poll interval and initial sync preference. With a known feed URL, the following request saves the subscription without fetching posts immediately.
+
+```json
+{
+  "url": "https://example.org/feed.xml",
+  "title": "Project notes",
+  "defaultTags": ["engineering"],
+  "autoAiExtract": false,
+  "initialSync": false,
+  "pollIntervalMinutes": 60
+}
+```
+
+Local background polling checks due times once a minute. Manual sync ignores the schedule. A single-feed sync can return an `error` alongside zero new items. Check `errors` after syncing all feeds because some subscriptions may have succeeded.
 
 ## ⚡ 2. Mobile Ingress & Quick Capture
 

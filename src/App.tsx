@@ -18,8 +18,9 @@ import { LinkCard } from './components/LinkCard';
 import { LinkListView } from './components/LinkListView';
 import { AddLinkModal } from './components/AddLinkModal';
 import { ToastContainer, ToastMessage } from './components/Toast';
-import { ApiService } from './services/api';
+import { ApiAuthenticationError, ApiHttpError, ApiService, isLocalDraft } from './services/api';
 import { useRoute } from './hooks/useRoute';
+import { clearFeedFilter, defaultLibraryFilters, hasLibraryFilters, matchesLinkFilters } from './utils/libraryFilters';
 import { linkPath, settingsPath, SettingsSection } from './utils/route';
 import { canManageServiceTokens, useSession } from './components/AuthGate';
 
@@ -45,6 +46,10 @@ import {
 } from './types';
 import { parseShareTargetParams } from './utils/url';
 
+interface PendingDeletion {
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
 export default function App() {
   // Theme state - default to dark mode for the developer aesthetic with seamless toggle
   const [darkMode, setDarkMode] = useState<boolean>(() => {
@@ -61,10 +66,21 @@ export default function App() {
   const [clusters, setClusters] = useState<ClusterGroup[]>([]);
   const [loading, setLoading] = useState(() => ApiService.getLocalCache().length === 0);
   const [syncStatus, setSyncStatus] = useState<'synced' | 'syncing' | 'offline' | 'error'>('synced');
+  const loadRequestRef = useRef(0);
 
   // Toasts & Safe Undo Management
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
-  const pendingDeletionsRef = useRef<Map<string, { timer: ReturnType<typeof setTimeout>; link: LinkItem }>>(new Map());
+  const pendingDeletionsRef = useRef(new Map<string, PendingDeletion>());
+
+  useLayoutEffect(() => {
+    const pendingDeletions = pendingDeletionsRef.current;
+    return () => {
+      for (const { timer } of pendingDeletions.values()) {
+        if (timer !== null) clearTimeout(timer);
+      }
+      pendingDeletions.clear();
+    };
+  }, []);
 
   const addToast = (
     type: 'success' | 'info' | 'error' | 'ai',
@@ -74,7 +90,7 @@ export default function App() {
     const id = Math.random().toString(36).substring(2, 9);
     setToasts((prev) => {
       // Prevent stacking identical toast messages
-      const filtered = prev.filter((t) => t.message !== message);
+      const filtered = prev.filter((t) => t.message !== message || t.action?.label === 'Undo');
       const nextList = [
         ...filtered,
         {
@@ -85,26 +101,22 @@ export default function App() {
           action: options?.action,
         },
       ];
-      // Cap at 3 toasts
-      return nextList.slice(-3);
+      // Keep Undo available for each pending deletion until its timer starts.
+      return nextList.filter((t, index) => t.action?.label === 'Undo' || index >= nextList.length - 3);
     });
+    return id;
   };
-  const removeToast = (id: string) => {
+  const removeToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
-  };
+  }, []);
 
   // View & Filters
   const [currentView, setCurrentView] = useState<ViewMode>('grid');
   const [filters, setFilters] = useState<FilterState>({
-    searchQuery: '',
-    platform: 'all',
-    category: 'all',
-    tag: 'all',
-    readStatus: 'all',
-    onlyFavorites: false,
-    includeArchived: false,
+    ...defaultLibraryFilters,
     sortBy: 'newest',
   });
+  const [selectedFeedTitle, setSelectedFeedTitle] = useState('');
 
   // Selection for Batch Actions
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -130,6 +142,25 @@ export default function App() {
   const mainScrollRef = useRef<HTMLDivElement>(null);
   const savedLibraryScroll = useRef(0);
   const [rssFeeds, setRssFeeds] = useState<RssFeed[]>([]);
+  const rssRequestRef = useRef(0);
+
+  const handleLibraryNavigation = useCallback((updates: Partial<FilterState>) => {
+    setFilters((previous) => ({
+      ...previous,
+      ...(previous.feedId ? clearFeedFilter : {}),
+      ...updates,
+    }));
+    if (route.name !== 'home') navigate('/');
+  }, [navigate, route.name]);
+
+  const handleViewChange = useCallback((view: ViewMode) => {
+    setCurrentView(view);
+    if (view === 'cluster') {
+      setFilters((previous) => previous.feedId
+        ? { ...previous, ...clearFeedFilter }
+        : previous);
+    }
+  }, []);
 
   // Pre-fill state for Add Link Modal (e.g. from URL params or Mobile Share)
   const [prefillData, setPrefillData] = useState<{ url?: string; title?: string; notes?: string }>({});
@@ -270,22 +301,22 @@ export default function App() {
         // View Mode Switchers: 1-4
         if (e.key === '1') {
           e.preventDefault();
-          setCurrentView('grid');
+          handleViewChange('grid');
           return;
         }
         if (e.key === '2') {
           e.preventDefault();
-          setCurrentView('list');
+          handleViewChange('list');
           return;
         }
         if (e.key === '3') {
           e.preventDefault();
-          setCurrentView('kanban');
+          handleViewChange('kanban');
           return;
         }
         if (e.key === '4') {
           e.preventDefault();
-          setCurrentView('cluster');
+          handleViewChange('cluster');
           return;
         }
 
@@ -295,22 +326,22 @@ export default function App() {
           const keyLower = e.key.toLowerCase();
           if (keyLower === 'a') {
             e.preventDefault();
-            setFilters((f) => ({ ...f, readStatus: 'all', onlyFavorites: false, includeArchived: false }));
+            handleLibraryNavigation({ readStatus: 'all', onlyFavorites: false, includeArchived: false });
           } else if (keyLower === 'u') {
             e.preventDefault();
-            setFilters((f) => ({ ...f, readStatus: 'unread', onlyFavorites: false, includeArchived: false }));
+            handleLibraryNavigation({ readStatus: 'unread', onlyFavorites: false, includeArchived: false });
           } else if (keyLower === 'r') {
             e.preventDefault();
-            setFilters((f) => ({ ...f, readStatus: 'reading', onlyFavorites: false, includeArchived: false }));
+            handleLibraryNavigation({ readStatus: 'reading', onlyFavorites: false, includeArchived: false });
           } else if (keyLower === 'd') {
             e.preventDefault();
-            setFilters((f) => ({ ...f, readStatus: 'read', onlyFavorites: false, includeArchived: false }));
+            handleLibraryNavigation({ readStatus: 'read', onlyFavorites: false, includeArchived: false });
           } else if (keyLower === 's') {
             e.preventDefault();
-            setFilters((f) => ({ ...f, readStatus: 'all', onlyFavorites: true, includeArchived: false }));
+            handleLibraryNavigation({ readStatus: 'all', onlyFavorites: true, includeArchived: false });
           } else if (keyLower === 'x') {
             e.preventDefault();
-            setFilters((f) => ({ ...f, readStatus: 'all', onlyFavorites: false, includeArchived: true }));
+            handleLibraryNavigation({ readStatus: 'all', onlyFavorites: false, includeArchived: true });
           }
           lastKey = '';
           return;
@@ -342,6 +373,12 @@ export default function App() {
     addModalOpen,
     askRepoModalOpen,
     analyticsModalOpen,
+    currentView,
+    filters,
+    handleLibraryNavigation,
+    handleViewChange,
+    links,
+    selectedIds,
   ]);
 
   // Sync dark mode class with HTML tag
@@ -377,36 +414,65 @@ export default function App() {
   }, []);
 
   const loadRssFeeds = async () => {
+    const generation = ApiService.getWorkspaceGeneration();
+    const requestId = ++rssRequestRef.current;
     try {
       const feeds = await ApiService.fetchRssFeeds();
-      setRssFeeds(feeds);
+      if (requestId === rssRequestRef.current && generation === ApiService.getWorkspaceGeneration()) {
+        setRssFeeds(feeds);
+      }
     } catch (e) {
       console.warn('Failed to load RSS feeds list:', e);
     }
   };
 
-  const loadData = async () => {
+  const loadData = async (fresh = false, rssUpdate = false): Promise<boolean> => {
+    const generation = ApiService.getWorkspaceGeneration();
+    const requestId = ++loadRequestRef.current;
+    const isCurrent = () => requestId === loadRequestRef.current && generation === ApiService.getWorkspaceGeneration();
     // Only show full loading spinner if cache is empty
     if (links.length === 0) {
       setLoading(true);
     }
     setSyncStatus('syncing');
+    void ApiService.fetchStats().then((fetchedStats) => {
+      if (isCurrent()) setStats(fetchedStats);
+    }).catch((e) => console.warn('Failed to load workspace stats:', e));
+
     try {
-      const [fetchedLinksRes, fetchedStats] = await Promise.all([
-        ApiService.fetchLinks(),
-        ApiService.fetchStats(),
-      ]);
-      if (!fetchedLinksRes.notModified) {
-        setLinks(fetchedLinksRes.links);
+      const result = await ApiService.fetchAllLinks({ fresh });
+      if (!isCurrent()) return false;
+      const visibleLinks = result.links.filter((link) => !pendingDeletionsRef.current.has(link.id));
+      setLinks(visibleLinks);
+      if (fresh && !result.isOffline) {
+        setSelectedLink((previous) => previous ? visibleLinks.find((link) => link.id === previous.id) ?? null : null);
       }
-      setStats(fetchedStats);
-      setSyncStatus(fetchedLinksRes.isOffline ? 'offline' : 'synced');
+      setSyncStatus(result.isOffline ? 'offline' : 'synced');
+      return !result.isOffline;
     } catch (e) {
-      console.error('Failed to load links:', e);
-      setSyncStatus('error');
+      if (isCurrent()) {
+        console.error('Failed to load links:', e);
+        setSyncStatus('error');
+        if (rssUpdate) addToast('info', 'Could not refresh the library. Reload to see the latest RSS links.');
+      }
+      return false;
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
+  };
+
+  const handleRestore = async (restored: LinkItem[], generation: number) => {
+    ApiService.assertWorkspace(generation);
+    const result = await ApiService.importLinksWithResult(restored, 'merge');
+    ApiService.assertWorkspace(generation);
+    const refreshed = await loadData(true);
+    ApiService.assertWorkspace(generation);
+    const message = `Restore complete. ${result.count} added, ${result.skipped} skipped, ${result.total} total.`;
+    addToast(
+      refreshed ? 'success' : 'info',
+      refreshed ? message : `${message} The links could not refresh. Reload to see the restored links.`,
+    );
+    return { message, refreshed };
   };
 
   const handleFilterChange = (updates: Partial<FilterState>) => {
@@ -439,24 +505,7 @@ export default function App() {
   const filteredLinks = useMemo(() => {
     return links
       .filter((link) => {
-        // Archive filter
-        if (!filters.includeArchived && link.isArchived) return false;
-        if (filters.includeArchived && !link.isArchived) return false;
-
-        // Platform
-        if (filters.platform !== 'all' && link.platform !== filters.platform) return false;
-
-        // Category
-        if (filters.category !== 'all' && link.category !== filters.category) return false;
-
-        // Tag
-        if (filters.tag !== 'all' && !link.tags.includes(filters.tag)) return false;
-
-        // Read Status
-        if (filters.readStatus !== 'all' && link.readStatus !== filters.readStatus) return false;
-
-        // Favorites
-        if (filters.onlyFavorites && !link.isFavorite) return false;
+        if (!matchesLinkFilters(link, filters)) return false;
 
         // Search Query (covers title, URL, author, notes, tags, tldr, takeaways, code)
         if (filters.searchQuery.trim()) {
@@ -505,70 +554,103 @@ export default function App() {
         }
       });
   }, [links, filters]);
+  const libraryFiltered = hasLibraryFilters(filters);
 
   // Event Handlers for Link Management
+  const refreshStats = (generation: number) => {
+    void ApiService.fetchStats().then((fetchedStats) => {
+      if (generation === ApiService.getWorkspaceGeneration()) setStats(fetchedStats);
+    }).catch(() => {});
+  };
+
   const handleLinkAdded = (newLink: LinkItem) => {
     setLinks((prev) => [newLink, ...prev]);
-    if (newLink.id.startsWith('local-')) {
+    if (isLocalDraft(newLink)) {
       setSyncStatus('offline');
       addToast('info', 'Saved locally only; it will not sync automatically. Save again when connected.');
       return;
     }
     addToast('success', 'Link saved');
-    ApiService.fetchStats().then(setStats).catch(() => {});
+    refreshStats(ApiService.getWorkspaceGeneration());
   };
 
   const handleLinkUpdated = (updated: LinkItem) => {
     setLinks((prev) => prev.map((l) => (l.id === updated.id ? updated : l)));
-    if (selectedLink?.id === updated.id) {
-      setSelectedLink(updated);
-    }
-    ApiService.fetchStats().then(setStats).catch(() => {});
+    setSelectedLink((prev) => prev?.id === updated.id ? updated : prev);
+    if (!isLocalDraft(updated)) refreshStats(ApiService.getWorkspaceGeneration());
   };
 
-  const handleToggleFavorite = async (id: string, current: boolean) => {
-    const nextFav = !current;
-    // Optimistic state update (instant UI transition)
-    setLinks((prev) => prev.map((l) => (l.id === id ? { ...l, isFavorite: nextFav } : l)));
-    if (selectedLink?.id === id) {
-      setSelectedLink((prev) => (prev ? { ...prev, isFavorite: nextFav } : null));
+  const reportBookmarkWriteError = (error: unknown, message: string, generation: number) => {
+    if (error instanceof ApiAuthenticationError || (error instanceof ApiHttpError && error.status !== 404)) {
+      addToast('error', message);
+      return;
     }
+    addToast('error', error instanceof ApiHttpError && error.status === 404
+      ? 'Bookmark not found on the server.'
+      : 'Bookmark change unconfirmed.', {
+      duration: 8000,
+      action: {
+        label: 'Reload library',
+        onClick: async () => {
+          if (generation !== ApiService.getWorkspaceGeneration()) return;
+          const refreshed = await loadData(true);
+          if (!refreshed && generation === ApiService.getWorkspaceGeneration()) {
+            addToast('error', 'Couldn’t reload the library.');
+          }
+        },
+      },
+    });
+  };
+
+  const waitForBookmark = (id: string) => {
+    if (!ApiService.isWritingBookmark(id)) return false;
+    addToast('info', 'This bookmark is still saving. Try again in a moment.');
+    return true;
+  };
+
+  const updateBookmark = async (
+    id: string,
+    updates: Partial<LinkItem>,
+    previousValues: Partial<LinkItem>,
+    failureMessage: string,
+  ) => {
+    if (waitForBookmark(id)) return;
+    const generation = ApiService.getWorkspaceGeneration();
+    const apply = (values: Partial<LinkItem>) => {
+      setLinks((prev) => prev.map((link) => link.id === id ? { ...link, ...values } : link));
+      setSelectedLink((prev) => prev?.id === id ? { ...prev, ...values } : prev);
+    };
+    apply(updates);
     try {
-      const updated = await ApiService.updateLink(id, { isFavorite: nextFav });
+      const updated = await ApiService.updateLink(id, updates);
+      if (generation !== ApiService.getWorkspaceGeneration()) return;
       handleLinkUpdated(updated);
+      if (isLocalDraft(updated)) addToast('info', 'Changes saved on this device.');
     } catch (e) {
-      // Revert on error
-      setLinks((prev) => prev.map((l) => (l.id === id ? { ...l, isFavorite: current } : l)));
-      if (selectedLink?.id === id) {
-        setSelectedLink((prev) => (prev ? { ...prev, isFavorite: current } : null));
-      }
-      addToast('error', 'Failed to update star');
+      if (generation !== ApiService.getWorkspaceGeneration()) return;
+      apply(previousValues);
+      if (links.some((link) => link.id === id && isLocalDraft(link))) addToast('error', failureMessage);
+      else reportBookmarkWriteError(e, failureMessage, generation);
     }
   };
 
-  const handleToggleArchive = async (id: string, current: boolean) => {
-    const nextArchived = !current;
-    // Optimistic state update (instant UI transition)
-    setLinks((prev) => prev.map((l) => (l.id === id ? { ...l, isArchived: nextArchived } : l)));
-    if (selectedLink?.id === id) {
-      setSelectedLink((prev) => (prev ? { ...prev, isArchived: nextArchived } : null));
-    }
-    try {
-      const updated = await ApiService.updateLink(id, { isArchived: nextArchived });
-      handleLinkUpdated(updated);
-    } catch (e) {
-      // Revert on error
-      setLinks((prev) => prev.map((l) => (l.id === id ? { ...l, isArchived: current } : l)));
-      if (selectedLink?.id === id) {
-        setSelectedLink((prev) => (prev ? { ...prev, isArchived: current } : null));
-      }
-      addToast('error', 'Failed to archive link');
-    }
-  };
+  const handleToggleFavorite = (id: string, current: boolean) =>
+    updateBookmark(id, { isFavorite: !current }, { isFavorite: current }, 'Couldn’t update the star.');
+
+  const handleToggleArchive = (id: string, current: boolean) =>
+    updateBookmark(id, { isArchived: !current }, { isArchived: current }, 'Couldn’t change the archive status.');
 
   const handleDelete = (id: string) => {
     const linkToDelete = links.find((l) => l.id === id);
-    if (!linkToDelete) return;
+    const pendingDeletions = pendingDeletionsRef.current;
+    if (!linkToDelete || pendingDeletions.has(id) || waitForBookmark(id)) return;
+    const generation = ApiService.getWorkspaceGeneration();
+    const localDraft = isLocalDraft(linkToDelete);
+    const pending: PendingDeletion = { timer: null };
+    const isCurrent = () => generation === ApiService.getWorkspaceGeneration() && pendingDeletions.get(id) === pending;
+    const restore = () => {
+      setLinks((prev) => prev.some((link) => link.id === id) ? prev : [linkToDelete, ...prev]);
+    };
 
     // Optimistically remove from state
     setLinks((prev) => prev.filter((l) => l.id !== id));
@@ -580,64 +662,58 @@ export default function App() {
     }
 
     // Hold deletion in buffer for 6 seconds before persisting to backend
-    const timer = setTimeout(async () => {
-      try {
-        await ApiService.deleteLink(id);
-        pendingDeletionsRef.current.delete(id);
-        ApiService.fetchStats().then(setStats).catch(() => {});
-      } catch (e) {
-        console.error('Failed to permanently delete link:', e);
-      }
-    }, 6000);
-
-    pendingDeletionsRef.current.set(id, { timer, link: linkToDelete });
-
-    addToast('info', 'Link deleted', {
+    const toastId = addToast('info', `Deleting ${linkToDelete.title || 'link'} in 6 seconds`, {
       duration: 6000,
       action: {
         label: 'Undo',
         onClick: () => {
-          const pending = pendingDeletionsRef.current.get(id);
-          if (pending) {
-            clearTimeout(pending.timer);
-            pendingDeletionsRef.current.delete(id);
-            setLinks((prev) => [pending.link, ...prev]);
-            addToast('success', 'Link restored');
-          }
+          if (!isCurrent() || pending.timer === null) return;
+          clearTimeout(pending.timer);
+          pendingDeletions.delete(id);
+          restore();
+          addToast('info', 'Deletion canceled');
         },
       },
     });
+    pending.timer = setTimeout(async () => {
+      pending.timer = null;
+      removeToast(toastId);
+      if (!isCurrent()) {
+        if (pendingDeletions.get(id) === pending) pendingDeletions.delete(id);
+        return;
+      }
+      try {
+        if (!await ApiService.deleteLink(id)) throw new Error('Delete was not confirmed.');
+        if (!isCurrent()) return;
+        addToast('success', localDraft ? 'Draft deleted from this device' : 'Link deleted');
+        if (!localDraft) refreshStats(generation);
+      } catch (e) {
+        if (!isCurrent()) return;
+        restore();
+        if (localDraft) addToast('error', 'Couldn’t delete the draft from this device.');
+        else reportBookmarkWriteError(e, 'Couldn’t delete the link.', generation);
+      } finally {
+        if (pendingDeletions.get(id) === pending) pendingDeletions.delete(id);
+      }
+    }, 6000);
+    pendingDeletions.set(id, pending);
   };
 
-  const handleUpdateStatus = async (id: string, newStatus: ReadStatus) => {
-    const originalLink = links.find((l) => l.id === id);
-    const prevStatus = originalLink?.readStatus;
-    // Optimistic state update (instant UI transition in Kanban/grid)
-    setLinks((prev) => prev.map((l) => (l.id === id ? { ...l, readStatus: newStatus } : l)));
-    if (selectedLink?.id === id) {
-      setSelectedLink((prev) => (prev ? { ...prev, readStatus: newStatus } : null));
-    }
-    try {
-      const updated = await ApiService.updateLink(id, { readStatus: newStatus });
-      handleLinkUpdated(updated);
-    } catch (e) {
-      if (prevStatus) {
-        setLinks((prev) => prev.map((l) => (l.id === id ? { ...l, readStatus: prevStatus } : l)));
-        if (selectedLink?.id === id) {
-          setSelectedLink((prev) => (prev ? { ...prev, readStatus: prevStatus } : null));
-        }
-      }
-      addToast('error', 'Failed to update reading status');
-    }
+  const handleUpdateStatus = (id: string, newStatus: ReadStatus) => {
+    const original = links.find((link) => link.id === id);
+    if (!original || original.readStatus === newStatus) return;
+    return updateBookmark(id, { readStatus: newStatus }, { readStatus: original.readStatus }, 'Couldn’t update the reading status.');
   };
 
   const handleReExtractAI = async (id: string) => {
     const link = links.find((l) => l.id === id);
     if (!link) return;
+    const generation = ApiService.getWorkspaceGeneration();
     setSyncStatus('syncing');
     addToast('ai', 'Re-reading the page…');
     try {
       const extraction = await ApiService.extractAI(link.url, link.title, link.notes, link.id);
+      if (generation !== ApiService.getWorkspaceGeneration()) return;
       const tldr = extraction.summary?.tldr || extraction.tldr || link.summary?.tldr || 'Saved in repository';
       const keyTakeaways = extraction.summary?.keyTakeaways || extraction.summary?.takeaways || extraction.keyTakeaways || link.summary?.keyTakeaways || [];
       const codeSnippets = extraction.summary?.codeSnippets || extraction.codeSnippets || link.summary?.codeSnippets || [];
@@ -667,40 +743,59 @@ export default function App() {
           estimatedReadTimeMinutes: extraction.readingTimeMinutes || link.readingTimeMinutes,
         },
       });
+      if (generation !== ApiService.getWorkspaceGeneration()) return;
       handleLinkUpdated(updated);
-      setSyncStatus('synced');
-      addToast('ai', 'Summary and tags updated');
+      setSyncStatus(isLocalDraft(updated) ? 'offline' : 'synced');
+      addToast('ai', isLocalDraft(updated) ? 'Summary and tags saved on this device.' : 'Summary and tags updated');
     } catch (e) {
+      if (generation !== ApiService.getWorkspaceGeneration()) return;
       console.error('AI Re-extraction notice:', e);
-      setSyncStatus('synced');
-      addToast('info', "Couldn't refresh the summary");
+      setSyncStatus('error');
+      addToast('error', 'Couldn’t refresh the summary.');
     }
   };
 
-  // Batch actions with atomic backend execution & Undo
+  const runBatchAction = async (ids: string[], action: string, value?: string): Promise<boolean> => {
+    const generation = ApiService.getWorkspaceGeneration();
+    const succeeded = await ApiService.batchAction(ids, action, value).catch(() => false);
+    if (generation !== ApiService.getWorkspaceGeneration()) return false;
+    if (!succeeded) {
+      // The server portion of a mixed batch may already have committed.
+      const refreshed = await loadData(true);
+      if (generation !== ApiService.getWorkspaceGeneration()) return false;
+      addToast('error', refreshed
+        ? 'Couldn’t confirm every change. The library has been refreshed.'
+        : 'Couldn’t confirm every change. Reload to check the library.');
+    }
+    return succeeded;
+  };
+
   const handleBatchDelete = () => {
     if (selectedIds.length === 0) return;
-    const linksToDelete = links.filter((l) => selectedIds.includes(l.id));
-    if (linksToDelete.length === 0) return;
-
-    const batchIds = [...selectedIds];
+    const batchIds = links.filter((link) => selectedIds.includes(link.id)).map((link) => link.id);
+    if (batchIds.length === 0) return;
+    const generation = ApiService.getWorkspaceGeneration();
+    const label = `${batchIds.length} ${batchIds.length === 1 ? 'link' : 'links'}`;
     setSelectedIds([]);
-    // Optimistic UI update
-    setLinks((prev) => prev.filter((l) => !batchIds.includes(l.id)));
 
+    let started = false;
     const batchTimer = setTimeout(async () => {
-      await ApiService.batchAction(batchIds, 'delete').catch(() => {});
+      started = true;
+      if (generation !== ApiService.getWorkspaceGeneration()) return;
+      if (!await runBatchAction(batchIds, 'delete')) return;
+      setLinks((prev) => prev.filter((link) => !batchIds.includes(link.id)));
+      addToast('success', `Deleted ${label}`);
       ApiService.fetchStats().then(setStats).catch(() => {});
     }, 6000);
 
-    addToast('info', `Deleted ${batchIds.length} ${batchIds.length === 1 ? 'link' : 'links'}`, {
+    addToast('info', `Deleting ${label} in 6 seconds`, {
       duration: 6000,
       action: {
-        label: 'Undo',
+        label: 'Cancel',
         onClick: () => {
+          if (started) return;
           clearTimeout(batchTimer);
-          setLinks((prev) => [...linksToDelete, ...prev.filter((l) => !batchIds.includes(l.id))]);
-          addToast('success', `Restored ${batchIds.length} ${batchIds.length === 1 ? 'link' : 'links'}`);
+          addToast('info', 'Batch deletion canceled');
         },
       },
     });
@@ -709,7 +804,7 @@ export default function App() {
   const handleBatchMarkRead = async () => {
     if (selectedIds.length === 0) return;
     const batchIds = [...selectedIds];
-    await ApiService.batchAction(batchIds, 'markRead').catch(() => {});
+    if (!await runBatchAction(batchIds, 'markRead')) return;
     setLinks((prev) =>
       prev.map((l) => (batchIds.includes(l.id) ? { ...l, readStatus: 'read' } : l))
     );
@@ -721,7 +816,7 @@ export default function App() {
   const handleBatchMarkUnread = async () => {
     if (selectedIds.length === 0) return;
     const batchIds = [...selectedIds];
-    await ApiService.batchAction(batchIds, 'markUnread').catch(() => {});
+    if (!await runBatchAction(batchIds, 'markUnread')) return;
     setLinks((prev) =>
       prev.map((l) => (batchIds.includes(l.id) ? { ...l, readStatus: 'unread' } : l))
     );
@@ -733,7 +828,7 @@ export default function App() {
   const handleBatchCategorize = async (newCategory: string) => {
     if (selectedIds.length === 0 || !newCategory) return;
     const batchIds = [...selectedIds];
-    await ApiService.batchAction(batchIds, 'setCategory', newCategory).catch(() => {});
+    if (!await runBatchAction(batchIds, 'setCategory', newCategory)) return;
     setLinks((prev) =>
       prev.map((l) => (batchIds.includes(l.id) ? { ...l, category: newCategory } : l))
     );
@@ -796,11 +891,11 @@ export default function App() {
       {/* Left Sidebar (256px / w-64) */}
       <Sidebar
         currentView={currentView}
-        onViewChange={setCurrentView}
+        onViewChange={handleViewChange}
         filters={filters}
-        onFilterChange={handleFilterChange}
+        onFilterChange={handleLibraryNavigation}
         stats={stats}
-        totalLinksCount={links.length}
+        totalLinksCount={links.length - archivedCount}
         unreadCount={unreadCount}
         readingCount={readingCount}
         readCount={readCount}
@@ -827,8 +922,8 @@ export default function App() {
         <Navbar
           searchQuery={filters.searchQuery}
           onSearchChange={(searchQuery) => {
-            handleFilterChange({ searchQuery });
-            if (route.name !== 'home') navigate('/');
+            if (route.name === 'home') handleFilterChange({ searchQuery });
+            else handleLibraryNavigation({ searchQuery });
           }}
           onOpenAddModal={() => {
             setPrefillData({});
@@ -838,7 +933,7 @@ export default function App() {
           onOpenShortcutsHelp={() => setShortcutsModalOpen(true)}
           onToggleMobileSidebar={() => setMobileSidebarOpen(!mobileSidebarOpen)}
           currentView={currentView}
-          onViewChange={setCurrentView}
+          onViewChange={handleViewChange}
         />
 
         {route.name === 'settings' ? (
@@ -852,11 +947,7 @@ export default function App() {
                 links={links}
                 filteredLinks={filteredLinks}
                 selectedIds={selectedIds}
-                onLinksRestored={(restored) => {
-                  setLinks(restored);
-                  ApiService.fetchStats().then(setStats).catch(() => {});
-                  addToast('success', `Restored ${restored.length} links from backup`);
-                }}
+                onRestore={handleRestore}
                 onSimulateShare={handleSimulateMobileShare}
                 onToast={addToast}
               />
@@ -871,6 +962,7 @@ export default function App() {
                   link={pageLink}
                   onBack={() => goBack()}
                   onUpdateLink={handleLinkUpdated}
+                  onReloadLibrary={() => loadData(true)}
                   onOpenExportModal={(link) => {
                     setExportSingleLink(link);
                     setExportModalOpen(true);
@@ -886,7 +978,7 @@ export default function App() {
                 <p className="text-sm text-slate-600 dark:text-slate-300">This link isn't in your library.</p>
                 <button
                   type="button"
-                  onClick={() => navigate('/')}
+                  onClick={() => handleLibraryNavigation({})}
                   className="text-sm text-accent hover:underline cursor-pointer"
                 >
                   Back to all links
@@ -901,6 +993,7 @@ export default function App() {
             <FilterBar
               filters={filters}
               onFilterChange={handleFilterChange}
+              feedTitle={rssFeeds.find((feed) => feed.id === filters.feedId)?.title ?? selectedFeedTitle}
               availableCategories={availableCategories}
               availableTags={availableTags}
               activeCount={filteredLinks.length}
@@ -1020,31 +1113,21 @@ export default function App() {
                 </div>
                 <div className="space-y-1.5">
                   <h3 className="font-semibold text-xl text-slate-900 dark:text-slate-100">
-                    {filters.searchQuery || filters.platform !== 'all' || filters.category !== 'all' || filters.tag !== 'all'
+                    {libraryFiltered
                       ? 'No Matching Links'
                       : 'Your Repository is Ready'}
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto leading-relaxed">
-                    {filters.searchQuery || filters.platform !== 'all' || filters.category !== 'all' || filters.tag !== 'all'
+                    {libraryFiltered
                       ? 'No links match your active filters or query. Try resetting filters or adjusting terms.'
                       : 'Extract web articles, GitHub repositories, Reddit threads, or YouTube videos with Gemini AI.'}
                   </p>
                 </div>
 
                 <div className="flex items-center justify-center gap-3 pt-2">
-                  {filters.searchQuery || filters.platform !== 'all' || filters.category !== 'all' || filters.tag !== 'all' ? (
+                  {libraryFiltered ? (
                     <button
-                      onClick={() =>
-                        handleFilterChange({
-                          searchQuery: '',
-                          platform: 'all',
-                          category: 'all',
-                          tag: 'all',
-                          readStatus: 'all',
-                          onlyFavorites: false,
-                          includeArchived: false,
-                        })
-                      }
+                      onClick={() => handleFilterChange(defaultLibraryFilters)}
                       className="px-4 py-2 bg-black/5 dark:bg-white/10 hover:bg-black/10 dark:hover:bg-white/15 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-200 transition-colors"
                     >
                       Clear filters
@@ -1221,9 +1304,7 @@ export default function App() {
           <KeyboardShortcutsModal
             isOpen={shortcutsModalOpen}
             onClose={() => setShortcutsModalOpen(false)}
-            onSelectView={(v) => {
-              setCurrentView(v);
-            }}
+            onSelectView={handleViewChange}
             onOpenAddModal={() => {
               setPrefillData({});
               setAddModalOpen(true);
@@ -1244,12 +1325,11 @@ export default function App() {
               el?.focus();
             }}
             onFilterStatus={(status, onlyFav, archived) => {
-              setFilters((f) => ({
-                ...f,
+              handleLibraryNavigation({
                 readStatus: status,
                 onlyFavorites: onlyFav ?? false,
                 includeArchived: archived ?? false,
-              }));
+              });
             }}
           />
         )}
@@ -1258,17 +1338,30 @@ export default function App() {
           <RssFeedsModal
             isOpen={rssModalOpen}
             onClose={() => setRssModalOpen(false)}
-            onFeedsUpdated={() => {
-              loadRssFeeds();
+            onFeedsUpdated={(update) => {
+              const removedFeedId = update?.removedFeedId;
+              if (removedFeedId) {
+                setFilters((previous) => previous.feedId === removedFeedId
+                  ? { ...previous, ...clearFeedFilter }
+                  : previous);
+              }
+              void loadRssFeeds();
+              if (update?.refreshLinks) void loadData(true, true);
             }}
             onToast={addToast}
             onFilterByFeed={(feedId, feedTitle) => {
               setFilters((f) => ({
                 ...f,
-                searchQuery: feedTitle,
+                ...defaultLibraryFilters,
+                feedId,
                 readStatus: 'unread',
-                includeArchived: false,
               }));
+              setSelectedFeedTitle(feedTitle);
+              setSelectedIds([]);
+              if (currentView === 'cluster') handleViewChange('grid');
+              savedLibraryScroll.current = 0;
+              if (mainScrollRef.current) mainScrollRef.current.scrollTop = 0;
+              if (route.name !== 'home') navigate('/');
             }}
           />
         )}
@@ -1279,18 +1372,10 @@ export default function App() {
             onClose={() => setAnalyticsModalOpen(false)}
             stats={stats}
             links={links}
-            onFilterByPlatform={(platform) => {
-              setFilters((f) => ({ ...f, platform }));
-            }}
-            onFilterByCategory={(category) => {
-              setFilters((f) => ({ ...f, category }));
-            }}
-            onFilterByTag={(tag) => {
-              setFilters((f) => ({ ...f, tag }));
-            }}
-            onFilterByStatus={(status) => {
-              setFilters((f) => ({ ...f, readStatus: status }));
-            }}
+            onFilterByPlatform={(platform) => handleLibraryNavigation({ platform })}
+            onFilterByCategory={(category) => handleLibraryNavigation({ category })}
+            onFilterByTag={(tag) => handleLibraryNavigation({ tag })}
+            onFilterByStatus={(status) => handleLibraryNavigation({ readStatus: status })}
           />
         )}
       </React.Suspense>

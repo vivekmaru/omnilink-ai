@@ -1,3 +1,4 @@
+import { DATA_DIR } from './dataDirectory';
 import Database from 'better-sqlite3';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import path from 'path';
@@ -5,9 +6,7 @@ import fs from 'fs';
 import { LinkItem, PlatformType, ReadStatus, SystemStats } from '../src/types';
 import { PASSWORD_ISSUER } from './auth/password';
 
-const DATA_DIR = path.join(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'omnilink.db');
-const REPO_JSON_FILE = path.join(DATA_DIR, 'repository.json');
 export const LOCAL_WORKSPACE_ID = 'local-default';
 
 export type WorkspaceRole = 'owner' | 'editor' | 'viewer';
@@ -84,14 +83,10 @@ export interface OidcTransactionRecord {
   expiresAt: string;
 }
 
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-}
-
 export class OmniLinkDB {
   private db: Database.Database;
 
-  constructor(dbPath: string = DB_FILE) {
+  constructor(private readonly dbPath: string = DB_FILE) {
     this.db = new Database(dbPath);
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('synchronous = NORMAL');
@@ -214,6 +209,10 @@ export class OmniLinkDB {
 
       INSERT OR IGNORE INTO workspaces (id, name, created_at, updated_at)
       VALUES ('local-default', 'Local workspace', datetime('now'), datetime('now'));
+
+      CREATE TABLE IF NOT EXISTS local_library_bootstrap (
+        id INTEGER PRIMARY KEY CHECK (id = 1)
+      );
 
       CREATE TABLE IF NOT EXISTS links (
         id TEXT PRIMARY KEY,
@@ -541,8 +540,8 @@ export class OmniLinkDB {
       is_favorite: link.isFavorite ? 1 : 0,
       is_archived: link.isArchived ? 1 : 0,
       read_status: link.readStatus || 'unread',
-      reading_time_minutes: link.readingTimeMinutes || 3,
-      ai_score: link.aiScore || 85,
+      reading_time_minutes: link.readingTimeMinutes ?? 3,
+      ai_score: link.aiScore ?? 85,
       feed_id: link.feedId || null,
       feed_title: link.feedTitle || null,
       is_rss_feed_item: link.isRssFeedItem ? 1 : 0,
@@ -556,6 +555,13 @@ export class OmniLinkDB {
   count(workspaceId: string = LOCAL_WORKSPACE_ID): number {
     const row = this.db.prepare('SELECT COUNT(*) as count FROM links WHERE workspace_id = ?').get(workspaceId) as { count: number };
     return row.count;
+  }
+
+  getChangeVersion(): string {
+    // SQLite tracks this connection's writes and other connections' commits separately.
+    const row = this.db.prepare('SELECT total_changes() AS local_changes, data_version FROM pragma_data_version')
+      .get() as { local_changes: number; data_version: number };
+    return `${row.local_changes}:${row.data_version}`;
   }
 
   // Count unread links
@@ -574,6 +580,16 @@ export class OmniLinkDB {
   getReadCount(workspaceId: string = LOCAL_WORKSPACE_ID): number {
     const row = this.db.prepare("SELECT COUNT(*) as count FROM links WHERE workspace_id = ? AND read_status = 'read' AND is_archived = 0").get(workspaceId) as { count: number };
     return row.count;
+  }
+
+  getFeedCounts(workspaceId: string) {
+    type Counts = { feedId: string; repoItemsCount: number; unreadCount: number };
+    const rows = this.db.prepare<[string], Counts>(`
+      SELECT feed_id AS feedId, COUNT(*) AS repoItemsCount,
+             SUM(CASE WHEN read_status = 'unread' AND is_archived = 0 THEN 1 ELSE 0 END) AS unreadCount
+      FROM links WHERE workspace_id = ? AND feed_id IS NOT NULL GROUP BY feed_id
+    `).all(workspaceId);
+    return new Map(rows.map(({ feedId, ...counts }) => [feedId, counts]));
   }
 
   // Get all links (ordered by created_at DESC)
@@ -643,11 +659,9 @@ export class OmniLinkDB {
     return this.mapRowToLink(row);
   }
 
-  // Insert a single link
-  insertLink(link: LinkItem, workspaceId: string = LOCAL_WORKSPACE_ID): LinkItem {
-    const params = this.mapLinkToRow(link, workspaceId);
-    const stmt = this.db.prepare(`
-      INSERT INTO links (
+  private prepareLinkInsert(ignoreConflicts = false) {
+    return this.db.prepare(`
+      INSERT ${ignoreConflicts ? 'OR IGNORE' : ''} INTO links (
         id, workspace_id, url, title, description, author, platform, category, tags,
         summary, ai_summary, thumbnail_url, favicon_url, notes,
         is_favorite, is_archived, read_status, reading_time_minutes, ai_score,
@@ -659,12 +673,16 @@ export class OmniLinkDB {
         @feed_id, @feed_title, @is_rss_feed_item, @reader_snapshot, @created_at, @updated_at
       )
     `);
-    stmt.run(params);
+  }
+
+  // Insert a single link
+  insertLink(link: LinkItem, workspaceId: string = LOCAL_WORKSPACE_ID): LinkItem {
+    this.prepareLinkInsert().run(this.mapLinkToRow(link, workspaceId));
     return link;
   }
 
   // Update a single link
-  updateLink(id: string, updates: Partial<LinkItem>, workspaceId: string = LOCAL_WORKSPACE_ID): LinkItem | null {
+  updateLink(id: string, updates: Partial<LinkItem>, workspaceId: string = LOCAL_WORKSPACE_ID, expectedUrl?: string): LinkItem | null {
     const existing = this.getLinkById(id, workspaceId);
     if (!existing) return null;
 
@@ -700,10 +718,10 @@ export class OmniLinkDB {
         is_rss_feed_item = @is_rss_feed_item,
         reader_snapshot = @reader_snapshot,
         updated_at = @updated_at
-      WHERE id = @id AND workspace_id = @workspace_id
+      WHERE id = @id AND workspace_id = @workspace_id AND (@expected_url IS NULL OR url = @expected_url)
     `);
-    stmt.run(params);
-    return merged;
+    const { changes } = stmt.run({ ...params, expected_url: expectedUrl ?? null });
+    return changes ? merged : null;
   }
 
   // Delete a single link
@@ -714,19 +732,7 @@ export class OmniLinkDB {
 
   // Bulk Insert
   bulkInsert(links: LinkItem[], workspaceId: string = LOCAL_WORKSPACE_ID): number {
-    const insertStmt = this.db.prepare(`
-      INSERT OR IGNORE INTO links (
-        id, workspace_id, url, title, description, author, platform, category, tags,
-        summary, ai_summary, thumbnail_url, favicon_url, notes,
-        is_favorite, is_archived, read_status, reading_time_minutes, ai_score,
-        feed_id, feed_title, is_rss_feed_item, reader_snapshot, created_at, updated_at
-      ) VALUES (
-        @id, @workspace_id, @url, @title, @description, @author, @platform, @category, @tags,
-        @summary, @ai_summary, @thumbnail_url, @favicon_url, @notes,
-        @is_favorite, @is_archived, @read_status, @reading_time_minutes, @ai_score,
-        @feed_id, @feed_title, @is_rss_feed_item, @reader_snapshot, @created_at, @updated_at
-      )
-    `);
+    const insertStmt = this.prepareLinkInsert(true);
 
     const insertMany = this.db.transaction((items: LinkItem[]) => {
       let count = 0;
@@ -738,6 +744,44 @@ export class OmniLinkDB {
     });
 
     return insertMany(links);
+  }
+
+  importLinks(links: LinkItem[], mode: 'merge' | 'replace', workspaceId: string): { count: number; skipped: number; total: number } {
+    const restore = this.db.transaction(() => {
+      if (mode === 'replace') {
+        this.db.prepare('DELETE FROM links WHERE workspace_id = ?').run(workspaceId);
+      }
+
+      const hasUrl = this.db.prepare('SELECT 1 FROM links WHERE workspace_id = ? AND url = ?');
+      const hasId = this.db.prepare('SELECT 1 FROM links WHERE id = ?');
+      const insert = this.prepareLinkInsert();
+      const incomingIds = new Set(links.map((link) => link.id));
+      let count = 0;
+      let skipped = 0;
+
+      for (const link of links) {
+        if (hasUrl.get(workspaceId, link.url)) {
+          if (mode === 'replace') throw new Error('Replacement links contain duplicate URLs.');
+          skipped++;
+          continue;
+        }
+
+        let id = link.id;
+        if (hasId.get(id)) {
+          do {
+            id = randomUUID();
+          } while (incomingIds.has(id) || hasId.get(id));
+        }
+
+        insert.run(this.mapLinkToRow({ ...link, id }, workspaceId));
+        count++;
+      }
+
+      if (workspaceId === LOCAL_WORKSPACE_ID) this.markLocalLibraryBootstrapped();
+      return { count, skipped, total: this.count(workspaceId) };
+    });
+
+    return restore.immediate();
   }
 
   // Batch mark read/status
@@ -809,17 +853,29 @@ export class OmniLinkDB {
   }
 
   // Vector Embedding Storage
-  storeEmbedding(linkId: string, vector: number[], model: string, textChunk: string = '', workspaceId: string = LOCAL_WORKSPACE_ID): void {
-    const link = this.db.prepare('SELECT 1 FROM links WHERE id = ? AND workspace_id = ?').get(linkId, workspaceId);
-    if (!link) throw new Error(`Cannot store embedding for link outside workspace: ${workspaceId}`);
+  storeEmbedding(linkId: string, vector: number[], model: string, textChunk: string = '', workspaceId: string = LOCAL_WORKSPACE_ID, expectedUrl?: string): void {
     const float32 = new Float32Array(vector);
     const buffer = Buffer.from(float32.buffer, float32.byteOffset, float32.byteLength);
 
     const stmt = this.db.prepare(`
       INSERT OR REPLACE INTO embeddings (link_id, workspace_id, dimensions, model, vector, text_chunk, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      SELECT id, workspace_id, @dimensions, @model, @vector, @text_chunk, @updated_at
+      FROM links
+      WHERE id = @link_id AND workspace_id = @workspace_id AND (@expected_url IS NULL OR url = @expected_url)
     `);
-    stmt.run(linkId, workspaceId, vector.length, model, buffer, textChunk, new Date().toISOString());
+    const { changes } = stmt.run({
+      link_id: linkId,
+      workspace_id: workspaceId,
+      expected_url: expectedUrl ?? null,
+      dimensions: vector.length,
+      model,
+      vector: buffer,
+      text_chunk: textChunk,
+      updated_at: new Date().toISOString(),
+    });
+    if (changes === 0 && expectedUrl === undefined) {
+      throw new Error(`Cannot store embedding for link outside workspace: ${workspaceId}`);
+    }
   }
 
   // Get single vector embedding
@@ -906,33 +962,49 @@ export class OmniLinkDB {
     };
   }
 
-  // Safe migration helper: imports from repository.json or seed data if empty
-  migrateIfNeeded(seedLinks: LinkItem[] = [], workspaceId: string = LOCAL_WORKSPACE_ID): void {
-    const count = this.count(workspaceId);
-    if (count > 0) return;
+  private markLocalLibraryBootstrapped(): void {
+    this.db.prepare('INSERT OR IGNORE INTO local_library_bootstrap (id) VALUES (1)').run();
+  }
 
-    // Try reading repository.json first
-    if (fs.existsSync(REPO_JSON_FILE)) {
-      try {
-        const raw = fs.readFileSync(REPO_JSON_FILE, 'utf-8');
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          console.log(`[OmniLinkDB] Migrating ${parsed.length} bookmarks from repository.json into SQLite omnilink.db...`);
-          this.bulkInsert(parsed, workspaceId);
-          console.log(`[OmniLinkDB] Migration complete! Total links in DB: ${this.count(workspaceId)}`);
-          return;
-        }
-      } catch (err) {
-        console.warn('[OmniLinkDB] Error reading repository.json for migration:', err);
+  private readLegacyLocalLinks(): LinkItem[] | undefined {
+    const filename = path.join(path.dirname(this.dbPath), 'repository.json');
+    let raw: string;
+    try {
+      raw = fs.readFileSync(filename, 'utf-8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw new Error('Could not read repository.json for local library migration.', { cause: error });
+    }
+
+    try {
+      const links: unknown = JSON.parse(raw);
+      if (!Array.isArray(links) || links.some((link) =>
+        !link || typeof link.id !== 'string' || !link.id || typeof link.url !== 'string' || !link.url
+        || typeof link.title !== 'string' || typeof link.platform !== 'string' || typeof link.category !== 'string'
+      )) {
+        throw new Error('Expected an array of legacy bookmarks.');
       }
+      return links;
+    } catch (error) {
+      throw new Error('Invalid repository.json for local library migration.', { cause: error });
     }
+  }
 
-    // Fall back to seed links
-    if (seedLinks.length > 0) {
-      console.log(`[OmniLinkDB] Initializing database with ${seedLinks.length} seed links...`);
-      this.bulkInsert(seedLinks, workspaceId);
-      console.log(`[OmniLinkDB] Seed initialization complete! Total links: ${this.count(workspaceId)}`);
-    }
+  migrateIfNeeded(seedLinks: LinkItem[] = []): void {
+    const bootstrap = this.db.transaction(() => {
+      if (this.db.prepare('SELECT 1 FROM local_library_bootstrap WHERE id = 1').get()) return;
+
+      const hasLocalLinks = this.db.prepare('SELECT 1 FROM links WHERE workspace_id = ? LIMIT 1');
+      if (hasLocalLinks.get(LOCAL_WORKSPACE_ID)) {
+        this.markLocalLibraryBootstrapped();
+        return;
+      }
+
+      // An empty legacy backup represents an empty library.
+      const links = this.readLegacyLocalLinks() ?? seedLinks;
+      this.importLinks(links, 'merge', LOCAL_WORKSPACE_ID);
+    });
+    bootstrap.immediate();
   }
 
   // Export entire DB to JSON for backups or sync
