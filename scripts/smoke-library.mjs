@@ -297,8 +297,44 @@ try {
   const compact = await target.request(libraryRoute, 200);
   assert.ok(compact.body.links[0].readerVersion);
   assert.ok(JSON.stringify(compact.body).length < 1024);
+  assert.equal(compact.headers.get('content-encoding'), null);
+  const gzipOnly = await target.request(libraryRoute, 200, { headers: { 'Accept-Encoding': 'gzip, identity;q=0' } });
+  assert.equal(gzipOnly.headers.get('content-encoding'), 'gzip');
+  assert.deepEqual(gzipOnly.body, compact.body);
   const article = await target.request('/api/links/large-snapshot/saved-reader', 200);
   assert.ok(article.body.snapshot.contentMarkdown === large.readerSnapshot.contentMarkdown);
+
+  const batch = Array.from({ length: 32 }, (_, i) => ({
+    ...fixture(`transport-${i}`, i % 4 === 0, active.createdAt),
+    notes: `Café ☕ — ${i}`,
+  }));
+  await restore(target, 'replace', batch);
+  const listing = (encoding, options = {}) => target.request(libraryRoute, 200, {
+    ...options, headers: { 'Accept-Encoding': encoding },
+  });
+  const plain = await listing('identity');
+  const compressed = await listing('gzip, deflate, br');
+  assert.equal(plain.body.total, batch.length);
+  assert.deepEqual(compressed.body, plain.body);
+  assert.equal(plain.headers.get('content-encoding'), null);
+  assert.equal(compressed.headers.get('content-encoding'), 'gzip');
+  assert.match(compressed.headers.get('content-type'), /^application\/json/);
+  const compressedSize = Number(compressed.headers.get('content-length'));
+  assert.ok(compressedSize > 0 && compressedSize < Number(plain.headers.get('content-length')));
+  assert.equal(compressed.headers.get('etag'), plain.headers.get('etag'));
+  const unchanged = await target.request(libraryRoute, 304, {
+    headers: { 'Accept-Encoding': 'identity', 'If-None-Match': compressed.headers.get('etag') },
+  });
+  for (const reply of [plain, compressed, unchanged]) assert.match(reply.headers.get('vary'), /Accept-Encoding/i);
+  assert.equal((await listing('gzip;q=0')).headers.get('content-encoding'), null);
+  assert.equal((await listing('GZIP;Q=0, identity')).headers.get('content-encoding'), null);
+  assert.equal((await listing('gzip;q=0.3, identity')).headers.get('content-encoding'), null);
+  const head = await listing('gzip', { method: 'HEAD' });
+  assert.equal(head.body, undefined);
+  assert.equal(head.headers.get('content-encoding'), 'gzip');
+  assert.equal(head.headers.get('content-length'), compressed.headers.get('content-length'));
+  await target.request(libraryRoute, 406, { headers: { 'Accept-Encoding': 'identity;q=0, gzip;q=0' } });
+  assert.equal((await target.request(allRoute, 200)).headers.get('content-encoding'), null);
 
   assert.deepEqual((await restore(target, 'replace', [], 200, { 'X-OmniLink-Workspace': 'local-default' })).body,
     { success: true, count: 0, skipped: 0, total: 0 });
@@ -312,7 +348,7 @@ try {
   assert.equal(savedFeed.autoAiExtract, false);
   assert.equal(savedFeed.lastFetchedAt, undefined);
   assert.equal(savedFeed.unreadCount, 0);
-  console.log('Library smoke test passed: backup round trip, filters, ETags, invalid restores, merge, HEAD, workspace guard, large snapshot, and restart.');
+  console.log('Library smoke test passed: backup round trip, filters, ETags, gzip, invalid restores, merge, HEAD, workspace guard, large snapshot, and restart.');
 } finally {
   await Promise.all(servers.map(server => server.stop()));
   await rm(root, { recursive: true, force: true });

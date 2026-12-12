@@ -1,6 +1,7 @@
 import { DATA_DIR } from './server/dataDirectory';
 import express from 'express';
 import { randomUUID } from 'node:crypto';
+import { gzip } from 'node:zlib';
 import { parseBackup } from './server/backup';
 import path from 'path';
 import fs from 'fs';
@@ -366,10 +367,24 @@ function getFaviconUrl(url: string): string {
 // --- API Endpoints ---
 
 // GET /api/links - Query and filter with ETag / 304 Not Modified support
-app.get('/api/links', (req, res) => {
+app.get('/api/links', (req, res, next) => {
   const keys = Object.keys(req.query);
   const library = req.query.view === 'library';
   const complete = keys.length === (library ? 2 : 1) && req.query.isArchived === 'all';
+  const compactListing = library && complete;
+  // The weak validator covers the same JSON in both encodings. Include Vary
+  // even on a 304 and skip the query and compression when it still matches.
+  if (compactListing) {
+    res.vary('Accept-Encoding');
+    // Express 4 recognizes only lowercase q in encoding preferences.
+    const accepted = req.headers['accept-encoding'];
+    if (accepted) req.headers['accept-encoding'] = accepted.toLowerCase();
+  }
+  const encoding = compactListing ? req.acceptsEncodings('gzip', 'identity') : 'identity';
+  if (!encoding) {
+    res.status(406).end();
+    return;
+  }
   if (complete && localNotModified(req, res, library ? 'library' : 'all')) return;
   if (!keys.length && localNotModified(req, res, 'active')) return;
 
@@ -443,9 +458,22 @@ app.get('/api/links', (req, res) => {
       break;
   }
 
-  res.json({
-    total: results.length,
-    links: results,
+  const listing = { total: results.length, links: results };
+  if (encoding !== 'gzip') {
+    res.json(listing);
+    return;
+  }
+
+  const json = Buffer.from(JSON.stringify(listing));
+  res.type('application/json');
+  if (json.length < 1024 && req.acceptsEncodings('identity')) {
+    res.send(json);
+    return;
+  }
+  gzip(json, { level: 1 }, (error, compressed) => {
+    if (res.destroyed) return;
+    if (error) return next(error);
+    res.set('Content-Encoding', 'gzip').send(compressed);
   });
 });
 
