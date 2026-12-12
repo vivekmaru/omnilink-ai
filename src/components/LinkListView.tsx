@@ -60,10 +60,11 @@ export const LinkListView: React.FC<LinkListViewProps> = ({
 
   return (
     <div className="@container rounded-xl border border-(--card-border) bg-surface text-xs text-(--ink-muted)">
-      <table aria-label="Bookmarks" className="w-full table-fixed text-left">
-        <thead className="border-b border-(--card-border) [&_th]:font-medium">
-          <tr>
-            <th scope="col" className="w-9 @xl:w-11">
+      {/* Explicit roles preserve table semantics when rows use CSS Grid for layout. */}
+      <table role="table" aria-label="Bookmarks" className="bookmark-list w-full text-left">
+        <thead role="rowgroup" className="border-b border-(--card-border) [&_th]:font-medium">
+          <tr role="row">
+            <th role="columnheader" scope="col">
               <label className="flex h-10 cursor-pointer items-center justify-center">
                 <input
                   type="checkbox"
@@ -77,17 +78,17 @@ export const LinkListView: React.FC<LinkListViewProps> = ({
                 />
               </label>
             </th>
-            <th scope="col" className="w-9" aria-label="Starred" />
-            <th scope="col" className="pl-1 @xl:pl-3">Title</th>
-            <th scope="col" className="hidden w-40 @3xl:table-cell">Category</th>
-            <th scope="col" className="hidden w-40 @5xl:table-cell">Tags</th>
-            <th scope="col" className="hidden w-20 @xl:table-cell">Status</th>
-            <th scope="col" className="w-10 @md:w-20 @md:pr-3 @md:text-right">
+            <th role="columnheader" scope="col" aria-label="Starred" />
+            <th role="columnheader" scope="col" className="pl-1 @xl:pl-3">Title</th>
+            <th role="columnheader" scope="col" className="hidden @3xl:table-cell">Category</th>
+            <th role="columnheader" scope="col" className="hidden @5xl:table-cell">Tags</th>
+            <th role="columnheader" scope="col" className="hidden @xl:table-cell">Status</th>
+            <th role="columnheader" scope="col" className="@md:pr-3 @md:text-right">
               <span className="sr-only @md:not-sr-only">Actions</span>
             </th>
           </tr>
         </thead>
-        <tbody className="divide-y divide-(--card-border)">
+        <tbody role="rowgroup" className="divide-y divide-(--card-border)">
           {links.map((link) => {
             const isSelected = selected.has(link.id);
             const title = link.title || link.url;
@@ -96,11 +97,12 @@ export const LinkListView: React.FC<LinkListViewProps> = ({
             const tags = link.tags?.join(', ');
             return (
               <tr
+                role="row"
                 key={link.id}
                 onClick={() => onOpenDetail(link)}
                 className={isSelected ? 'cursor-pointer bg-accent/10' : 'cursor-pointer hover:bg-accent/5'}
               >
-                <td onClick={(event) => event.stopPropagation()}>
+                <td role="cell" onClick={(event) => event.stopPropagation()}>
                   <label className="flex h-10 cursor-pointer items-center justify-center">
                     <input
                       type="checkbox"
@@ -111,7 +113,7 @@ export const LinkListView: React.FC<LinkListViewProps> = ({
                     />
                   </label>
                 </td>
-                <td onClick={(event) => event.stopPropagation()}>
+                <td role="cell" onClick={(event) => event.stopPropagation()}>
                   <button
                     type="button"
                     className={action}
@@ -123,7 +125,7 @@ export const LinkListView: React.FC<LinkListViewProps> = ({
                     <Star className={link.isFavorite ? 'size-4 fill-current text-amber-600 dark:text-amber-400' : 'size-4'} />
                   </button>
                 </td>
-                <td className="py-3 pr-1 pl-1 @xl:pr-6 @xl:pl-3">
+                <td role="cell" className="py-3 pr-1 pl-1 @xl:pr-6 @xl:pl-3">
                   <button
                     type="button"
                     title={title}
@@ -137,16 +139,16 @@ export const LinkListView: React.FC<LinkListViewProps> = ({
                     {summary}
                   </p>
                 </td>
-                <td className="hidden truncate pr-4 @3xl:table-cell" title={link.category}>
+                <td role="cell" className="hidden truncate pr-4 @3xl:table-cell" title={link.category}>
                   {link.category || '—'}
                 </td>
-                <td className="hidden truncate pr-4 @5xl:table-cell" title={tags}>
+                <td role="cell" className="hidden truncate pr-4 @5xl:table-cell" title={tags}>
                   {tags || '—'}
                 </td>
-                <td className="hidden font-medium @xl:table-cell">
+                <td role="cell" className="hidden font-medium @xl:table-cell">
                   <span className={link.readStatus === 'reading' ? 'text-accent' : undefined}>{status}</span>
                 </td>
-                <td className="relative @md:pr-2" onClick={(event) => event.stopPropagation()}>
+                <td role="cell" className="relative @md:pr-2" onClick={(event) => event.stopPropagation()}>
                   <CopyLink url={link.url} title={title} />
                   <a href={link.url} target="_blank" rel="noopener noreferrer" className={action}
                     aria-label={`Open ${title} in a new tab`} title="Open in a new tab">

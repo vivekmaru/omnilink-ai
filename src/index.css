@@ -237,3 +237,49 @@
 @media (prefers-reduced-motion: reduce) {
   .animate-card-entrance { animation: none; }
 }
+
+/* Native table layout needs every cell to size its columns. Sharing a grid
+   template lets the browser defer each offscreen row independently. */
+.bookmark-list,
+.bookmark-list > :is(thead, tbody) {
+  display: block;
+}
+
+.bookmark-list tr {
+  display: grid;
+  grid-template-columns: 2.25rem 2.25rem minmax(0, 1fr) 2.5rem;
+  align-items: center;
+}
+
+.bookmark-list td {
+  min-width: 0;
+  align-self: stretch;
+  align-content: center;
+}
+.bookmark-list tbody tr {
+  min-height: 5.25rem;
+  content-visibility: auto;
+  /* min-height includes the divider. Estimating the content height too
+     would add one pixel per skipped row and shift Back navigation. */
+  contain-intrinsic-block-size: auto 0;
+}
+
+/* Match the visible cells at the list's container breakpoints. */
+@container (min-width: 28rem) {
+  .bookmark-list tr { grid-template-columns: 2.25rem 2.25rem minmax(0, 1fr) 5rem; }
+}
+
+@container (min-width: 36rem) {
+  .bookmark-list tr { grid-template-columns: 2.75rem 2.25rem minmax(0, 1fr) 5rem 5rem; }
+  .bookmark-list tbody tr {
+    min-height: 4.5rem;
+  }
+}
+
+@container (min-width: 48rem) {
+  .bookmark-list tr { grid-template-columns: 2.75rem 2.25rem minmax(0, 1fr) 10rem 5rem 5rem; }
+}
+
+@container (min-width: 64rem) {
+  .bookmark-list tr { grid-template-columns: 2.75rem 2.25rem minmax(0, 1fr) 10rem 10rem 5rem 5rem; }
+}

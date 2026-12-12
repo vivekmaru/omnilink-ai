@@ -104,6 +104,14 @@ These are medians from three fresh headless Chromium contexts per production bui
 | JavaScript heap used, bytes | 45,002,280 | 22,802,092 | 49.3% |
 | Chromium embedder heap used, bytes | 84,409,528 | 46,077,448 | 45.4% |
 
+List view also keeps every bookmark mounted. A shared column layout lets Chromium skip layout of offscreen rows. The row minimum height includes its divider to prevent cumulative scroll drift. Using the same fixture, each run switched to List, waited for 7,500 rows and allowed 500 ms before garbage collection.
+
+| List measure | Before at `72d57fc` | After | Reduction |
+| --- | ---: | ---: | ---: |
+| Document elements | 292,829 | 195,328 | 33.3% |
+| JavaScript heap used, bytes | 92,572,180 | 72,015,584 | 22.2% |
+| Chromium embedder heap used, bytes | 471,810,080 | 145,479,128 | 69.2% |
+
 The following checks use disposable local data. For the scrolling checks, the fixture contains 1,000 links with 750 active cards.
 
 | Scenario | Action | Expected result |
@@ -111,6 +119,7 @@ The following checks use disposable local data. For the scrolling checks, the fi
 | Selection across filters | Select A, search for only B, switch to List, then clear search | Both checkboxes are clear. A stays deselected and batch actions cannot affect it. |
 | Narrow library | Open Topic clusters at 390 px, search for a saved title, then switch to List | Matching bookmarks appear. The layout switch remains reachable. |
 | Keyboard and scrolling | Scroll or jump down the grid, open Actions, press Escape, open a title and go back | Focus returns to Actions on Escape. The previous row returns within two pixels at 390, 1024 and 1440 px with short and mixed titles. |
+| List accessibility | Find the final title, select it, clear it, copy the URL, open with Enter and return | The title stays searchable. The selection header reflects the visible rows. Back restores the last row at 320, 390, 768, 1024 and 1440 px. |
 | Capture | At 320 × 480, open Add link and enter a duplicate URL. In bulk mode paste one saved URL and the same new URL twice | Save and Cancel stay visible. Exact matches offer merge or replace. Only one new bookmark is submitted. |
 | Recovery | Return HTTP 503 on the first listing with no cached data, restore the endpoint, then retry | A retry prompt leads to the library. An empty successful listing instead offers Add link and Restore backup. |
 
