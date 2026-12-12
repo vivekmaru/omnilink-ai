@@ -71,6 +71,27 @@ Only use `replace` to overwrite the current workspace. The entire change commits
 
 ---
 
+### `GET /api/rss/feeds`
+
+Returns the workspace subscriptions. Each feed has a stable `id`. Match it to the bookmark's `feedId`, since multiple feeds may have the same title. `unreadCount` excludes archived posts. `repoItemsCount` includes every post from that feed.
+
+### `POST /api/rss/feeds`
+
+Send the feed URL and optional title, site URL, description, category, default tags, AI preference, poll interval and initial sync preference. With a known feed URL, the following request saves the subscription without fetching posts immediately.
+
+```json
+{
+  "url": "https://example.org/feed.xml",
+  "title": "Project notes",
+  "defaultTags": ["engineering"],
+  "autoAiExtract": false,
+  "initialSync": false,
+  "pollIntervalMinutes": 60
+}
+```
+
+Local background polling checks due times once a minute. Manual sync ignores the schedule. A single-feed sync can return an `error` alongside zero new items. Check `errors` after syncing all feeds because some subscriptions may have succeeded.
+
 ## ⚡ 2. Mobile Ingress & Quick Capture
 
 ### `POST /api/share/quick`

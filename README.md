@@ -48,7 +48,7 @@ Engineered with a refined **Linear × Raycast × Arc** dark developer aesthetic,
 - **Kanban Board**: Drag-and-drop workflow across Unread, Reading, and Reviewed lanes.
 - **Semantic Topic Clusters**: Run a clustering request on demand. The server uses Gemini or a heuristic fallback.
 - **Conversational Ask Repo AI**: Natural language RAG synthesis grounded over your library with similarity badges.
-- **RSS & Atom Feed Ingestion**: Auto-discover and subscribe to developer blogs with OPML import/export.
+- **RSS & Atom Feed Ingestion**: Subscribe to developer blogs, import or export OPML, and select a feed’s unread count to see its active unread articles. Clear the feed filter to return to the library. Local mode checks each minute for subscriptions due to sync. Manual sync runs immediately. Multi-user mode requires manual sync.
 - **Zero-Knowledge Encrypted Backups**: Client-side AES-GCM 256-bit passphrase vault encryption.
 
 ---
