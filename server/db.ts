@@ -1263,7 +1263,9 @@ export class OmniLinkDB {
   tryReserveAiUsage(input: Omit<AiUsageRecord, 'createdAt' | 'status'>, quotaUnits: number): AiUsageRecord | null {
     const tx = this.db.transaction(() => {
       const since = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1)).toISOString();
-      const used = this.getAiUsageTotal(input.workspaceId, since);
+      // Include active reservations when admitting concurrent requests, but do
+      // not treat failed attempts as consumed quota in the user-facing total.
+      const used = this.getAiUsageCommittedTotal(input.workspaceId, since);
       if (used + input.weightedUnits > quotaUnits) return null;
       return this.recordAiUsage({ ...input, status: 'reserved' });
     });
@@ -1307,12 +1309,42 @@ export class OmniLinkDB {
     }));
   }
 
+  getAiAttemptStats(workspaceId: string, since: string, until: string) {
+    const filter = `FROM ai_usage WHERE workspace_id = ? AND created_at >= ? AND created_at < ?
+      AND status IN ('completed', 'failed')`;
+    type Group = Pick<AiUsageRecord, 'model' | 'operation' | 'status'> & { attempts: number };
+    type Recent = Pick<AiUsageRecord, 'id' | 'model' | 'operation' | 'status' | 'createdAt' | 'inputTokens' | 'outputTokens'>;
+    // Keep the totals and the latest rows on one SQLite read snapshot.
+    return this.db.transaction(() => {
+      const groups = this.db.prepare<[string, string, string], Group>(`
+        SELECT model, operation, status, COUNT(*) AS attempts
+        ${filter} GROUP BY model, operation, status
+      `).all(workspaceId, since, until);
+      const recent = this.db.prepare<[string, string, string], Recent>(`
+        SELECT id, model, operation, status, created_at AS createdAt,
+          input_tokens AS inputTokens, output_tokens AS outputTokens
+        ${filter} ORDER BY created_at DESC, rowid DESC LIMIT 30
+      `).all(workspaceId, since, until);
+      return { groups, recent };
+    })();
+  }
+
+  getAiUsageBalance(workspaceId: string, since: string) {
+    return this.db.prepare<[string, string], { used: number; reserved: number }>(`
+      SELECT COALESCE(SUM(CASE WHEN status = 'completed' THEN weighted_units END), 0) AS used,
+             COALESCE(SUM(CASE WHEN status = 'reserved' THEN weighted_units END), 0) AS reserved
+      FROM ai_usage
+      WHERE workspace_id = ? AND created_at >= ? AND status IN ('completed', 'reserved')
+    `).get(workspaceId, since)!;
+  }
+
   getAiUsageTotal(workspaceId: string, since: string): number {
-    const row = this.db.prepare(`
-      SELECT COALESCE(SUM(weighted_units), 0) AS total
-      FROM ai_usage WHERE workspace_id = ? AND created_at >= ?
-    `).get(workspaceId, since) as { total: number };
-    return Number(row.total) || 0;
+    return this.getAiUsageBalance(workspaceId, since).used;
+  }
+
+  getAiUsageCommittedTotal(workspaceId: string, since: string): number {
+    const { used, reserved } = this.getAiUsageBalance(workspaceId, since);
+    return used + reserved;
   }
 
   /** Close an isolated/test database connection. */

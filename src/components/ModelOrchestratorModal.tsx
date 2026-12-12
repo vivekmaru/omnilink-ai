@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Cpu,
   Zap,
@@ -38,7 +38,7 @@ export const ModelOrchestratorModal: React.FC<ModelOrchestratorModalProps> = ({
   variant = 'modal',
 }) => {
   const [stats, setStats] = useState<ModelOrchestratorStats | null>(null);
-  const [aiUsage, setAiUsage] = useState<{ used: number; limit: number | null; remaining: number | null; resetAt?: string } | null>(null);
+  const [aiUsage, setAiUsage] = useState<Awaited<ReturnType<typeof ApiService.getAiUsage>> | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<'models' | 'logs' | 'simulator'>('models');
   
@@ -54,31 +54,53 @@ export const ModelOrchestratorModal: React.FC<ModelOrchestratorModalProps> = ({
   const [simulatedDecision, setSimulatedDecision] = useState<ModelRouteDecision | null>(null);
   const [simulating, setSimulating] = useState(false);
 
+  const pending = useRef<AbortController | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
   const fetchStats = async () => {
+    if (pending.current) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    const deadline = window.setTimeout(() => controller.abort(), 10_000);
     setLoading(true);
     try {
-      const data = await ApiService.getOrchestratorStats();
-      if (data) {
-        setStats(data);
-      }
-      try {
-        setAiUsage(await ApiService.getAiUsage());
-      } catch {
-        // Older servers may not expose usage yet; keep the dashboard usable.
-        setAiUsage(null);
-      }
-    } catch (err) {
-      console.error('Failed to fetch orchestrator telemetry:', err);
+      await Promise.all([
+        ApiService.getOrchestratorStats(controller.signal).then(data => {
+          if (pending.current !== controller) return;
+          setStats(data);
+          setUnavailable(false);
+        }, () => {
+          if (pending.current === controller) setUnavailable(true);
+        }),
+        ApiService.getAiUsage(controller.signal).then(data => {
+          if (pending.current === controller) setAiUsage(data);
+        }, () => {
+          // Older servers may only support the activity endpoint.
+          if (pending.current === controller) setAiUsage(null);
+        }),
+      ]);
     } finally {
-      setLoading(false);
+      window.clearTimeout(deadline);
+      if (pending.current === controller) {
+        pending.current = null;
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
-    if (isOpen) {
-      fetchStats();
-    }
+    if (!isOpen) return;
+    void fetchStats();
+    const refreshTimer = window.setInterval(() => {
+      if (!document.hidden) void fetchStats();
+    }, 5_000);
+    return () => {
+      window.clearInterval(refreshTimer);
+      pending.current?.abort();
+      pending.current = null;
+    };
   }, [isOpen]);
+
+  const persistedAttempts = stats?.telemetrySource === 'persisted-attempts';
 
   const runSimulator = async () => {
     setSimulating(true);
@@ -157,6 +179,7 @@ export const ModelOrchestratorModal: React.FC<ModelOrchestratorModalProps> = ({
               </span>
             )}
 
+            {unavailable && <span role="status" className="text-xs text-amber-600">Activity refresh failed</span>}
             <button
               id="orchestrator-refresh-btn"
               onClick={fetchStats}
@@ -188,11 +211,11 @@ export const ModelOrchestratorModal: React.FC<ModelOrchestratorModalProps> = ({
                   {aiUsage.used.toLocaleString()} used {aiUsage.limit === null ? '· Unlimited' : `of ${aiUsage.limit.toLocaleString()}`}
                 </span>
               </div>
-              {aiUsage.limit !== null && <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">{Math.max(0, aiUsage.remaining ?? 0).toLocaleString()} units remaining{aiUsage.resetAt ? ` · resets ${new Date(aiUsage.resetAt).toLocaleDateString()}` : ''}</div>}
+              {aiUsage.limit !== null && <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">{Math.max(0, aiUsage.remaining ?? 0).toLocaleString()} units remaining{aiUsage.reserved ? ` · ${aiUsage.reserved.toLocaleString()} reserved` : ''}{aiUsage.resetAt ? ` · resets ${new Date(aiUsage.resetAt).toLocaleDateString()}` : ''}</div>}
             </div>
           )}
           <div className="p-3 rounded-xl bg-black/[0.02] dark:bg-white/[0.02] border border-black/5 dark:border-white/5">
-            <span className="text-xs text-slate-400 block mb-0.5">Total AI Calls</span>
+            <span className="text-xs text-slate-400 block mb-0.5">{persistedAttempts ? 'AI Attempts This Month' : 'Total AI Calls'}</span>
             <span className="text-base font-bold tabular-nums text-slate-900 dark:text-ink">
               {stats?.totalRequests || 0}
             </span>
@@ -201,14 +224,14 @@ export const ModelOrchestratorModal: React.FC<ModelOrchestratorModalProps> = ({
           <div className="p-3 rounded-xl bg-black/[0.02] dark:bg-white/[0.02] border border-black/5 dark:border-white/5">
             <span className="text-xs text-slate-400 block mb-0.5">Est. API Cost</span>
             <span className="text-base font-bold tabular-nums text-accent">
-              {formatCost(stats?.totalEstimatedCostUsd || 0)}
+              {persistedAttempts ? '—' : formatCost(stats?.totalEstimatedCostUsd || 0)}
             </span>
           </div>
 
           <div className="p-3 rounded-xl bg-black/[0.02] dark:bg-white/[0.02] border border-black/5 dark:border-white/5">
             <span className="text-xs text-slate-400 block mb-0.5">Avg Latency</span>
             <span className="text-base font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
-              {stats?.avgLatencyMs || 480} ms
+              {persistedAttempts ? '—' : `${stats?.avgLatencyMs || 480} ms`}
             </span>
           </div>
 
@@ -335,14 +358,14 @@ export const ModelOrchestratorModal: React.FC<ModelOrchestratorModalProps> = ({
                           <div>
                             <span className="text-slate-400 text-xs block">Est. Cost</span>
                             <span className="font-semibold text-accent">
-                              {formatCost(model.estimatedCostUsd || 0)}
+                              {persistedAttempts ? '—' : formatCost(model.estimatedCostUsd || 0)}
                             </span>
                           </div>
 
                           <div className="text-right">
                             <span className="text-slate-400 text-xs block">Avg Latency</span>
                             <span className="font-semibold text-slate-700 dark:text-slate-300">
-                              ~{model.avgLatencyMs}ms
+                              {persistedAttempts ? '—' : `~${model.avgLatencyMs}ms`}
                             </span>
                           </div>
                         </div>
@@ -460,17 +483,17 @@ export const ModelOrchestratorModal: React.FC<ModelOrchestratorModalProps> = ({
                           )}
                         </div>
                         <div className="col-span-2 text-right text-slate-500 dark:text-slate-400 text-xs">
-                          {log.latencyMs} ms
+                          {persistedAttempts ? '—' : `${log.latencyMs} ms`}
                         </div>
                         <div className="col-span-2 text-right text-xs text-accent">
-                          {formatCost(log.estimatedCostUsd || 0)}
+                          {persistedAttempts ? '—' : formatCost(log.estimatedCostUsd || 0)}
                         </div>
                       </div>
                     ))
                   ) : (
                     <div className="py-12 text-center text-xs text-slate-400 space-y-1">
                       <Cpu className="w-6 h-6 mx-auto opacity-40 mb-2" />
-                      <p className="font-medium text-slate-600 dark:text-slate-400">No external AI calls logged in this session yet.</p>
+                      <p className="font-medium text-slate-600 dark:text-slate-400">{persistedAttempts ? 'No external AI attempts logged this month yet.' : 'No external AI calls logged in this session yet.'}</p>
                       <p className="text-slate-400 text-xs">Calls made when adding links, asking Ask Repo AI, or syncing RSS feeds will appear here.</p>
                     </div>
                   )}
