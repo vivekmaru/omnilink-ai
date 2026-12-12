@@ -14,7 +14,13 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  verify:
+    uses: ./.github/workflows/verify.yml
+    permissions:
+      contents: read
+
   build-and-push:
+    needs: verify
     name: Build & Push Multi-Arch Docker Image
     runs-on: ubuntu-latest
     permissions:

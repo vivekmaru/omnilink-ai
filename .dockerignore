@@ -13,3 +13,9 @@ tests
 .DS_Store
 extension
 docs
+
+# Private libraries and local configuration never belong in the build context.
+data/
+.env.*
+*.db
+*.db-*
