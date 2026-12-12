@@ -1,4 +1,7 @@
+import { DATA_DIR } from './server/dataDirectory';
 import express from 'express';
+import { randomUUID } from 'node:crypto';
+import { parseBackup } from './server/backup';
 import path from 'path';
 import fs from 'fs';
 import { createServer as createViteServer } from 'vite';
@@ -6,7 +9,7 @@ import { GoogleGenAI, Type } from '@google/genai';
 import dotenv from 'dotenv';
 import { RssFeedManager, CURATED_DEV_FEEDS } from './server/rssService';
 import { ModelOrchestrator } from './server/modelOrchestrator';
-import { GeminiModelId } from './src/types';
+import type { GeminiModelId, LinkItem, LinkSummary, PlatformType } from './src/types';
 import { analyzeAndSuggestTags } from './src/services/autoTagging';
 import { normalizeUrl, checkDuplicateInLinks } from './src/utils/url';
 import { LOCAL_WORKSPACE_ID, omniDb } from './server/db';
@@ -26,11 +29,11 @@ import {
   AddRssFeedSchema,
 } from './server/validators';
 import {
-  attachEndpointPolicy,
+  attachEndpointPolicy, normalizeRoutePath,
 } from './server/securityBoundary';
 import { describeUnsafeRemoteWarning, loadRuntimeConfig } from './server/runtimeConfig';
 import { createAuthStack } from './server/auth/http';
-import { AiQuotaExceededError, createAiAdmissionMiddleware } from './server/aiUsage';
+import { AiQuotaExceededError, createAiAdmissionMiddleware, currentAiUsagePermit } from './server/aiUsage';
 
 dotenv.config();
 
@@ -43,7 +46,14 @@ const authStackPromise = createAuthStack(runtimeConfig, omniDb);
 // limits apply per client instead of to the proxy's own address.
 app.set('trust proxy', runtimeConfig.trustProxy);
 
-app.use(express.json({ limit: '10mb' }));
+// Authorize backup uploads before allocating space for their reader snapshots.
+const parseJson = express.json({ limit: '10mb' });
+app.use((req, res, next) => {
+  const path = normalizeRoutePath(req.path);
+  if (path.startsWith('/auth/') || path.startsWith('/api/')) res.setHeader('Cache-Control', 'private, no-store');
+  if (req.method === 'POST' && path === '/api/import') return next();
+  parseJson(req, res, next);
+});
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 app.use(attachEndpointPolicy);
 app.use(async (req, res, next) => {
@@ -91,6 +101,9 @@ app.get(['/health', '/api/health'], (req, res) => {
 // Lazy Google GenAI Client
 let genAiClient: GoogleGenAI | null = null;
 function getGenAI(): GoogleGenAI | null {
+  // Repository-only operations (including legacy GET quick share) can use
+  // local fallbacks, but must never invoke a paid provider without admission.
+  if (runtimeConfig.mode === 'multi-user' && !currentAiUsagePermit()) return null;
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     return null;
@@ -110,59 +123,9 @@ function getGenAI(): GoogleGenAI | null {
 }
 
 // Data Directory & Persistence
-const DATA_DIR = path.join(process.cwd(), 'data');
 const REPO_FILE = path.join(DATA_DIR, 'repository.json');
 
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-}
-
-export interface LinkSummary {
-  tldr: string;
-  keyTakeaways?: string[];
-  takeaways?: string[];
-  codeSnippets?: string[];
-  quotes?: string[];
-  quote?: string;
-  estimatedReadTimeMinutes?: number;
-}
-
-export type PlatformType =
-  | 'github'
-  | 'reddit_post'
-  | 'reddit_comment'
-  | 'instagram_short'
-  | 'youtube'
-  | 'twitter_x'
-  | 'article'
-  | 'paper'
-  | 'other';
-
-export interface LinkItem {
-  id: string;
-  url: string;
-  title: string;
-  description?: string;
-  author?: string;
-  platform: PlatformType;
-  category: string;
-  tags: string[];
-  summary: LinkSummary;
-  aiSummary?: LinkSummary;
-  thumbnailUrl?: string;
-  faviconUrl?: string;
-  notes?: string;
-  isFavorite: boolean;
-  isArchived: boolean;
-  readStatus: 'unread' | 'reading' | 'read';
-  createdAt: string;
-  updatedAt: string;
-  readingTimeMinutes?: number;
-  aiScore?: number;
-  feedId?: string;
-  feedTitle?: string;
-  isRssFeedItem?: boolean;
-}
+export type { LinkItem, LinkSummary, PlatformType } from './src/types';
 
 // Seed initial realistic data for instant rich experience
 const SEED_LINKS: LinkItem[] = [
@@ -324,28 +287,36 @@ const SEED_LINKS: LinkItem[] = [
 ];
 
 // Initialize and migrate database
-omniDb.migrateIfNeeded(SEED_LINKS);
+if (runtimeConfig.mode === 'local') omniDb.migrateIfNeeded(SEED_LINKS);
 
-function loadLinks(): LinkItem[] {
-  return omniDb.getAllLinks();
-}
-
-function saveLinks(links?: LinkItem[], workspaceId: string = LOCAL_WORKSPACE_ID): void {
+// SQLite is authoritative. Only the local workspace maintains a JSON copy.
+function saveLinks(workspaceId: string = LOCAL_WORKSPACE_ID): void {
   if (workspaceId !== LOCAL_WORKSPACE_ID) return;
-  // SQLite maintains atomic persistence automatically.
-  // Optional backup sync to repository.json for portability:
+  const temporary = REPO_FILE + '.' + randomUUID() + '.tmp';
   try {
-    const all = links || omniDb.getAllLinks();
-    fs.writeFileSync(REPO_FILE, JSON.stringify(all, null, 2), 'utf-8');
+    fs.writeFileSync(temporary, JSON.stringify(omniDb.getAllLinks(workspaceId), null, 2), { mode: 0o600 });
+    fs.renameSync(temporary, REPO_FILE);
   } catch (err) {
     console.error('Error syncing repository backup file:', err);
+    try {
+      fs.rmSync(temporary, { force: true });
+    } catch (cleanupError) {
+      console.error('Error removing incomplete local backup:', cleanupError);
+    }
   }
 }
 
-// Active link repository backed by SQLite & Revision Tracking
-let repoRevision = Date.now();
-let linksDatabase: LinkItem[] = loadLinks();
-const workspaceRevisions = new Map<string, number>([[LOCAL_WORKSPACE_ID, repoRevision]]);
+const processRevision = randomUUID();
+
+function localNotModified(req: express.Request, res: express.Response, scope: string): boolean {
+  if (runtimeConfig.mode !== 'local') return false;
+  const etag = `W/"${scope}-${processRevision}-${omniDb.getChangeVersion()}"`;
+  res.setHeader('ETag', etag);
+  res.setHeader('Cache-Control', 'private, no-cache');
+  if (req.headers['if-none-match'] !== etag) return false;
+  res.status(304).end();
+  return true;
+}
 
 function workspaceFor(req: express.Request): string {
   if (!req.securityContext) throw new Error('Request workspace is unavailable.');
@@ -362,15 +333,6 @@ function respondToAiQuotaError(error: unknown, res: express.Response): boolean {
 
 function linksFor(req: express.Request): LinkItem[] {
   return omniDb.getAllLinks(workspaceFor(req));
-}
-
-// Helper to refresh in-memory reference from SQLite
-function refreshLinksCache(workspaceId: string = LOCAL_WORKSPACE_ID): LinkItem[] {
-  const workspaceLinks = omniDb.getAllLinks(workspaceId);
-  if (workspaceId === LOCAL_WORKSPACE_ID) linksDatabase = workspaceLinks;
-  repoRevision = Date.now();
-  workspaceRevisions.set(workspaceId, repoRevision);
-  return workspaceLinks;
 }
 
 // Helper to detect platform
@@ -403,24 +365,11 @@ function getFaviconUrl(url: string): string {
 
 // GET /api/links - Query and filter with ETag / 304 Not Modified support
 app.get('/api/links', (req, res) => {
-  const workspaceId = workspaceFor(req);
-  const workspaceLinks = linksFor(req);
-  const isUnfiltered = Object.keys(req.query).length === 0;
-  const etag = `W/"links-${workspaceRevisions.get(workspaceId) || 0}-${workspaceLinks.length}"`;
+  const keys = Object.keys(req.query);
+  const complete = keys.length === 1 && req.query.isArchived === 'all';
+  if ((complete || keys.length === 0) && localNotModified(req, res, complete ? 'all' : 'active')) return;
 
-  // The local in-memory revision counter cannot observe writes made by other
-  // multi-user processes (for example MCP). Do not risk a cross-session 304;
-  // multi-user responses are always revalidated from tenant-scoped storage.
-  if (runtimeConfig.mode === 'local' && isUnfiltered) {
-    if (req.headers['if-none-match'] === etag) {
-      res.status(304).end();
-      return;
-    }
-    res.setHeader('ETag', etag);
-    res.setHeader('Cache-Control', 'private, no-cache');
-  }
-
-  let results = [...workspaceLinks];
+  let results = linksFor(req);
   const { q, platform, category, tag, readStatus, isFavorite, isArchived, sort, feedId, isRss } = req.query;
 
   if (q && typeof q === 'string') {
@@ -466,11 +415,8 @@ app.get('/api/links', (req, res) => {
     results = results.filter((item) => item.isFavorite);
   }
 
-  if (isArchived !== 'true') {
-    // Hide archived by default unless requested
-    results = results.filter((item) => !item.isArchived);
-  } else {
-    results = results.filter((item) => item.isArchived);
+  if (isArchived !== 'all') {
+    results = results.filter((item) => item.isArchived === (isArchived === 'true'));
   }
 
   // Sorting
@@ -574,8 +520,7 @@ app.post('/api/links', validateBody(CreateLinkSchema), async (req, res) => {
     };
 
     omniDb.insertLink(newLink, workspaceId);
-    refreshLinksCache(workspaceId);
-    saveLinks(undefined, workspaceId);
+    saveLinks(workspaceId);
 
     // A repository-only save must not trigger any provider call either. The
     // embedding can be indexed later when the user explicitly requests AI
@@ -708,15 +653,13 @@ app.post('/api/share/quick', async (req, res) => {
     };
 
     omniDb.insertLink(newLink, workspaceId);
-    refreshLinksCache(workspaceId);
-    saveLinks(undefined, workspaceId);
+    saveLinks(workspaceId);
 
     // Trigger background vector indexing & full article snapshot
     hybridSearchEngine.indexLink(newLink, getGenAI(), workspaceId).catch(() => {});
     ReadabilityService.extractFromUrl(newLink.url).then((snapshot) => {
       if (snapshot) {
-        omniDb.updateLink(newLink.id, { readerSnapshot: snapshot }, workspaceId);
-        refreshLinksCache(workspaceId);
+        omniDb.updateLink(newLink.id, { readerSnapshot: snapshot }, workspaceId, newLink.url);
       }
     }).catch(() => {});
 
@@ -731,6 +674,9 @@ app.post('/api/share/quick', async (req, res) => {
     res.status(500).json({ error: err.message || 'Quick share processing failed.' });
   }
 });
+
+// Express otherwise dispatches HEAD to the mutating GET handler.
+app.head('/api/share/quick', (_req, res) => { res.sendStatus(204); });
 
 // GET /api/share/quick - Bookmarklet or simple GET ingress
 app.get('/api/share/quick', async (req, res) => {
@@ -780,8 +726,7 @@ app.get('/api/share/quick', async (req, res) => {
   };
 
   omniDb.insertLink(newLink, workspaceId);
-  refreshLinksCache(workspaceId);
-  saveLinks(undefined, workspaceId);
+  saveLinks(workspaceId);
   hybridSearchEngine.indexLink(newLink, getGenAI(), workspaceId).catch(() => {});
 
   res.status(201).json({ success: true, message: `Saved: "${newLink.title}"`, link: newLink });
@@ -797,8 +742,7 @@ app.put('/api/links/:id', validateBody(UpdateLinkSchema), (req, res) => {
     return;
   }
 
-  refreshLinksCache(workspaceId);
-  saveLinks(undefined, workspaceId);
+  saveLinks(workspaceId);
 
   // Re-index updated text embedding in background
   hybridSearchEngine.indexLink(updated, getGenAI(), workspaceId).catch((err) => {
@@ -818,8 +762,7 @@ app.delete('/api/links/:id', (req, res) => {
     return;
   }
 
-  refreshLinksCache(workspaceId);
-  saveLinks(undefined, workspaceId);
+  saveLinks(workspaceId);
   res.json({ success: true, id });
 });
 
@@ -842,8 +785,11 @@ app.get('/api/links/:id/reader', async (req, res) => {
     // Extract fresh article snapshot
     const snapshot = await ReadabilityService.extractFromUrl(link.url);
     if (snapshot) {
-      omniDb.updateLink(id, { readerSnapshot: snapshot }, workspaceId);
-      refreshLinksCache(workspaceId);
+      const updated = omniDb.updateLink(id, { readerSnapshot: snapshot }, workspaceId, link.url);
+      if (!updated) {
+        res.status(409).json({ error: 'The bookmark changed during extraction. Reload to try again.' });
+        return;
+      }
       res.json({ success: true, snapshot, cached: false });
     } else {
       res.status(422).json({ error: 'Unable to parse full article content from target page.' });
@@ -867,8 +813,11 @@ app.post('/api/links/:id/reader/snapshot', async (req, res) => {
 
     const snapshot = await ReadabilityService.extractFromUrl(link.url);
     if (snapshot) {
-      const updated = omniDb.updateLink(id, { readerSnapshot: snapshot }, workspaceId);
-      refreshLinksCache(workspaceId);
+      const updated = omniDb.updateLink(id, { readerSnapshot: snapshot }, workspaceId, link.url);
+      if (!updated) {
+        res.status(409).json({ error: 'The bookmark changed during extraction. Reload to try again.' });
+        return;
+      }
       res.json({ success: true, snapshot, link: updated });
     } else {
       res.status(422).json({ error: 'Failed to extract article content from URL.' });
@@ -907,8 +856,7 @@ app.post('/api/links/batch', validateBody(BatchActionSchema), (req, res) => {
     }
   }
 
-  refreshLinksCache(workspaceId);
-  saveLinks(undefined, workspaceId);
+  saveLinks(workspaceId);
   res.json({ success: true, count: ids.length, total: omniDb.count(workspaceId) });
 });
 
@@ -1014,15 +962,14 @@ app.post('/api/links/merge/:id', validateBody(MergeLinkSchema), async (req, res)
       notes: mergedNotes,
       summary: updatedSummary,
       aiScore: updatedAiScore,
-    }, workspaceId);
+    }, workspaceId, existing.url);
 
     if (!updatedLink) {
-      res.status(500).json({ error: 'Failed to update link in database' });
+      res.status(409).json({ error: 'Bookmark changed during merge.' });
       return;
     }
 
-    refreshLinksCache(workspaceId);
-    saveLinks(undefined, workspaceId);
+    saveLinks(workspaceId);
 
     // Re-index embedding in background
     hybridSearchEngine.indexLink(updatedLink, getGenAI(), workspaceId).catch((err) => {
@@ -1437,9 +1384,12 @@ app.post('/api/ai/extract', async (req, res) => {
           readingTimeMinutes: aiData.readingTimeMinutes || existing.readingTimeMinutes,
           aiScore: aiData.aiScore || existing.aiScore,
           readerSnapshot: aiData.readerSnapshot || existing.readerSnapshot,
-        }, workspaceId);
-        refreshLinksCache(workspaceId);
-        saveLinks(undefined, workspaceId);
+        }, workspaceId, url);
+        if (!updated) {
+          res.status(409).json({ error: 'Bookmark changed during extraction.' });
+          return;
+        }
+        saveLinks(workspaceId);
         if (updated) {
           hybridSearchEngine.indexLink(updated, getGenAI(), workspaceId).catch(() => {});
         }
@@ -1705,18 +1655,8 @@ app.get('/api/ai/embeddings/status', (req, res) => {
 
 // GET /api/stats - Dashboard metrics with ETag support
 app.get('/api/stats', (req, res) => {
-  const workspaceId = workspaceFor(req);
+  if (localNotModified(req, res, 'stats')) return;
   const workspaceLinks = linksFor(req);
-  const etag = `W/"stats-${workspaceRevisions.get(workspaceId) || 0}-${workspaceLinks.length}"`;
-  if (runtimeConfig.mode === 'local') {
-    if (req.headers['if-none-match'] === etag) {
-      res.status(304).end();
-      return;
-    }
-    res.setHeader('ETag', etag);
-    res.setHeader('Cache-Control', 'private, no-cache');
-  }
-
   const total = workspaceLinks.length;
   const unread = workspaceLinks.filter((l) => l.readStatus === 'unread').length;
   const favorites = workspaceLinks.filter((l) => l.isFavorite).length;
@@ -1757,36 +1697,20 @@ app.get('/api/stats', (req, res) => {
 });
 
 // POST /api/import - Restore repository from backup
-app.post('/api/import', (req, res) => {
+app.post('/api/import', express.json({ limit: '50mb' }), (req, res) => {
+  const backup = parseBackup(req.body);
+  if ('error' in backup) {
+    res.status(400).json({ error: backup.error });
+    return;
+  }
+  const workspaceId = workspaceFor(req);
   try {
-    const { links, mode } = req.body;
-    const workspaceId = workspaceFor(req);
-    if (!Array.isArray(links)) {
-      res.status(400).json({ error: 'Invalid links array payload.' });
-      return;
-    }
-
-    if (mode === 'replace') {
-      omniDb.batchDelete(omniDb.getAllLinks(workspaceId).map((link) => link.id), workspaceId);
-      omniDb.bulkInsert(links, workspaceId);
-    } else {
-      // Merge unique by URL
-      const existingUrls = new Set(omniDb.getAllLinks(workspaceId).map((l) => l.url));
-      const additions: LinkItem[] = [];
-      for (const item of links) {
-        if (!existingUrls.has(item.url)) {
-          additions.push(item);
-          existingUrls.add(item.url);
-        }
-      }
-      omniDb.bulkInsert(additions, workspaceId);
-    }
-
-    const updated = refreshLinksCache(workspaceId);
-    saveLinks(undefined, workspaceId);
-    res.json({ success: true, count: links.length, total: updated.length });
-  } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Import failed.' });
+    const result = omniDb.importLinks(backup.links, backup.mode, workspaceId);
+    if (result.count || backup.mode === 'replace') saveLinks(workspaceId);
+    res.json({ success: true, ...result });
+  } catch (error) {
+    console.error('Backup transaction failed', error instanceof Error ? error.name : 'Unknown error');
+    res.status(500).json({ error: 'Import failed. The library was not changed.' });
   }
 });
 
@@ -1863,8 +1787,7 @@ app.post('/api/rss/feeds', validateBody(AddRssFeedSchema), async (req, res) => {
         const syncResult = await RssFeedManager.syncFeed(createdFeed.id, omniDb.getAllLinks(workspaceId), getGenAI(), workspaceId);
         if (syncResult.newLinks.length > 0) {
           omniDb.bulkInsert(syncResult.newLinks, workspaceId);
-          refreshLinksCache(workspaceId);
-          saveLinks(undefined, workspaceId);
+          saveLinks(workspaceId);
           newItemsCount = syncResult.newLinks.length;
           hybridSearchEngine.runBackgroundIndexing(getGenAI(), workspaceId).catch(() => {});
         }
@@ -1917,8 +1840,7 @@ app.delete('/api/rss/feeds/:id', (req, res) => {
     if (deleteAssociatedLinks === 'true') {
       const associatedLinks = omniDb.getAllLinks(workspaceId).filter((l) => l.feedId === id);
       omniDb.batchDelete(associatedLinks.map((l) => l.id), workspaceId);
-      refreshLinksCache(workspaceId);
-      saveLinks(undefined, workspaceId);
+      saveLinks(workspaceId);
     }
 
     res.json({ success: true, id });
@@ -1952,8 +1874,7 @@ app.post('/api/rss/feeds/:id/sync', async (req, res) => {
     
     if (result.newLinks.length > 0) {
       omniDb.bulkInsert(result.newLinks, workspaceId);
-      refreshLinksCache(workspaceId);
-      saveLinks(undefined, workspaceId);
+      saveLinks(workspaceId);
       hybridSearchEngine.runBackgroundIndexing(getGenAI(), workspaceId).catch(() => {});
     }
 
@@ -1979,8 +1900,7 @@ app.post('/api/rss/sync', async (req, res) => {
     
     if (result.newLinks.length > 0) {
       omniDb.bulkInsert(result.newLinks, workspaceId);
-      refreshLinksCache(workspaceId);
-      saveLinks(undefined, workspaceId);
+      saveLinks(workspaceId);
       hybridSearchEngine.runBackgroundIndexing(getGenAI(), workspaceId).catch(() => {});
     }
 
@@ -2040,8 +1960,7 @@ app.post('/api/rss/opml/import', async (req, res) => {
         const syncRes = await RssFeedManager.syncAllEnabledFeeds(omniDb.getAllLinks(workspaceId), getGenAI(), workspaceId);
         if (syncRes.newLinks.length > 0) {
           omniDb.bulkInsert(syncRes.newLinks, workspaceId);
-          refreshLinksCache(workspaceId);
-          saveLinks(undefined, workspaceId);
+          saveLinks(workspaceId);
         }
       } catch (syncErr) {
         if (syncErr instanceof AiQuotaExceededError) throw syncErr;
@@ -2342,12 +2261,18 @@ function getRandomThumbnail(platform: PlatformType): string {
 
 // Global API Error Boundary Middleware
 app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
-  console.error('[OmniLink Server Uncaught Error]:', err);
+  // Parser errors may include the raw body (passwords or decrypted backups).
+  if (err.type === 'entity.too.large' || err.type === 'entity.parse.failed') {
+    const tooLarge = err.type === 'entity.too.large';
+    res.status(tooLarge ? 413 : 400).json({ error: tooLarge ? 'Request exceeds the upload size limit.' : 'Invalid JSON.' });
+    return;
+  }
+  console.error('[OmniLink Server Uncaught Error]', err.name);
   if (res.headersSent) {
     return next(err);
   }
   res.status(err.status || 500).json({
-    error: err.message || 'Internal Server Error',
+    error: 'Request failed.',
     path: req.path,
     timestamp: new Date().toISOString(),
   });
@@ -2425,7 +2350,7 @@ async function start() {
                     readingTimeMinutes: aiRes.readingTimeMinutes || bl.readingTimeMinutes,
                     aiScore: aiRes.aiScore || bl.aiScore,
                     readerSnapshot: aiRes.readerSnapshot || bl.readerSnapshot,
-                  });
+                  }, LOCAL_WORKSPACE_ID, bl.url);
                 }
               } else {
                 omniDb.updateLink(bl.id, {
@@ -2439,7 +2364,6 @@ async function start() {
               console.warn(`[AutoHeal] Skipped ${bl.id}:`, healErr);
             }
           }
-          refreshLinksCache();
           saveLinks();
           console.log(`[AutoHeal] Re-extraction complete for ${brokenLinks.length} items.`);
         }
@@ -2454,7 +2378,6 @@ async function start() {
           const syncResult = await RssFeedManager.syncAllEnabledFeeds(omniDb.getAllLinks(), getGenAI());
           if (syncResult.newLinks.length > 0) {
             omniDb.bulkInsert(syncResult.newLinks);
-            refreshLinksCache();
             saveLinks();
             console.log(`[RSS Background Sync] Ingested ${syncResult.newLinks.length} new items into unread list.`);
             hybridSearchEngine.runBackgroundIndexing(getGenAI()).catch(() => {});

@@ -153,7 +153,7 @@ export class HybridSearchEngine {
     try {
       const text = HybridSearchEngine.formatLinkForEmbedding(link);
       const vector = await this.generateEmbedding(text, genAi);
-      this.db.storeEmbedding(link.id, vector, genAi ? 'gemini-embedding-001' : 'term-hash-v1', text, workspaceId);
+      this.db.storeEmbedding(link.id, vector, genAi ? 'gemini-embedding-001' : 'term-hash-v1', text, workspaceId, link.url);
     } catch (err) {
       if (err instanceof AiQuotaExceededError) throw err;
       console.warn(`[HybridSearch] Failed to index link ${link.id}:`, err);

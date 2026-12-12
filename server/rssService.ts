@@ -1,3 +1,4 @@
+import { DATA_DIR } from './dataDirectory';
 import fs from 'fs';
 import path from 'path';
 import { GoogleGenAI, Type } from '@google/genai';
@@ -11,12 +12,7 @@ import { OutboundUrlPolicyError, assertResponseMediaType, readResponseText, read
 type StoredRssFeed = RssFeed & { workspaceId: string };
 
 // Storage paths
-const DATA_DIR = path.join(process.cwd(), 'data');
 const RSS_FEEDS_FILE = path.join(DATA_DIR, 'rss_feeds.json');
-
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-}
 
 // Initial Curated Subscriptions Seed
 export const CURATED_DEV_FEEDS: Array<Omit<RssFeed, 'id' | 'createdAt' | 'updatedAt' | 'totalFetchedCount'>> = [
