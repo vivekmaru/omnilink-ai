@@ -1,4 +1,4 @@
-const CACHE_NAME = 'omnilink-pwa-v1';
+const CACHE_NAME = 'omnilink-pwa-v2';
 const PRECACHE_ASSETS = [
   '/',
   '/index.html',
@@ -21,7 +21,7 @@ self.addEventListener('activate', (event) => {
     caches.keys().then((keys) => {
       return Promise.all(
         keys.map((key) => {
-          if (key !== CACHE_NAME) {
+          if (key.startsWith('omnilink-pwa-') && key !== CACHE_NAME) {
             return caches.delete(key);
           }
         })
@@ -34,25 +34,20 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
-  // Network-first for API routes
-  if (url.pathname.startsWith('/api/')) {
-    return;
-  }
+  // Cache only the public shell and hashed build assets. Session responses,
+  // API data, share URLs and provider callbacks must never enter CacheStorage.
+  if (event.request.method !== 'GET' || url.origin !== self.location.origin || url.search ||
+      (!PRECACHE_ASSETS.includes(url.pathname) && !url.pathname.startsWith('/assets/'))) return;
 
-  // Stale-while-revalidate for static assets
-  event.respondWith(
-    caches.match(event.request).then((cachedResponse) => {
-      const fetchPromise = fetch(event.request).then((networkResponse) => {
-        if (networkResponse && networkResponse.status === 200 && networkResponse.type === 'basic') {
-          const responseToCache = networkResponse.clone();
-          caches.open(CACHE_NAME).then((cache) => {
-            cache.put(event.request, responseToCache);
-          });
-        }
-        return networkResponse;
-      }).catch(() => cachedResponse);
-
-      return cachedResponse || fetchPromise;
-    })
-  );
+  const cache = caches.open(CACHE_NAME);
+  const hit = cache.then(store => store.match(event.request)).catch(() => undefined);
+  const network = fetch(event.request);
+  const refresh = network.then(response => {
+    if (response.ok && response.type === 'basic' && !response.redirected) {
+      const copy = response.clone();
+      return cache.then(store => store.put(event.request, copy));
+    }
+  });
+  event.waitUntil(refresh.catch(error => console.warn('Static refresh failed', error)));
+  event.respondWith(hit.then(cached => cached || network));
 });

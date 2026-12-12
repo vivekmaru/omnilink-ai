@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import type { OmniLinkDB } from './db';
 import type { RuntimeConfig } from './runtimeConfig';
-import type { RequestContext } from './securityBoundary';
+import { normalizeRoutePath, type RequestContext } from './securityBoundary';
 
 export interface AiUsagePermit {
   actorId: string;
@@ -33,7 +33,8 @@ const permits = new AsyncLocalStorage<AiUsagePermit>();
 
 export function createAiAdmissionMiddleware(runtime: RuntimeConfig, db: OmniLinkDB): RequestHandler {
   return (req: Request, res: Response, next: NextFunction) => {
-    if (!isAiOperation(req)) return next();
+    const path = normalizeRoutePath(req.path);
+    if (!isAiOperation(req, path)) return next();
     const context = req.securityContext;
     if (!context) {
       res.status(500).json({ error: 'AI usage context is unavailable.' });
@@ -43,7 +44,7 @@ export function createAiAdmissionMiddleware(runtime: RuntimeConfig, db: OmniLink
       res.status(403).json({ error: 'Service token lacks required scope: ai:execute.' });
       return;
     }
-    const permit = buildPermit(context, req, runtime, db);
+    const permit = buildPermit(context, req, operationFor(path), runtime, db);
     if (!permit.unlimited) {
       const estimated = estimateWeightedUnits(JSON.stringify(req.body || {}).length, permit.model);
       if (runtime.quotaMonthlyUnits === null) {
@@ -188,11 +189,11 @@ export function assertAiQuota(context: RequestContext, db: OmniLinkDB, quotaMont
   if (used + estimatedUnits > quotaMonthlyUnits) throw new Error('AI usage quota exhausted.');
 }
 
-function buildPermit(context: RequestContext, req: Request, runtime: RuntimeConfig, db: OmniLinkDB): AiUsagePermit {
+function buildPermit(context: RequestContext, req: Request, operation: string, runtime: RuntimeConfig, db: OmniLinkDB): AiUsagePermit {
   return {
     actorId: context.actor.id,
     workspaceId: context.workspace.id,
-    operation: operationFor(req),
+    operation,
     model: typeof req.body?.preferredModel === 'string' ? req.body.preferredModel : 'auto',
     source: context.authMethod === 'service-token' ? 'api-service-token' : 'browser',
     requestId: req.get('x-request-id') || randomUUID(),
@@ -202,31 +203,31 @@ function buildPermit(context: RequestContext, req: Request, runtime: RuntimeConf
   };
 }
 
-function isAiOperation(req: Request): boolean {
+function isAiOperation(req: Request, path: string): boolean {
   // Read-only telemetry, usage, and status endpoints must remain available
   // when a workspace is exhausted; quota admission applies to work that can
   // invoke a provider or enqueue an AI job, not to inspecting its status.
   if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return false;
   if (req.endpointPolicy === 'ai:execute') return true;
-  if (req.method === 'POST' && req.path.startsWith('/api/ai/') && req.path !== '/api/ai/route-preview') return true;
-  if (req.path === '/api/share/quick') return true;
+  if (req.method === 'POST' && path.startsWith('/api/ai/') && path !== '/api/ai/route-preview') return true;
+  if (req.method === 'POST' && path === '/api/share/quick') return true;
   // Saving a link without enrichment is a repository operation, not an AI
   // operation.  Do not reserve quota (or reject the save) in that mode.
-  if (req.method === 'POST' && req.path === '/api/links') return req.body?.autoAiExtract !== false;
-  if (req.method === 'PUT' && /^\/api\/links\/[^/]+$/.test(req.path)) return true;
-  if (req.path.includes('/merge/')) return req.body?.autoAiExtract === true;
-  if (req.path.includes('/rss/sync') || req.path.endsWith('/sync')) return true;
-  if (req.method === 'POST' && req.path === '/api/rss/feeds') return req.body?.initialSync !== false;
-  if (req.method === 'POST' && req.path === '/api/rss/opml/import') return req.body?.initialSync !== false;
+  if (req.method === 'POST' && path === '/api/links') return req.body?.autoAiExtract !== false;
+  if (req.method === 'PUT' && /^\/api\/links\/[^/]+$/.test(path)) return true;
+  if (path.includes('/merge/')) return req.body?.autoAiExtract === true;
+  if (path.includes('/rss/sync') || path.endsWith('/sync')) return true;
+  if (req.method === 'POST' && path === '/api/rss/feeds') return req.body?.initialSync !== false;
+  if (req.method === 'POST' && path === '/api/rss/opml/import') return req.body?.initialSync !== false;
   return false;
 }
 
-function operationFor(req: Request): string {
-  if (req.path.includes('/embeddings')) return req.path.includes('/reindex') ? 'embedding-indexing' : 'embedding-query';
-  if (req.path.includes('/ask')) return 'qa';
-  if (req.path.includes('/cluster')) return 'clustering';
-  if (req.path.includes('/rss/')) return 'rss-processing';
-  if (req.path.includes('/suggest-tags')) return 'auto-tagging';
+function operationFor(path: string): string {
+  if (path.includes('/embeddings')) return path.includes('/reindex') ? 'embedding-indexing' : 'embedding-query';
+  if (path.includes('/ask')) return 'qa';
+  if (path.includes('/cluster')) return 'clustering';
+  if (path.includes('/rss/')) return 'rss-processing';
+  if (path.includes('/suggest-tags')) return 'auto-tagging';
   return 'extraction';
 }
 

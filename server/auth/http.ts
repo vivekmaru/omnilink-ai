@@ -7,6 +7,7 @@ import { readResponseJson } from '../outboundUrlPolicy';
 import {
   LOCAL_REQUEST_CONTEXT,
   canAccessPolicy,
+  normalizeRoutePath,
   type EndpointPolicy,
   type RequestContext,
 } from '../securityBoundary';
@@ -90,9 +91,7 @@ export async function createAuthStack(runtime: RuntimeConfig, db: OmniLinkDB): P
 
 export function createContextResolver(db: OmniLinkDB): RequestHandler {
   return (req, res, next) => {
-    // Keep the SPA shell and static assets public so AuthGate can render the
-    // sign-in screen before an authenticated session exists.
-    if (isPublicFrontendPath(req.path) || isPublicAuthPath(req.path) || req.path === '/health' || req.path === '/api/health') return next();
+    if (isPublicRequestPath(req.path)) return next();
     const authorization = req.get('authorization');
     if (authorization) {
       const match = /^Bearer ([^\s]+)$/.exec(authorization);
@@ -127,9 +126,16 @@ export function createContextResolver(db: OmniLinkDB): RequestHandler {
 }
 
 function authorizeRequest(req: Request, res: Response, next: NextFunction): void {
-  if (isPublicFrontendPath(req.path) || isPublicAuthPath(req.path) || req.path === '/health' || req.path === '/api/health') return next();
+  if (isPublicRequestPath(req.path)) return next();
   if (!req.securityContext || !req.endpointPolicy) {
     res.status(500).json({ error: 'Security boundary is not initialized.' });
+    return;
+  }
+  // An account can change in another tab. This header is a precondition only.
+  // The authenticated context always determines which workspace is accessible.
+  const expected = req.get('X-OmniLink-Workspace');
+  if (expected && expected !== req.securityContext?.workspace.id) {
+    res.status(409).json({ error: 'The signed-in workspace changed. Reload before continuing.', code: 'WORKSPACE_CHANGED' });
     return;
   }
   if (!canAccessPolicy(req.securityContext, req.endpointPolicy)) {
@@ -139,13 +145,16 @@ function authorizeRequest(req: Request, res: Response, next: NextFunction): void
   next();
 }
 
-function isPublicFrontendPath(pathname: string): boolean {
-  return !pathname.startsWith('/api/') && !pathname.startsWith('/auth/');
+function isPublicRequestPath(pathname: string): boolean {
+  const path = normalizeRoutePath(pathname);
+  if (PUBLIC_AUTH_PATHS.has(path) || path === '/health' || path === '/api/health') return true;
+  // The SPA shell and static assets must load before AuthGate has a session.
+  return path !== '/api' && !path.startsWith('/api/') && path !== '/auth' && !path.startsWith('/auth/');
 }
 
 export function createCsrfMiddleware(appOrigin: string): RequestHandler {
   return (req, res, next) => {
-    if (SAFE_METHODS.has(req.method) || isPublicAuthPath(req.path) || req.securityContext?.authMethod !== 'session') return next();
+    if (SAFE_METHODS.has(req.method) || req.securityContext?.authMethod !== 'session') return next();
     const source = req.get('origin') || refererOrigin(req.get('referer'));
     if (source !== appOrigin) {
       res.status(403).json({ error: 'Cross-site request rejected.' });
@@ -162,7 +171,7 @@ function createCorsMiddleware(appOrigin: string): RequestHandler {
       res.setHeader('Access-Control-Allow-Origin', appOrigin);
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-OmniLink-Workspace');
       res.setHeader('Access-Control-Allow-Methods', 'GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS');
     }
     if (req.method === 'OPTIONS') {
@@ -480,10 +489,6 @@ export function parseCookies(header: string | undefined): Record<string, string>
     try { result[key] = decodeURIComponent(pair.slice(separator + 1).trim()); } catch { /* reject malformed value by omission */ }
   }
   return result;
-}
-
-function isPublicAuthPath(path: string): boolean {
-  return PUBLIC_AUTH_PATHS.has(path);
 }
 
 function refererOrigin(value: string | undefined): string | null {

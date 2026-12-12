@@ -27,15 +27,18 @@ function responseStub() {
 afterEach(() => cleanups.splice(0).forEach((cleanup) => cleanup()));
 
 describe('mode-aware request context resolution', () => {
-  it('allows the unauthenticated SPA shell but still protects API routes', () => {
-    const db = database();
+  it.each(['/', '/AUTH/PROVIDERS/', '/AUTH/PASSWORD/LOGIN/', '/API/HEALTH/'])('allows public path %s without a session', (path) => {
     const next = vi.fn();
-    createContextResolver(db)({ path: '/', method: 'GET', get: () => undefined } as any, responseStub(), next);
+    createContextResolver(database())({ path, get: () => undefined } as any, responseStub(), next);
     expect(next).toHaveBeenCalledOnce();
+  });
 
-    const apiResponse = responseStub();
-    createContextResolver(db)({ path: '/api/links', method: 'GET', get: () => undefined } as any, apiResponse, vi.fn());
-    expect(apiResponse.statusCode).toBe(401);
+  it.each(['/api/links', '/API/LINKS/', '/AUTH/SESSION/', '/AUTH/LOGOUT/', '/API/AUTH/SESSION/'])('requires authentication for %s', (path) => {
+    const res = responseStub();
+    const next = vi.fn();
+    createContextResolver(database())({ path, get: () => undefined } as any, res, next);
+    expect(res.statusCode).toBe(401);
+    expect(next).not.toHaveBeenCalled();
   });
 
   it('resolves sessions and bearer tokens to their persisted workspace', () => {
@@ -96,10 +99,10 @@ describe('mode-aware request context resolution', () => {
     expect(db.revokeServiceToken(token.id, identity.user.id, identity.membership.workspaceId)).toBe(true);
   });
 
-  it('rejects cross-site session mutations while allowing bearer clients', () => {
+  it.each(['/api/links', '/API/LINKS/', '/AUTH/LOGOUT/'])('requires same-origin session mutations on %s', (path) => {
     const middleware = createCsrfMiddleware('https://app.example.test');
     const sessionReq: any = {
-      method: 'POST', path: '/api/links', securityContext: { authMethod: 'session' },
+      method: 'POST', path, securityContext: { authMethod: 'session' },
       get: (name: string) => name.toLowerCase() === 'origin' ? 'https://evil.example.test' : undefined,
     };
     const res = responseStub();

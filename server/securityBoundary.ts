@@ -72,8 +72,14 @@ export function attachLocalRequestContext(req: Request, _res: Response, next: Ne
   next();
 }
 
+/** Match Express's default routing for our ASCII route names without decoding parameters. */
+export function normalizeRoutePath(pathname: string): string {
+  const path = pathname.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+  return path.length > 1 && path.endsWith('/') ? path.slice(0, -1) : path;
+}
+
 export function classifyEndpointPolicy(req: Request): EndpointPolicy {
-  const path = req.path.startsWith('/api') ? req.path : `/api${req.path}`;
+  const path = normalizeRoutePath(req.path);
   if (path === '/health' || path === '/api/health') return 'health:read';
   if (path.startsWith('/api/ai/')) {
     return path.includes('/embeddings/reindex') ? 'repository:admin' : 'ai:execute';
@@ -89,7 +95,7 @@ export function classifyEndpointPolicy(req: Request): EndpointPolicy {
   if (path === '/api/import') return 'repository:admin';
   if (path.includes('/batch')) return 'repository:admin';
   if (path.includes('/rss/')) {
-    if (req.method === 'GET') return 'repository:read';
+    if (req.method === 'GET' || req.method === 'HEAD') return 'repository:read';
     if (path.includes('/sync') || path.includes('/opml/import')) return 'repository:admin';
     if (req.method === 'DELETE') return 'repository:delete';
     return 'repository:write';
