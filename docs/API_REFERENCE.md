@@ -186,7 +186,7 @@ Trigger a fresh Mozilla Readability DOM parse and Markdown generation for a link
 
 ### `GET /api/ai/usage`
 
-The active workspace's monthly allowance resets at midnight UTC on the first day of the month. `used` counts completed units. `reserved` holds capacity for pending requests. Failed and released attempts consume no capacity. For a limit of 100 with 30 used and 10 reserved, `remaining` is 60. Local mode returns null for both limit and remaining. An interrupted process may leave reservations until the next monthly reset.
+The active workspace's monthly allowance resets at midnight UTC on the first day of the month. `used` counts completed units. `reserved` holds capacity for pending requests. Failed and released attempts consume no capacity. For a limit of 100 with 30 used and 10 reserved, `remaining` is 60. Local mode returns null for both limit and remaining. Live requests and provider calls renew their reservations every minute. A reservation stops reducing available capacity five minutes after its last renewal or creation. A restart preserves fresh reservations because another process may still be working. A pending call that crosses the UTC month boundary reserves capacity in the new month until it finishes or expires.
 
 ### `GET /api/ai/orchestrator-stats`
 

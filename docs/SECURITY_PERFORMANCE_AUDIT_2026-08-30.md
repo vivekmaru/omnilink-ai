@@ -5,11 +5,11 @@
 
 ## Engineering roadmap
 
-Updated 12 December 2026 against `a6c6fb7` and the dependency, library, quota and RSS review branches. The August findings below describe the original system. Use [the current architecture](../ARCHITECTURE.md) for implemented behavior and the [product requirements](../PRD.md) for intended features.
+Updated 12 December 2026 against `a7fedab` and the quota recovery branch. The August findings below describe the original system. Use [the current architecture](../ARCHITECTURE.md) for implemented behavior and the [product requirements](../PRD.md) for intended features.
 
 OmniLink helps developers and researchers capture, read and retrieve links across the web app, extension, mobile and MCP clients. Preserving the library and isolating each workspace take priority over new retrieval features. Small work fits one component, medium work crosses components, and large work needs a migration or coordinated rollout.
 
-### Delivered on the review branches
+### Implemented changes
 
 | Priority and evidence | Change and impact | Acceptance evidence | Effort |
 | --- | --- | --- | --- |
@@ -17,6 +17,8 @@ OmniLink helps developers and researchers capture, read and retrieve links acros
 | P0 · HTTP route spelling affected access checks. Session responses were eligible for service worker caching. | Normalize route policy and AI admission, check expected workspace against the session before mutation and cache public assets only. Deny development access to private storage. | Policy, password, client and service worker regressions. A synthetic Vite database request returned 403. | M |
 | P0 · The baseline npm audit reported 2 critical, 8 high and 8 moderate findings. No PR verification job existed. | [PR #26](https://github.com/vivekmaru/omnilink-ai/pull/26) refreshes both locks and gates container publication. | Clean npm install, tests, typecheck and build passed. Both audits reported zero findings at verification time. | S |
 | P0 · Multi-user AI activity previously came from process-wide logs. Failed attempts consumed quota. | [PR #9](https://github.com/vivekmaru/omnilink-ai/pull/9) uses monthly workspace totals, reserves pending units, releases failures and returns only the newest 30 redacted entries. | SQLite tests cover two workspaces, an empty workspace, restart, retries and 40 attempts with tied timestamps. All 156 tests passed serially. | M |
+| P1 · An interrupted process held eight of ten units after restart. A missing embedding also left a pending charge. | Expire holds after five minutes without renewal. Keep active calls reserved across response completion and release failed embeddings. | [Recovery tests](../tests/aiReservationRecovery.test.ts) cover SQLite restart, legacy rows, concurrent calls, HTTP background work and UTC rollover. | M |
+| P1 · Rejected bookmark edits and deletes appeared successful. | [PR #29](https://github.com/vivekmaru/omnilink-ai/pull/29) preserves edits for retry, restores rejected deletes and keeps local drafts separate. | Client tests and browser checks covered rejection, retry, undo and concurrent changes. The merged tree at `a7fedab` matches the 275-test integration build. | M |
 | P1 · RSS sync refreshed only feed metadata. Matching a display title mixed subscriptions. The request validator dropped subscription settings. | Refresh links on ingestion, filter by feed ID, count active unread items in SQL and respect the AI switch and polling interval. | Chromium verified two equal titles, clearing the filter and navigation from Settings with simulated sync and a real library server. HTTP smoke checks settings on restart. | M |
 | P1 · Default listing hid archives from backup. The browser treated rejected imports as successful. Startup could reseed a cleared library. | Fetch all records for backup, refresh after merge, show actual counts and persist completion of local bootstrap. | Chromium verified archived reader reload, JSON and encrypted downloads, merge, duplicate retry, invalid input and re-export. Restart test preserved an empty library with a stale JSON mirror. | M |
 | P2 · Revalidation and writes loaded redundant copies of the workspace. Tests could open a developer's SQLite file. | Use SQLite change counters before listing, remove unused in-memory mirror and redirect test storage to temporary directories. | Separate-connection invalidation test, distinct active and full listing validators, test sentinel unchanged. | S |
@@ -29,7 +31,6 @@ The combined #26, #27 and #9 tree passed 236 tests plus typecheck, build and the
 
 | Priority | Evidence and effect | Approach and dependency | Acceptance | Effort |
 | --- | --- | --- | --- | --- |
-| P1 | A crash can leave an AI reservation active until the next month. | Add expiring reservations with safe renewal for long provider calls. Depends on #9. | Restart during a call. Expired holds release capacity and concurrent live requests remain bounded. | M |
 | P1 | A fresh offline launch cannot verify the session in `AuthGate`. The service worker caches public assets only. | Design read-only local access to previously saved snapshots while preserving a live identity check for hosted workspaces. Requires local-mode identification. | Open a cached article offline after restart on a trusted local device. A signed-out hosted user cannot open a cached library. | M |
 | P1 | Browser imports accept up to 50 MiB of decoded JSON. Larger libraries can exceed the limit. | Support staged, bounded imports with an explicit final commit. Depends on transactional restore and representative snapshot sizes. | Round trip a larger encrypted library. Interrupt before final commit and verify the original library is intact. | L |
 | P1 | Phase 1 and 2 still need deployed identity and outbound-network acceptance. | Use a staging identity provider and controlled networking fixtures under the [release checklist](PHASE_2_OUTBOUND_NETWORKING.md). | Verify two workspaces, revocation, denied destinations, bounded replies and redacted diagnostics. | M |

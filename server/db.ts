@@ -8,6 +8,11 @@ import { PASSWORD_ISSUER } from './auth/password';
 
 const DB_FILE = path.join(DATA_DIR, 'omnilink.db');
 export const LOCAL_WORKSPACE_ID = 'local-default';
+const AI_RESERVATION_TTL_MS = 5 * 60_000;
+
+function reservationCutoff(now: Date): string {
+  return new Date(now.getTime() - AI_RESERVATION_TTL_MS).toISOString();
+}
 
 export type WorkspaceRole = 'owner' | 'editor' | 'viewer';
 
@@ -286,9 +291,14 @@ export class OmniLinkDB {
     // Safe column migrations for databases created before tenant ownership.
     // SQLite applies a constant DEFAULT to existing rows, which backfills all
     // legacy data into the single local workspace without a data rewrite.
-    this.addColumnIfMissing('links', 'workspace_id TEXT NOT NULL DEFAULT \'local-default\'');
-    this.addColumnIfMissing('links', 'reader_snapshot TEXT');
-    this.addColumnIfMissing('embeddings', 'workspace_id TEXT NOT NULL DEFAULT \'local-default\'');
+    // HTTP and MCP can start together. Lock before checking for missing columns.
+    this.db.transaction(() => {
+      this.addColumnIfMissing('links', 'workspace_id TEXT NOT NULL DEFAULT \'local-default\'');
+      this.addColumnIfMissing('links', 'reader_snapshot TEXT');
+      // Existing holds use their original creation time until the first renewal.
+      this.addColumnIfMissing('ai_usage', 'renewed_at TEXT');
+      this.addColumnIfMissing('embeddings', 'workspace_id TEXT NOT NULL DEFAULT \'local-default\'');
+    }).immediate();
     this.removeLegacyGlobalUrlUniqueness();
 
     this.db.exec(`
@@ -303,6 +313,7 @@ export class OmniLinkDB {
       CREATE INDEX IF NOT EXISTS idx_links_created_at ON links(created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_embeddings_workspace ON embeddings(workspace_id);
       CREATE INDEX IF NOT EXISTS idx_embeddings_workspace_link ON embeddings(workspace_id, link_id);
+      CREATE INDEX IF NOT EXISTS idx_ai_usage_pending ON ai_usage(workspace_id) WHERE status = 'reserved';
     `);
   }
 
@@ -1332,16 +1343,34 @@ export class OmniLinkDB {
     return record;
   }
 
-  tryReserveAiUsage(input: Omit<AiUsageRecord, 'createdAt' | 'status'>, quotaUnits: number): AiUsageRecord | null {
+  tryReserveAiUsage(
+    input: Omit<AiUsageRecord, 'createdAt' | 'status'>,
+    quotaUnits: number,
+    replaceId?: string,
+  ): AiUsageRecord | null {
     const tx = this.db.transaction(() => {
-      const since = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1)).toISOString();
-      // Include active reservations when admitting concurrent requests, but do
-      // not treat failed attempts as consumed quota in the user-facing total.
-      const used = this.getAiUsageCommittedTotal(input.workspaceId, since);
-      if (used + input.weightedUnits > quotaUnits) return null;
-      return this.recordAiUsage({ ...input, status: 'reserved' });
+      const now = new Date();
+      const since = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
+      // Transfer the request hold to the provider under the same writer lock.
+      this.db.prepare(`
+        UPDATE ai_usage SET weighted_units = 0, status = 'released'
+        WHERE workspace_id = ? AND status = 'reserved'
+          AND (id = ? OR COALESCE(renewed_at, created_at) <= ?)
+      `).run(input.workspaceId, replaceId ?? null, reservationCutoff(now));
+      const { used, reserved } = this.getAiUsageBalance(input.workspaceId, since, now);
+      if (used + reserved + input.weightedUnits > quotaUnits) return null;
+      return this.recordAiUsage({ ...input, status: 'reserved', createdAt: now.toISOString() });
     });
-    return tx();
+    return tx.immediate();
+  }
+
+  renewAiUsageReservation(workspaceId: string, id: string): boolean {
+    const now = new Date();
+    return this.db.prepare(`
+      UPDATE ai_usage SET renewed_at = ?
+      WHERE workspace_id = ? AND id = ? AND status = 'reserved'
+        AND COALESCE(renewed_at, created_at) > ?
+    `).run(now.toISOString(), workspaceId, id, reservationCutoff(now)).changes === 1;
   }
 
   recordAiUsageReplacingReservation(
@@ -1401,13 +1430,16 @@ export class OmniLinkDB {
     })();
   }
 
-  getAiUsageBalance(workspaceId: string, since: string) {
-    return this.db.prepare<[string, string], { used: number; reserved: number }>(`
-      SELECT COALESCE(SUM(CASE WHEN status = 'completed' THEN weighted_units END), 0) AS used,
-             COALESCE(SUM(CASE WHEN status = 'reserved' THEN weighted_units END), 0) AS reserved
-      FROM ai_usage
-      WHERE workspace_id = ? AND created_at >= ? AND status IN ('completed', 'reserved')
-    `).get(workspaceId, since)!;
+  getAiUsageBalance(workspaceId: string, since: string, now = new Date()) {
+    // A pending call crossing midnight will be charged when it completes.
+    return this.db.prepare<[string, string, string, string], { used: number; reserved: number }>(`
+      SELECT
+        (SELECT COALESCE(SUM(weighted_units), 0) FROM ai_usage
+         WHERE workspace_id = ? AND status = 'completed' AND created_at >= ?) AS used,
+        (SELECT COALESCE(SUM(weighted_units), 0) FROM ai_usage
+         WHERE workspace_id = ? AND status = 'reserved'
+           AND COALESCE(renewed_at, created_at) > ?) AS reserved
+    `).get(workspaceId, since, workspaceId, reservationCutoff(now))!;
   }
 
   getAiUsageTotal(workspaceId: string, since: string): number {
