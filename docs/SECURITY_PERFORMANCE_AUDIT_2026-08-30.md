@@ -5,7 +5,7 @@
 
 ## Engineering roadmap
 
-Updated 12 December 2026 against `a7fedab` and the quota recovery branch. The August findings below describe the original system. Use [the current architecture](../ARCHITECTURE.md) for implemented behavior and the [product requirements](../PRD.md) for intended features.
+Updated 12 December 2026 against `4c16d2f` and the bookmark download branch. The August findings below describe the original system. Use [the current architecture](../ARCHITECTURE.md) for implemented behavior and the [product requirements](../PRD.md) for intended features.
 
 OmniLink helps developers and researchers capture, read and retrieve links across the web app, extension, mobile and MCP clients. Preserving the library and isolating each workspace take priority over new retrieval features. Small work fits one component, medium work crosses components, and large work needs a migration or coordinated rollout.
 
@@ -38,6 +38,17 @@ Local Node 26.5.1 comparison against `a7fedab`, using the same SQLite files with
 | 1,000 | 9.14 ms | 3.24 ms | 9.60 ms | 4.54 ms | 1,285 |
 | 10,000 | 173.26 ms | 31.69 ms | 199.21 ms | 39.34 ms | 1,330 |
 
+### Initial bookmark download
+
+The web app now requests `view=library` and loads saved article bodies on demand. A local comparison with the full listing on `4c16d2f` used Node 26.5.1 and the same SQLite files upgraded in place. One quarter of bookmarks were archived. Each had 4,000 characters of saved reader text. Three warm-ups preceded 21 HTTP 200 requests per case over fresh loopback connections, measured through JSON parsing. The sizes are uncompressed JSON. Every bookmark field apart from the body and its version marker matched in the same order.
+
+| Bookmarks | Full bytes | Compact bytes | Full median | Compact median | Full p95 | Compact p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 4,603,690 | 477,800 | 20.06 ms | 7.20 ms | 24.64 ms | 11.23 ms |
+| 10,000 | 46,096,691 | 4,827,801 | 397.54 ms | 61.05 ms | 558.38 ms | 78.10 ms |
+
+These timings cover the listing API. Savings depend on saved article size. Chromium checks covered retry, offline reopening during a session, archived articles, edits and matching JSON and decrypted backups including unopened articles.
+
 ### Open work in priority order
 
 | Priority | Evidence and effect | Approach and dependency | Acceptance | Effort |
@@ -46,7 +57,7 @@ Local Node 26.5.1 comparison against `a7fedab`, using the same SQLite files with
 | P1 | Browser imports accept up to 50 MiB of decoded JSON. Larger libraries can exceed the limit. | Support staged, bounded imports with an explicit final commit. Depends on transactional restore and representative snapshot sizes. | Round trip a larger encrypted library. Interrupt before final commit and verify the original library is intact. | L |
 | P1 | Phase 1 and 2 still need deployed identity and outbound-network acceptance. | Use a staging identity provider and controlled networking fixtures under the [release checklist](PHASE_2_OUTBOUND_NETWORKING.md). | Verify two workspaces, revocation, denied destinations, bounded replies and redacted diagnostics. | M |
 | P2 | Phase 3 admission is present. Background indexing still uses a process-wide busy flag in `server/hybridSearch.ts`. | Schedule bounded work per workspace after quota accounting is reconciled. | Simultaneous workspaces make progress with independent cancellation, retry and budget accounting. | M |
-| P2 | Phase 4 remains open. Unconditional list reads materialize full snapshots and vector search scans the workspace. | Benchmark representative libraries. Add opt-in cursor pages and snapshot-free listings. Keep complete export separate. | Page through tied timestamps without gaps or duplicates. Record p50, p95 and transferred bytes at 1k and 10k links against the same fixture. | L |
+| P2 | Phase 4 remains open. The compact listing still returns every bookmark and vector search scans the workspace. | Add opt-in cursor pages with stable ordering. Preserve complete exports and full-library filtering. | Page through tied timestamps without gaps or duplicates. Record p50, p95 and transferred bytes at 1k and 10k links against the same fixture. | L |
 | P2 | Phase 5 lacks hosted image and device acceptance. The baseline entry JS measured 304.73 kB raw and 89.12 kB gzip against an unspecified 150 kB target. | Verify Linux images on both target architectures and define the bundle metric with product owners. | Fresh start, persistent restart and read/write smoke pass. CI reports both raw and compressed sizes. | M |
 | P3 | Web search filters substrings in `src/App.tsx`. Hybrid retrieval is available through HTTP and MCP. | Offer explicit hybrid search alongside local filtering after quota handling is stable. | A semantic match appears, filters still work, offline fallback and quota errors are visible. | M |
 | P3 | Extension and mobile clients use separate ingress paths and setup instructions. | Exercise current extension, installed PWA and Shortcut with scoped credentials on target devices. | Each surface saves once, reports duplicates and handles revocation without exposing a credential. | M |

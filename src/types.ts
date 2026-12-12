@@ -57,6 +57,8 @@ export interface LinkItem {
   feedId?: string;
   feedTitle?: string;
   isRssFeedItem?: boolean;
+  /** The compact library listing omits the saved body until the article opens. */
+  readerVersion?: string;
   readerSnapshot?: ReaderSnapshot;
 }
 

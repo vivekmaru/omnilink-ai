@@ -11,7 +11,7 @@ import {
   ArrowLeft,
   RotateCw,
 } from 'lucide-react';
-import { LinkItem, ReadStatus } from '../types';
+import { LinkItem, ReadStatus, ReaderSnapshot } from '../types';
 import { ApiAuthenticationError, ApiHttpError, ApiService, isLocalDraft } from '../services/api';
 import { analyzeAndSuggestTags } from '../services/autoTagging';
 import { MarkdownRenderer } from './MarkdownRenderer';
@@ -20,6 +20,7 @@ interface LinkArticlePageProps {
   link: LinkItem;
   onBack: () => void;
   onUpdateLink: (updated: LinkItem) => void;
+  onReaderLoaded: (source: LinkItem, snapshot: ReaderSnapshot, updatedAt?: string, readerVersion?: string) => void;
   onReloadLibrary: () => Promise<boolean>;
   onOpenExportModal?: (link: LinkItem) => void;
 }
@@ -36,6 +37,9 @@ const fieldClass =
 const iconButtonClass =
   'p-2 rounded-full text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-black/5 dark:hover:bg-white/10 transition-colors cursor-pointer';
 
+const readerNoticeClass =
+  'py-10 px-6 rounded-2xl border border-dashed border-black/15 dark:border-white/15 text-center space-y-3';
+
 const PanelSection: React.FC<{ title: string; children: React.ReactNode }> = ({ title, children }) => (
   <section className="space-y-2">
     <h3 className="text-sm font-medium text-slate-500 dark:text-slate-400">{title}</h3>
@@ -47,6 +51,7 @@ export const LinkArticlePage: React.FC<LinkArticlePageProps> = ({
   link,
   onBack,
   onUpdateLink,
+  onReaderLoaded,
   onReloadLibrary,
   onOpenExportModal,
 }) => {
@@ -58,7 +63,10 @@ export const LinkArticlePage: React.FC<LinkArticlePageProps> = ({
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [copiedSnippetIdx, setCopiedSnippetIdx] = useState<number | null>(null);
 
-  const [readerLoading, setReaderLoading] = useState(false);
+  const [readerCapturing, setReaderCapturing] = useState(false);
+  const [readerCaptureFailed, setReaderCaptureFailed] = useState(false);
+  const [readerFailure, setReaderFailure] = useState<{ version: string; reload: boolean } | null>(null);
+  const [readerLoadAttempt, setReaderLoadAttempt] = useState(0);
   const [copiedReaderMd, setCopiedReaderMd] = useState(false);
 
   const [aiQuestion, setAiQuestion] = useState('');
@@ -71,6 +79,9 @@ export const LinkArticlePage: React.FC<LinkArticlePageProps> = ({
   const [reloadFailed, setReloadFailed] = useState(false);
   const localDraft = isLocalDraft(link);
   const previousLink = useRef(link);
+  const workspaceGeneration = ApiService.getWorkspaceGeneration();
+  const shouldLoadReader = !localDraft && !!link.readerVersion && !link.readerSnapshot;
+  const readerVersion = JSON.stringify([workspaceGeneration, link.id, link.url, link.updatedAt, link.readerVersion]);
 
   // Preserve edits while refreshing untouched fields from the server.
   useEffect(() => {
@@ -81,6 +92,23 @@ export const LinkArticlePage: React.FC<LinkArticlePageProps> = ({
     setReadStatus(value => value === before.readStatus ? link.readStatus : value);
     setTags(value => value.join('\n') === before.tags.join('\n') ? link.tags : value);
   }, [link]);
+
+  useEffect(() => {
+    if (!shouldLoadReader) return;
+    const controller = new AbortController();
+    const source = previousLink.current;
+    const isCurrent = () => !controller.signal.aborted && workspaceGeneration === ApiService.getWorkspaceGeneration();
+    void ApiService.fetchSavedReader(source, controller.signal).then(
+      snapshot => {
+        if (isCurrent()) onReaderLoaded(source, snapshot);
+      },
+      error => {
+        const reload = error instanceof ApiHttpError && (error.status === 404 || error.status === 409);
+        if (isCurrent()) setReaderFailure({ version: readerVersion, reload });
+      },
+    );
+    return () => controller.abort();
+  }, [onReaderLoaded, readerLoadAttempt, readerVersion, shouldLoadReader, workspaceGeneration]);
 
   useEffect(() => {
     if (!savedSuccess) return;
@@ -123,15 +151,31 @@ export const LinkArticlePage: React.FC<LinkArticlePageProps> = ({
   };
 
   const handleCaptureReaderSnapshot = async () => {
-    setReaderLoading(true);
+    setReaderCapturing(true);
+    setReaderCaptureFailed(false);
     try {
-      const snapshot = await ApiService.captureReaderSnapshot(link.id);
-      onUpdateLink({ ...link, readerSnapshot: snapshot });
-    } catch (err) {
-      console.error('Failed to capture reader snapshot:', err);
+      const updated = await ApiService.captureReaderSnapshot(link);
+      if (workspaceGeneration !== ApiService.getWorkspaceGeneration()) return;
+      if (updated.readerSnapshot) onReaderLoaded(link, updated.readerSnapshot, updated.updatedAt, updated.readerVersion);
+      else setReaderCaptureFailed(true);
+    } catch {
+      if (workspaceGeneration === ApiService.getWorkspaceGeneration()) setReaderCaptureFailed(true);
     } finally {
-      setReaderLoading(false);
+      setReaderCapturing(false);
     }
+  };
+
+  const handleRetrySavedReader = async () => {
+    if (readerFailure?.reload) {
+      setIsReloading(true);
+      try {
+        if (!await onReloadLibrary()) return;
+      } finally {
+        setIsReloading(false);
+      }
+    }
+    setReaderFailure(null);
+    setReaderLoadAttempt(attempt => attempt + 1);
   };
 
   const handleCopyReaderMarkdown = () => {
@@ -320,37 +364,69 @@ export const LinkArticlePage: React.FC<LinkArticlePageProps> = ({
                     {copiedReaderMd ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
                     <span>{copiedReaderMd ? 'Copied' : 'Copy as Markdown'}</span>
                   </button>
+                  {!localDraft && (
+                    <button
+                      type="button"
+                      onClick={handleCaptureReaderSnapshot}
+                      disabled={readerCapturing}
+                      className="inline-flex items-center gap-1 hover:text-slate-800 dark:hover:text-slate-200 transition-colors disabled:opacity-50 cursor-pointer"
+                    >
+                      <RotateCw className={`w-3 h-3 ${readerCapturing ? 'animate-spin' : ''}`} />
+                      <span>{readerCapturing ? 'Refreshing…' : 'Refresh copy'}</span>
+                    </button>
+                  )}
+                </div>
+              </>
+            ) : shouldLoadReader ? (
+              <div className={readerNoticeClass}>
+                <BookOpen className="w-6 h-6 mx-auto text-slate-400" aria-hidden="true" />
+                {readerFailure?.version === readerVersion ? (
+                  <>
+                    <p role="alert" className="text-sm text-slate-600 dark:text-slate-300">
+                      {readerFailure.reload ? 'The saved article changed or is no longer available.' : 'Couldn’t load the saved article.'}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleRetrySavedReader}
+                      disabled={isReloading}
+                      className="text-sm font-medium text-accent hover:underline cursor-pointer"
+                    >
+                      {readerFailure.reload ? 'Reload library' : 'Retry loading saved article'}
+                    </button>
+                  </>
+                ) : (
+                  <p role="status" className="text-sm text-slate-600 dark:text-slate-300">Loading saved article…</p>
+                )}
+              </div>
+            ) : (
+              <div className={readerNoticeClass}>
+                <BookOpen className="w-6 h-6 mx-auto text-slate-400" />
+                <p className="text-sm text-slate-600 dark:text-slate-300 max-w-sm mx-auto leading-relaxed">
+                  {localDraft
+                    ? 'You can save the article text after this link is saved to the server.'
+                    : "The article text hasn't been saved yet. Save a clean copy to read it here, even if the original goes away."}
+                </p>
+                {!localDraft && (
                   <button
                     type="button"
                     onClick={handleCaptureReaderSnapshot}
-                    disabled={readerLoading}
-                    className="inline-flex items-center gap-1 hover:text-slate-800 dark:hover:text-slate-200 transition-colors disabled:opacity-50 cursor-pointer"
+                    disabled={readerCapturing}
+                    className="inline-flex items-center gap-2 px-4 py-2 bg-accent hover:bg-accent-hover text-on-accent text-sm font-medium rounded-full disabled:opacity-50 transition-colors cursor-pointer"
                   >
-                    <RotateCw className={`w-3 h-3 ${readerLoading ? 'animate-spin' : ''}`} />
-                    <span>{readerLoading ? 'Refreshing…' : 'Refresh copy'}</span>
+                    {readerCapturing ? (
+                      <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                    ) : (
+                      <BookOpen className="w-3.5 h-3.5" />
+                    )}
+                    <span>{readerCapturing ? 'Saving article…' : 'Save article text'}</span>
                   </button>
-                </div>
-              </>
-            ) : (
-              <div className="py-10 px-6 rounded-2xl border border-dashed border-black/15 dark:border-white/15 text-center space-y-3">
-                <BookOpen className="w-6 h-6 mx-auto text-slate-400" />
-                <p className="text-sm text-slate-600 dark:text-slate-300 max-w-sm mx-auto leading-relaxed">
-                  The article text hasn't been saved yet. Save a clean copy to read it here, even if the original goes away.
-                </p>
-                <button
-                  type="button"
-                  onClick={handleCaptureReaderSnapshot}
-                  disabled={readerLoading}
-                  className="inline-flex items-center gap-2 px-4 py-2 bg-accent hover:bg-accent-hover text-on-accent text-sm font-medium rounded-full disabled:opacity-50 transition-colors cursor-pointer"
-                >
-                  {readerLoading ? (
-                    <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                  ) : (
-                    <BookOpen className="w-3.5 h-3.5" />
-                  )}
-                  <span>{readerLoading ? 'Saving article…' : 'Save article text'}</span>
-                </button>
+                )}
               </div>
+            )}
+            {readerCaptureFailed && (
+              <p role="alert" className="text-sm text-slate-600 dark:text-slate-300">
+                {link.readerSnapshot ? 'Couldn’t refresh the saved article.' : 'Couldn’t save the article text.'}
+              </p>
             )}
           </div>
         </div>

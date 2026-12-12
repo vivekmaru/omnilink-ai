@@ -46,6 +46,10 @@ Gemini's `gemini-embedding-001` produces 768-dimensional vectors. The search eng
 
 [server.ts](server.ts) registers the Express routes for bookmarks, bulk actions, reader snapshots, RSS, import, and AI. [server/modelOrchestrator.ts](server/modelOrchestrator.ts) routes web AI operations that use tiered Gemini models. Features such as metadata extraction and repository answers can use heuristic fallbacks.
 
+The web app loads `/api/links?isArchived=all&view=library`. SQLite projects metadata and an opaque `readerVersion` for saved articles. Opening an article reads only that bookmark from `/api/links/:id/saved-reader`. The browser keeps opened bodies alongside the workspace listing when storage permits. Local ETags distinguish the compact list from complete downloads.
+
+Each new or replaced article gets a fresh version, even if a restore reuses the bookmark ID, URL and timestamps. Older rows use the `legacy` marker and the bookmark update time until their snapshot changes. Full listings, local JSON mirrors and backup downloads retain the article content and omit the cache marker.
+
 [server/mcpServer.ts](server/mcpServer.ts) runs in a separate process over stdio with `npm run mcp`. MCP opens SQLite directly. Launch it from the same working directory as the web server to use the same database. See the [agent tool reference](AGENTS.md) and the [MCP integration guide](docs/MCP_INTEGRATION_GUIDE.md).
 
 ## Mobile and extension capture

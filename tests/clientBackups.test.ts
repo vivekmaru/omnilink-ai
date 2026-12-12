@@ -24,6 +24,12 @@ const archived: LinkItem = {
   isArchived: true,
 };
 const snapshotKey = 'omnilink_repository_cache_v1:workspace-a';
+const article = {
+  title: 'Saved article', contentMarkdown: 'Offline reading', wordCount: 2, readingTimeMinutes: 1,
+  extractedAt: '2026-01-01T00:00:00Z',
+};
+const card = { ...archived, readerVersion: 'legacy' };
+const savedReader = () => Response.json({ id: card.id, url: card.url, updatedAt: card.updatedAt, readerVersion: card.readerVersion, snapshot: article });
 
 function response(links: LinkItem[], etag: string): Response {
   return Response.json({ links, total: links.length }, { headers: { etag } });
@@ -54,6 +60,129 @@ describe('workspace backup client', () => {
     ApiService.clearWorkspaceNamespace();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it('keeps library validators separate and downloads full archived snapshots for backup', async () => {
+    const full = { ...archived, readerSnapshot: article };
+    const requests = mockFetch(
+      response([active, card], '"cards"'), new Response(null, { status: 304 }),
+      response([active, full], '"backup"'), response([active, full], '"full"'),
+    );
+    const listing = () => ApiService.fetchAllLinks({ view: 'library' });
+    expect((await listing()).links).toEqual([active, card]);
+    expect((await listing()).notModified).toBe(true);
+    expect((await ApiService.fetchAllLinks({ fresh: true, cacheResult: false })).links).toEqual([active, full]);
+    expect(ApiService.getLocalCache()).toEqual([active, card]);
+    expect((await ApiService.fetchAllLinks()).links).toEqual([active, full]);
+    expect(requests.mock.calls.map(([url, init]) => [url, new Headers(init?.headers).get('if-none-match')])).toEqual([
+      ['/api/links?isArchived=all&view=library', null],
+      ['/api/links?isArchived=all&view=library', '"cards"'],
+      ['/api/links?isArchived=all', null],
+      ['/api/links?isArchived=all', null],
+    ]);
+  });
+
+  it('reuses previously downloaded copies only for the same bookmark version with a saved body', async () => {
+    const full = { ...archived, readerSnapshot: article };
+    const requests = mockFetch(response([full], '"full"'), response([card], '"cards"'),
+      response([{ ...card, updatedAt: '2026-02-01T00:00:00Z' }], '"edited"'),
+      response([full], '"full"'), response([{ ...card, url: active.url }], '"changed"'),
+      response([full], '"full"'), response([archived], '"gone"'));
+    const listing = () => ApiService.fetchAllLinks({ view: 'library' });
+    await ApiService.fetchAllLinks();
+    expect((await listing()).links[0].readerSnapshot).toEqual(article);
+    expect(new Headers(requests.mock.calls[1][1]?.headers).has('if-none-match')).toBe(false);
+    expect((await listing()).links[0].readerSnapshot).toBeUndefined();
+    await ApiService.fetchAllLinks();
+    expect((await listing()).links[0].readerSnapshot).toBeUndefined();
+    await ApiService.fetchAllLinks();
+    expect((await listing()).links[0].readerSnapshot).toBeUndefined();
+  });
+
+  it('opens saved copies on demand and keeps them across revalidation and loss of connectivity', async () => {
+    const requests = mockFetch(response([card], '"cards"'), savedReader(), new Response(null, { status: 304 }));
+    const listing = () => ApiService.fetchAllLinks({ view: 'library' });
+    await listing();
+    expect(requests).toHaveBeenCalledTimes(1);
+    expect(await ApiService.fetchSavedReader(card, new AbortController().signal)).toEqual(article);
+    expect(requests.mock.calls[1][0]).toBe('/api/links/archived/saved-reader');
+    expect((await listing()).links[0].readerSnapshot).toEqual(article);
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Offline')));
+    expect(await listing()).toMatchObject({ isOffline: true, links: [{ readerSnapshot: article }] });
+    ApiService.setWorkspaceNamespace('workspace-b');
+    expect(ApiService.getLocalCache()).toEqual([]);
+  });
+
+  it('keeps the compact listing and device drafts when the opened copy exceeds browser storage', async () => {
+    const draft = { ...active, id: 'local-456', localDraft: true };
+    ApiService.setLocalCache([draft]);
+    mockFetch(response([card], '"cards"'), savedReader());
+    await ApiService.fetchAllLinks({ view: 'library' });
+    vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new Error('Quota exceeded'); });
+    expect(await ApiService.fetchSavedReader(card, new AbortController().signal)).toEqual(article);
+    expect(ApiService.getLocalCache()).toEqual([draft, card]);
+  });
+
+  it('rejects cancelled, mismatched and cross-workspace reader responses', async () => {
+    mockFetch(response([card], '"cards"'), savedReader(),
+      Response.json({ id: card.id, url: active.url, snapshot: article }), savedReader());
+    await ApiService.fetchAllLinks({ view: 'library' });
+    const controller = new AbortController();
+    const aborted = ApiService.fetchSavedReader(card, controller.signal);
+    controller.abort();
+    await expect(aborted).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(ApiService.fetchSavedReader(card, new AbortController().signal)).rejects.toThrow('requested saved article');
+    expect(ApiService.getLocalCache()).toEqual([card]);
+    const pending = ApiService.fetchSavedReader(card, new AbortController().signal);
+    ApiService.setWorkspaceNamespace('workspace-b');
+    await expect(pending).rejects.toThrow('workspace changed');
+    expect(ApiService.getLocalCache()).toEqual([]);
+  });
+
+  it('stores a confirmed capture with the new version and invalidates the old listing validator', async () => {
+    const captured = { ...active, readerVersion: 'new-copy', updatedAt: '2026-03-01T00:00:00Z', readerSnapshot: article };
+    const requests = mockFetch(response([active], '"cards"'), Response.json({ link: captured, snapshot: article }),
+      response([{ ...captured, readerSnapshot: undefined }], '"new"'));
+    await ApiService.fetchAllLinks({ view: 'library' });
+    expect(await ApiService.captureReaderSnapshot(active)).toEqual(captured);
+    expect(ApiService.getLocalCache()).toEqual([captured]);
+    expect((await ApiService.fetchAllLinks({ view: 'library' })).links[0].readerSnapshot).toEqual(article);
+    expect(new Headers(requests.mock.calls[2][1]?.headers).has('if-none-match')).toBe(false);
+  });
+
+  it('keeps an article captured before the first compact listing finishes', async () => {
+    const captured = { ...active, readerVersion: 'captured', readerSnapshot: article };
+    ApiService.setLocalCache([active]);
+    mockFetch(Response.json({ link: captured }));
+    await ApiService.captureReaderSnapshot(active);
+    expect(ApiService.getLocalCache()).toEqual([captured]);
+  });
+
+  it('discards a replaced article even when the restore preserved the ID, URL and timestamps', async () => {
+    const next = { ...card, readerVersion: 'replacement' };
+    mockFetch(response([card], '"first"'), savedReader(), response([next], '"second"'), savedReader());
+    await ApiService.fetchAllLinks({ view: 'library' });
+    await ApiService.fetchSavedReader(card, new AbortController().signal);
+    expect((await ApiService.fetchAllLinks({ view: 'library' })).links).toEqual([next]);
+    await expect(ApiService.fetchSavedReader(next, new AbortController().signal)).rejects.toThrow();
+    expect(ApiService.getLocalCache()).toEqual([next]);
+  });
+
+  it('preserves other offline copies after an oversized capture on a restored server bookmark', async () => {
+    const saved = { ...card, readerSnapshot: article };
+    const legacy = { ...active, id: 'local-123', summary: {
+      tldr: 'Saved locally while the server is unreachable. This item is not synchronized automatically.',
+    } };
+    const captured = { ...legacy, readerVersion: 'second', readerSnapshot: { ...article, contentMarkdown: 'oversized' } };
+    mockFetch(response([saved, legacy], '"cards"'), Response.json({ link: captured }));
+    await ApiService.fetchAllLinks({ view: 'library' });
+    const set = localStorage.setItem.bind(localStorage);
+    vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+      if (value.includes('oversized')) throw new Error('Quota exceeded');
+      set(key, value);
+    });
+    expect((await ApiService.captureReaderSnapshot(legacy)).readerSnapshot).toEqual(captured.readerSnapshot);
+    expect(ApiService.getLocalCache()).toEqual([saved, { ...legacy, localDraft: false, readerVersion: 'second' }]);
   });
 
   it('retains offline drafts across feed refreshes without exporting them or reusing a server validator', async () => {

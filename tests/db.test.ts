@@ -120,6 +120,29 @@ describe('RSS counts', () => {
 });
 
 describe('workspace library restore', () => {
+  it('versions saved copies across replacements while leaving exports complete and unmodified', () => {
+    const db = openTempDb();
+    db.ensureWorkspace('neighbor');
+    const link = makeLink('saved');
+    link.readerSnapshot = {
+      title: 'Title', contentMarkdown: 'Original', wordCount: 1, readingTimeMinutes: 1, extractedAt: link.createdAt,
+    };
+    db.insertLink(link);
+    const [card] = db.getLibraryLinks(LOCAL_WORKSPACE_ID);
+    expect(card.readerSnapshot).toBeUndefined();
+    expect(card.readerVersion).toBeTruthy();
+    expect(db.getLibraryLinks('neighbor')).toEqual([]);
+    expect(db.getLinkById(card.id, 'neighbor')).toBeNull();
+    expect(db.updateLink(link.id, { notes: 'Edited' })?.readerVersion).toBe(card.readerVersion);
+    const changed = { ...link, readerVersion: card.readerVersion, readerSnapshot: { ...link.readerSnapshot, contentMarkdown: 'Replacement' } };
+    db.importLinks([changed], 'replace', LOCAL_WORKSPACE_ID);
+    const [replacement] = db.getLibraryLinks(LOCAL_WORKSPACE_ID);
+    expect(replacement.updatedAt).toBe(card.updatedAt);
+    expect(replacement.readerVersion).not.toBe(card.readerVersion);
+    expect(db.getLinkById(link.id)?.readerVersion).toBe(replacement.readerVersion);
+    expect(db.getAllLinks()[0].readerVersion).toBeUndefined();
+    expect(db.getAllLinks()[0].readerSnapshot?.contentMarkdown).toBe('Replacement');
+  });
   it('merges new URLs without reassigning existing links or losing colliding entries', () => {
     const db = openTempDb();
     db.ensureWorkspace('workspace-a');

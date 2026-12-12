@@ -13,6 +13,7 @@ const artifact = fileURLToPath(new URL('../dist/server.cjs', import.meta.url));
 const activeRoute = '/api/links';
 const archiveRoute = `${activeRoute}?isArchived=true`;
 const allRoute = `${activeRoute}?isArchived=all`;
+const libraryRoute = `${allRoute}&view=library`;
 const emptyLibrary = { total: 0, links: [] };
 
 function fixture(id, isArchived, createdAt) {
@@ -160,6 +161,21 @@ try {
   assert.ok(activeTag && allTag);
   assert.notEqual(activeTag, allTag);
   const conditional = (tag) => ({ headers: { 'If-None-Match': tag } });
+  const library = await source.request(libraryRoute, 200, conditional(allTag));
+  const libraryTag = library.headers.get('etag');
+  assert.ok(libraryTag && libraryTag !== allTag && libraryTag !== activeTag);
+  const cards = backup.body.links.map(({ readerSnapshot, ...link }, i) => ({ ...link, readerVersion: library.body.links[i].readerVersion }));
+  assert.ok(cards.every(card => typeof card.readerVersion === 'string' && card.readerVersion));
+  assert.deepEqual(library.body, { total: 2, links: cards });
+  await source.request(libraryRoute, 304, conditional(libraryTag));
+  await source.request(allRoute, 200, conditional(libraryTag));
+  const filtered = await source.request(libraryRoute + '&q=archived', 200, conditional(libraryTag));
+  assert.deepEqual(filtered.body, { total: 1, links: [cards[1]] });
+  const saved = await source.request('/api/links/archived/saved-reader', 200);
+  assert.deepEqual(saved.body, {
+    id: archived.id, url: archived.url, updatedAt: archived.updatedAt, readerVersion: cards[1].readerVersion, snapshot: archived.readerSnapshot,
+  });
+  await source.request('/api/links/nonexistent/saved-reader', 404);
   const stats = await source.request('/api/stats', 200);
   assert.deepEqual(stats.body, {
     totalLinks: 2, unreadCount: 1, favoritesCount: 1, archivedCount: 1,
@@ -192,6 +208,7 @@ try {
   assert.deepEqual((await target.request('/api/stats', 200, conditional(emptyStats.headers.get('etag')))).body, stats.body);
 
   const extra = fixture('extra', false, '2026-01-03T00:00:00.000Z');
+  delete extra.readerSnapshot;
   await restore(target, 'replace', [extra, { ...active, readStatus: 'invalid' }], 400);
   assert.deepEqual((await target.request(allRoute, 200)).body, backup.body);
   await restore(target, 'replace', [extra, { ...archived, url: extra.url }], 400);
@@ -201,6 +218,9 @@ try {
   assert.deepEqual((await restore(target, 'merge', mergeLinks)).body,
     { success: true, count: 1, skipped: 2, total: 3 });
   const merged = (await target.request(allRoute, 200)).body;
+  const beforeEdit = await target.request(libraryRoute, 200);
+  assert.ok(!beforeEdit.body.links[0].readerVersion);
+  await target.request('/api/links/extra/saved-reader', 404);
   assert.deepEqual(merged.links.map(link => link.id), [extra.id, active.id, archived.id]);
   assert.deepEqual((await restore(target, 'merge', mergeLinks)).body,
     { success: true, count: 0, skipped: 3, total: 3 });
@@ -217,6 +237,8 @@ try {
   });
   const edited = await save('/api/links/extra', 'PUT', { notes: 'First note' });
   assert.equal(edited.body.link.notes, 'First note');
+  const afterEdit = await target.request(libraryRoute, 200, conditional(beforeEdit.headers.get('etag')));
+  assert.equal(afterEdit.body.links[0].notes, 'First note');
   await save('/api/links/extra', 'PUT', { readStatus: 'invalid' }, 400);
   const combined = await save('/api/links/merge/extra', 'POST', {
     mode: 'smart', tags: ['second'], notes: 'Second note', autoAiExtract: false,
@@ -272,6 +294,11 @@ try {
   assert.equal(largeBackup.body.links[0].id, large.id);
   assert.equal(largeBackup.body.links[0].readerSnapshot.contentMarkdown.length, snapshotLength);
   assert.ok(largeBackup.body.links[0].readerSnapshot.contentMarkdown === large.readerSnapshot.contentMarkdown);
+  const compact = await target.request(libraryRoute, 200);
+  assert.ok(compact.body.links[0].readerVersion);
+  assert.ok(JSON.stringify(compact.body).length < 1024);
+  const article = await target.request('/api/links/large-snapshot/saved-reader', 200);
+  assert.ok(article.body.snapshot.contentMarkdown === large.readerSnapshot.contentMarkdown);
 
   assert.deepEqual((await restore(target, 'replace', [], 200, { 'X-OmniLink-Workspace': 'local-default' })).body,
     { success: true, count: 0, skipped: 0, total: 0 });

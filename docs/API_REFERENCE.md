@@ -18,7 +18,10 @@ Retrieve bookmarks with optional sorting and filtering.
   - `readStatus` (string): `unread` | `reading` | `read` | `all`
   - `isFavorite` (boolean): `true` | `false`
   - `isArchived` defaults to active links. Use `true` for archived links only, or `all` for a complete listing.
+  - `view=library` omits `readerSnapshot` and includes an opaque `readerVersion` on bookmarks with saved articles. Omit `view` to include the saved articles for backups.
 - **Response**: `{ "links": LinkItem[], "total": number }`
+
+The web app uses `GET /api/links?isArchived=all&view=library`. This includes archived bookmarks and preserves filtering and sort order. Local clients should reuse an ETag only for the same query and representation.
 
 ### `GET /api/stats`
 
@@ -176,8 +179,12 @@ Trigger background re-indexing of all bookmarks missing dense vector embeddings.
 
 ## 📖 4. Offline Reader Mode & Readability
 
+### `GET /api/links/:id/saved-reader`
+
+Returns `{ id, url, updatedAt, readerVersion, snapshot }` for an existing saved copy in the current workspace. Returns HTTP 404 if the bookmark or saved copy is unavailable. This endpoint never contacts the original site. Reload the listing if the URL or reader version changed.
+
 ### `GET /api/links/:id/reader`
-Retrieve the clean, distraction-free Markdown reader snapshot for a bookmark.
+Returns the stored article or attempts to extract it from the original site when missing.
 - **Response**: `{ "snapshot": ReaderSnapshot }`
 
 ### `POST /api/links/:id/reader/snapshot`
