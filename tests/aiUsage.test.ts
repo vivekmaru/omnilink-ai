@@ -6,6 +6,7 @@ import { OmniLinkDB } from '../server/db';
 import {
   createAiAdmissionMiddleware,
   createServiceAiPermit,
+  assertAiQuota,
   beginAiProviderAttempt,
   AiQuotaExceededError,
   recordAiProviderAttempt,
@@ -14,6 +15,8 @@ import {
 import type { RuntimeConfig } from '../server/runtimeConfig';
 import { classifyEndpointPolicy, type RequestContext } from '../server/securityBoundary';
 import { HybridSearchEngine } from '../server/hybridSearch';
+import { getPersistedOrchestratorStats } from '../server/orchestratorStats';
+import { ModelOrchestrator } from '../server/modelOrchestrator';
 
 const cleanups: Array<() => void> = [];
 function database(): OmniLinkDB {
@@ -125,6 +128,18 @@ describe('AI quota admission and accounting', () => {
     expect(records.map((record) => record.status).sort()).toEqual(['completed', 'failed']);
   });
 
+  it('does not consume monthly quota for failed provider attempts', () => {
+    const db = database();
+    db.ensureWorkspace('workspace-1');
+    db.recordAiUsage({
+      id: 'failed', actorId: 'service-1', workspaceId: 'workspace-1', operation: 'qa', model: 'flash', source: 'test',
+      inputTokens: 100, outputTokens: 0, weightedUnits: 100, status: 'failed',
+    });
+    const monthStart = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1)).toISOString();
+    expect(db.getAiUsageTotal('workspace-1', monthStart)).toBe(0);
+    expect(db.getAiUsageCommittedTotal('workspace-1', monthStart)).toBe(0);
+  });
+
   it('admits each provider attempt atomically before the provider call', async () => {
     const db = database();
     db.ensureWorkspace('workspace-1');
@@ -136,6 +151,87 @@ describe('AI quota admission and accounting', () => {
       recordAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40, outputCharacters: 0, status: 'completed', attempt: 1, reservationId: reservation });
     });
     expect(db.getAiUsageTotal('workspace-1', new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1)).toISOString())).toBe(10);
+  });
+
+  it('frees failed attempt reservations for retries but still blocks concurrent oversubscription', async () => {
+    const db = database();
+    db.ensureWorkspace('workspace-1');
+    const permit = createServiceAiPermit(context, db, 'qa', 'test', 10, 1);
+    await runWithAiUsagePermit(permit, async () => {
+      const first = beginAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40 });
+      expect(() => assertAiQuota(context, db, 10)).toThrow('quota exhausted');
+      expect(() => createServiceAiPermit(context, db, 'qa', 'test', 10, 1)).toThrow(AiQuotaExceededError);
+      recordAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40, status: 'failed', attempt: 1, reservationId: first });
+      const retry = beginAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40 });
+      recordAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40, status: 'completed', attempt: 2, reservationId: retry });
+    });
+    const since = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1)).toISOString();
+    expect(db.getAiUsageTotal('workspace-1', since)).toBe(10);
+    expect(db.getAiUsageCommittedTotal('workspace-1', since)).toBe(10);
+    expect(() => createServiceAiPermit(context, db, 'qa', 'test', 10, 1)).toThrow(AiQuotaExceededError);
+  });
+
+  it('aggregates the whole UTC month but only loads the latest 30 completed or failed attempts', () => {
+    const db = database();
+    const workspaceId = 'workspace-1';
+    db.ensureWorkspace(workspaceId);
+    const model = 'gemini-3.7-flash';
+    const base = {
+      workspaceId, model, operation: 'qa', actorId: 'service-1', source: 'test',
+      inputTokens: 12, outputTokens: 3, weightedUnits: 15, createdAt: '2026-12-01T00:00:00.000Z',
+    };
+    for (let i = 0; i < 40; i++) {
+      db.recordAiUsage({ ...base, id: String(i), status: i % 2 ? 'completed' : 'failed' });
+    }
+    db.recordAiUsage({ ...base, id: 'reserved', status: 'reserved' });
+    db.recordAiUsage({ ...base, id: 'future', status: 'completed', createdAt: '2027-01-01T00:00:00.000Z' });
+    const ledger = vi.spyOn(db, 'getAiUsage');
+    const stats = getPersistedOrchestratorStats(db, workspaceId, ModelOrchestrator.getStats(), new Date('2026-12-12T00:00:00.000Z'));
+    expect(ledger).not.toHaveBeenCalled();
+    expect(stats).toMatchObject({ totalRequests: 40, failureCount: 20, successCount: 20,
+      modelBreakdown: { [model]: 40 }, taskBreakdown: { qa: 40 } });
+    expect(stats.activeModels.find(item => item.id === model)?.status).toBe('degraded');
+    expect(stats.recentLogs.map(item => item.id)).toEqual(Array.from({ length: 30 }, (_, i) => String(39 - i)));
+    expect(stats.recentLogs[0].tokenEstimate).toBe(15);
+  });
+
+  it('persists monthly quota and scoped attempt stats across reopening SQLite', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnilink-restart-'));
+    const file = path.join(dir, 'usage.db');
+    let db = new OmniLinkDB(file);
+    cleanups.push(() => { db.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+    for (const workspaceId of ['workspace-1', 'workspace-2', 'empty']) db.ensureWorkspace(workspaceId);
+    const record = { actorId: 'service-1', operation: 'qa', model: 'gemini-3.7-flash', source: 'test', inputTokens: 10, outputTokens: 0, weightedUnits: 10 };
+    db.recordAiUsage({ ...record, id: 'completed', workspaceId: 'workspace-1', status: 'completed' });
+    db.recordAiUsage({ ...record, id: 'failed', workspaceId: 'workspace-1', status: 'failed' });
+    db.recordAiUsage({ ...record, id: 'old', workspaceId: 'workspace-1', status: 'completed', createdAt: '2000-01-01T00:00:00.000Z' });
+    db.recordAiUsage({ ...record, id: 'other', workspaceId: 'workspace-2', status: 'completed' });
+    db.recordAiUsage({ ...record, id: 'reserved', workspaceId: 'workspace-1', status: 'reserved' });
+    db.recordAiUsage({ ...record, id: 'released', workspaceId: 'workspace-1', status: 'released' });
+    db.close();
+    db = new OmniLinkDB(file);
+    const since = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1)).toISOString();
+    expect(db.getAiUsageTotal('workspace-1', since)).toBe(10);
+    expect(db.getAiUsageBalance('workspace-1', since)).toEqual({ used: 10, reserved: 10 });
+    expect(db.getAiUsageCommittedTotal('workspace-1', since)).toBe(20);
+    const catalog = ModelOrchestrator.getStats();
+    // Seed shared telemetry to prove neither populated nor empty workspaces expose it.
+    catalog.totalRequests = 99;
+    catalog.totalEstimatedCostUsd = 12;
+    catalog.avgLatencyMs = 123;
+    catalog.recentLogs = [{ id: 'other-workspace-secret' } as any];
+    catalog.activeModels[0].usageCount = 99;
+    catalog.activeModels[0].status = 'degraded';
+    catalog.activeModels[0].estimatedCostUsd = 12;
+    const stats = getPersistedOrchestratorStats(db, 'workspace-1', catalog);
+    expect(stats).toMatchObject({ totalRequests: 2, successCount: 1, failureCount: 1, totalEstimatedCostUsd: 0, avgLatencyMs: 0, modelBreakdown: { 'gemini-3.7-flash': 2 }, taskBreakdown: { qa: 2 } });
+    expect(stats.recentLogs.map((log) => log.id).sort()).toEqual(['completed', 'failed']);
+    expect(stats.recentLogs.every((log) => log.targetUrlOrPrompt === '[redacted]')).toBe(true);
+    const empty = getPersistedOrchestratorStats(db, 'empty', catalog);
+    expect(empty).toMatchObject({ totalRequests: 0, successCount: 0, failureCount: 0, recentLogs: [], modelBreakdown: {}, totalEstimatedCostUsd: 0 });
+    expect(empty.activeModels.every((model) => model.usageCount === 0 && model.estimatedCostUsd === 0)).toBe(true);
+    expect(empty.activeModels.every((model) => model.status === 'standby')).toBe(true);
+    expect(catalog.totalRequests).toBe(99);
   });
 
   it('propagates quota denial through hybrid search and indexing', async () => {
