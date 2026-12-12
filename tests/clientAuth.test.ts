@@ -19,6 +19,7 @@ describe('client authentication seams', () => {
     ApiService.clearWorkspaceNamespace();
     ApiService.clearServiceToken();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it('namespaces browser caches and clears the previous workspace on identity switch', () => {
@@ -47,7 +48,7 @@ describe('client authentication seams', () => {
 
     const pending = ApiService.fetchLinks();
     ApiService.setWorkspaceNamespace('workspace-b');
-    resolveFetch(new Response(JSON.stringify({ links: [], total: 0 }), {
+    resolveFetch(new Response(JSON.stringify({ links: [{ id: 'prior-workspace' }], total: 1 }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
     }));
@@ -55,6 +56,21 @@ describe('client authentication seams', () => {
     await expect(pending).resolves.toMatchObject({ links: [], total: 0 });
     expect(localStorage.getItem('omnilink_local_cache_v1:workspace-a')).toBeNull();
     expect(localStorage.getItem('omnilink_local_cache_v1:workspace-b')).toBeNull();
+  });
+
+  it('keeps the current workspace when an old request receives a late 401', async () => {
+    ApiService.setWorkspaceNamespace('workspace-a');
+    let resolveFetch!: (response: Response) => void;
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => { resolveFetch = resolve; })));
+
+    const pending = ApiService.fetchAllLinks();
+    ApiService.setWorkspaceNamespace('workspace-b');
+    ApiService.setLocalCache([]);
+    resolveFetch(new Response('unauthorized', { status: 401 }));
+
+    await expect(pending).rejects.toThrow('workspace changed');
+    expect(ApiService.getWorkspaceNamespace()).toBe('workspace-b');
+    expect(localStorage.getItem('omnilink_local_cache_v1:workspace-b')).toBe('[]');
   });
 
   it('adds an explicitly injected bearer token without persisting or URL-encoding it', async () => {

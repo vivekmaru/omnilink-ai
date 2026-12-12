@@ -27,7 +27,7 @@ interface SettingsPageProps {
   links: LinkItem[];
   filteredLinks: LinkItem[];
   selectedIds: string[];
-  onLinksRestored: (restored: LinkItem[]) => void;
+  onRestore: (links: LinkItem[], generation: number) => Promise<{ message: string; refreshed: boolean }>;
   onSimulateShare: (url: string, title: string) => void;
   onToast: (type: 'success' | 'info' | 'error' | 'ai', message: string) => void;
 }
@@ -40,7 +40,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   links,
   filteredLinks,
   selectedIds,
-  onLinksRestored,
+  onRestore,
   onSimulateShare,
   onToast,
 }) => {
@@ -67,7 +67,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           />
         );
       case 'backup':
-        return <BackupModal {...common} links={links} onLinksRestored={onLinksRestored} />;
+        return <BackupModal {...common} onRestore={onRestore} />;
       case 'tokens':
         return <ServiceTokensModal {...common} />;
     }

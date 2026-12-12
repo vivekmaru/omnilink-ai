@@ -83,22 +83,13 @@ export const ModelOrchestratorModal: React.FC<ModelOrchestratorModalProps> = ({
   const runSimulator = async () => {
     setSimulating(true);
     try {
-      const res = await fetch('/api/ai/route-preview', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          taskType: testTask,
-          url: testUrl,
-          promptText: testSnippet,
-          contentLength: testSnippet.length,
-        }),
+      const decision = await ApiService.previewRoute({
+        taskType: testTask,
+        url: testUrl,
+        promptText: testSnippet,
+        contentLength: testSnippet.length,
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.decision) {
-          setSimulatedDecision(data.decision);
-        }
-      }
+      setSimulatedDecision(decision);
     } catch (err) {
       console.error('Simulator error:', err);
     } finally {

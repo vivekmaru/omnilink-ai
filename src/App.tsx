@@ -61,6 +61,7 @@ export default function App() {
   const [clusters, setClusters] = useState<ClusterGroup[]>([]);
   const [loading, setLoading] = useState(() => ApiService.getLocalCache().length === 0);
   const [syncStatus, setSyncStatus] = useState<'synced' | 'syncing' | 'offline' | 'error'>('synced');
+  const loadRequestRef = useRef(0);
 
   // Toasts & Safe Undo Management
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -385,28 +386,48 @@ export default function App() {
     }
   };
 
-  const loadData = async () => {
+  const loadData = async (fresh = false): Promise<boolean> => {
+    const generation = ApiService.getWorkspaceGeneration();
+    const requestId = ++loadRequestRef.current;
+    const isCurrent = () => requestId === loadRequestRef.current && generation === ApiService.getWorkspaceGeneration();
     // Only show full loading spinner if cache is empty
     if (links.length === 0) {
       setLoading(true);
     }
     setSyncStatus('syncing');
+    void ApiService.fetchStats().then((fetchedStats) => {
+      if (isCurrent()) setStats(fetchedStats);
+    }).catch((e) => console.warn('Failed to load workspace stats:', e));
+
     try {
-      const [fetchedLinksRes, fetchedStats] = await Promise.all([
-        ApiService.fetchLinks(),
-        ApiService.fetchStats(),
-      ]);
-      if (!fetchedLinksRes.notModified) {
-        setLinks(fetchedLinksRes.links);
-      }
-      setStats(fetchedStats);
-      setSyncStatus(fetchedLinksRes.isOffline ? 'offline' : 'synced');
+      const result = await ApiService.fetchAllLinks({ fresh });
+      if (!isCurrent()) return false;
+      setLinks(result.links);
+      setSyncStatus(result.isOffline ? 'offline' : 'synced');
+      return !result.isOffline;
     } catch (e) {
-      console.error('Failed to load links:', e);
-      setSyncStatus('error');
+      if (isCurrent()) {
+        console.error('Failed to load links:', e);
+        setSyncStatus('error');
+      }
+      return false;
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
+  };
+
+  const handleRestore = async (restored: LinkItem[], generation: number) => {
+    ApiService.assertWorkspace(generation);
+    const result = await ApiService.importLinksWithResult(restored, 'merge');
+    ApiService.assertWorkspace(generation);
+    const refreshed = await loadData(true);
+    ApiService.assertWorkspace(generation);
+    const message = `Restore complete. ${result.count} added, ${result.skipped} skipped, ${result.total} total.`;
+    addToast(
+      refreshed ? 'success' : 'info',
+      refreshed ? message : `${message} The links could not refresh. Reload to see the restored links.`,
+    );
+    return { message, refreshed };
   };
 
   const handleFilterChange = (updates: Partial<FilterState>) => {
@@ -677,30 +698,40 @@ export default function App() {
     }
   };
 
-  // Batch actions with atomic backend execution & Undo
+  const runBatchAction = async (ids: string[], action: string, value?: string): Promise<boolean> => {
+    const generation = ApiService.getWorkspaceGeneration();
+    const succeeded = await ApiService.batchAction(ids, action, value).catch(() => false);
+    if (generation !== ApiService.getWorkspaceGeneration()) return false;
+    if (!succeeded) addToast('error', 'Could not apply the batch action.');
+    return succeeded;
+  };
+
   const handleBatchDelete = () => {
     if (selectedIds.length === 0) return;
-    const linksToDelete = links.filter((l) => selectedIds.includes(l.id));
-    if (linksToDelete.length === 0) return;
-
-    const batchIds = [...selectedIds];
+    const batchIds = links.filter((link) => selectedIds.includes(link.id)).map((link) => link.id);
+    if (batchIds.length === 0) return;
+    const generation = ApiService.getWorkspaceGeneration();
+    const label = `${batchIds.length} ${batchIds.length === 1 ? 'link' : 'links'}`;
     setSelectedIds([]);
-    // Optimistic UI update
-    setLinks((prev) => prev.filter((l) => !batchIds.includes(l.id)));
 
+    let started = false;
     const batchTimer = setTimeout(async () => {
-      await ApiService.batchAction(batchIds, 'delete').catch(() => {});
+      started = true;
+      if (generation !== ApiService.getWorkspaceGeneration()) return;
+      if (!await runBatchAction(batchIds, 'delete')) return;
+      setLinks((prev) => prev.filter((link) => !batchIds.includes(link.id)));
+      addToast('success', `Deleted ${label}`);
       ApiService.fetchStats().then(setStats).catch(() => {});
     }, 6000);
 
-    addToast('info', `Deleted ${batchIds.length} ${batchIds.length === 1 ? 'link' : 'links'}`, {
+    addToast('info', `Deleting ${label} in 6 seconds`, {
       duration: 6000,
       action: {
-        label: 'Undo',
+        label: 'Cancel',
         onClick: () => {
+          if (started) return;
           clearTimeout(batchTimer);
-          setLinks((prev) => [...linksToDelete, ...prev.filter((l) => !batchIds.includes(l.id))]);
-          addToast('success', `Restored ${batchIds.length} ${batchIds.length === 1 ? 'link' : 'links'}`);
+          addToast('info', 'Batch deletion canceled');
         },
       },
     });
@@ -709,7 +740,7 @@ export default function App() {
   const handleBatchMarkRead = async () => {
     if (selectedIds.length === 0) return;
     const batchIds = [...selectedIds];
-    await ApiService.batchAction(batchIds, 'markRead').catch(() => {});
+    if (!await runBatchAction(batchIds, 'markRead')) return;
     setLinks((prev) =>
       prev.map((l) => (batchIds.includes(l.id) ? { ...l, readStatus: 'read' } : l))
     );
@@ -721,7 +752,7 @@ export default function App() {
   const handleBatchMarkUnread = async () => {
     if (selectedIds.length === 0) return;
     const batchIds = [...selectedIds];
-    await ApiService.batchAction(batchIds, 'markUnread').catch(() => {});
+    if (!await runBatchAction(batchIds, 'markUnread')) return;
     setLinks((prev) =>
       prev.map((l) => (batchIds.includes(l.id) ? { ...l, readStatus: 'unread' } : l))
     );
@@ -733,7 +764,7 @@ export default function App() {
   const handleBatchCategorize = async (newCategory: string) => {
     if (selectedIds.length === 0 || !newCategory) return;
     const batchIds = [...selectedIds];
-    await ApiService.batchAction(batchIds, 'setCategory', newCategory).catch(() => {});
+    if (!await runBatchAction(batchIds, 'setCategory', newCategory)) return;
     setLinks((prev) =>
       prev.map((l) => (batchIds.includes(l.id) ? { ...l, category: newCategory } : l))
     );
@@ -800,7 +831,7 @@ export default function App() {
         filters={filters}
         onFilterChange={handleFilterChange}
         stats={stats}
-        totalLinksCount={links.length}
+        totalLinksCount={links.length - archivedCount}
         unreadCount={unreadCount}
         readingCount={readingCount}
         readCount={readCount}
@@ -852,11 +883,7 @@ export default function App() {
                 links={links}
                 filteredLinks={filteredLinks}
                 selectedIds={selectedIds}
-                onLinksRestored={(restored) => {
-                  setLinks(restored);
-                  ApiService.fetchStats().then(setStats).catch(() => {});
-                  addToast('success', `Restored ${restored.length} links from backup`);
-                }}
+                onRestore={handleRestore}
                 onSimulateShare={handleSimulateMobileShare}
                 onToast={addToast}
               />

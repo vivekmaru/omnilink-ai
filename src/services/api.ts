@@ -19,20 +19,43 @@ import { checkDuplicateInLinks, normalizeUrl } from '../utils/url';
 
 const STORAGE_KEY = 'omnilink_local_cache_v1';
 const ETAG_KEY = 'omnilink_etag_links_v1';
+const REPOSITORY_CACHE_KEY = 'omnilink_repository_cache_v1';
 const STATS_STORAGE_KEY = 'omnilink_stats_cache_v1';
 const STATS_ETAG_KEY = 'omnilink_etag_stats_v1';
 const PENDING_SYNC_KEY = 'omnilink_pending_sync_v1';
 const CACHE_NAMESPACE_KEY = 'omnilink_cache_workspace_v1';
-const CACHE_KEYS = [STORAGE_KEY, ETAG_KEY, STATS_STORAGE_KEY, STATS_ETAG_KEY, PENDING_SYNC_KEY] as const;
+const LEGACY_CACHE_KEYS = [STORAGE_KEY, ETAG_KEY, STATS_STORAGE_KEY, STATS_ETAG_KEY, PENDING_SYNC_KEY] as const;
+const CACHE_KEYS = [...LEGACY_CACHE_KEYS, REPOSITORY_CACHE_KEY] as const;
 
 export const AUTHENTICATION_REQUIRED_EVENT = 'omnilink:authentication-required';
 
 interface WorkspaceCacheKeys {
   links: string | null;
   linksEtag: string | null;
+  repository: string | null;
   stats: string | null;
   statsEtag: string | null;
   pendingSync: string | null;
+}
+
+interface LinksResult {
+  links: LinkItem[];
+  total: number;
+  isOffline?: boolean;
+  notModified?: boolean;
+}
+
+interface RepositorySnapshot {
+  links: LinkItem[];
+  total: number;
+  etag?: string;
+}
+
+export interface ImportLinksResult {
+  success: true;
+  count: number;
+  skipped: number;
+  total: number;
 }
 
 /**
@@ -73,6 +96,7 @@ export class ApiService {
   private static serviceToken: string | null = null;
   private static workspaceNamespace: string | null = null;
   private static workspaceGeneration = 0;
+  private static repositoryRequest = 0;
 
   /**
    * Select the authenticated workspace before rendering repository UI. All
@@ -112,6 +136,16 @@ export class ApiService {
 
   static getWorkspaceNamespace(): string | null {
     return this.workspaceNamespace;
+  }
+
+  static getWorkspaceGeneration(): number {
+    return this.workspaceGeneration;
+  }
+
+  static assertWorkspace(generation: number): void {
+    if (generation !== this.workspaceGeneration) {
+      throw new Error('The workspace changed while the operation was in progress.');
+    }
   }
 
   /**
@@ -154,6 +188,7 @@ export class ApiService {
     return {
       links: this.namespacedKey(STORAGE_KEY),
       linksEtag: this.namespacedKey(ETAG_KEY),
+      repository: this.namespacedKey(REPOSITORY_CACHE_KEY),
       stats: this.namespacedKey(STATS_STORAGE_KEY),
       statsEtag: this.namespacedKey(STATS_ETAG_KEY),
       pendingSync: this.namespacedKey(PENDING_SYNC_KEY),
@@ -164,9 +199,63 @@ export class ApiService {
     if (!key) return [];
     try {
       const raw = localStorage.getItem(key);
-      return raw ? JSON.parse(raw) : [];
+      const links = raw ? JSON.parse(raw) : null;
+      return Array.isArray(links) ? links : [];
     } catch {
       return [];
+    }
+  }
+
+  private static readRepository(key: string | null): RepositorySnapshot | null {
+    if (!key) return null;
+    try {
+      const raw = localStorage.getItem(key);
+      const snapshot = raw ? JSON.parse(raw) : null;
+      return Array.isArray(snapshot?.links) && snapshot.total === snapshot.links.length ? snapshot : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private static writeRepository(key: string | null, snapshot: RepositorySnapshot): void {
+    if (!key) return;
+    try {
+      // Store the validator and its payload together so a storage failure cannot
+      // attach a current ETag to an older payload.
+      localStorage.setItem(key, JSON.stringify(snapshot));
+    } catch {
+      // Keep searchable metadata if full reader snapshots exceed browser quota.
+      // Never associate this reduced copy with a complete response validator.
+      this.removeCacheKey(key);
+      const links = snapshot.links.map(({ readerSnapshot, ...metadata }) => metadata);
+      try {
+        localStorage.setItem(key, JSON.stringify({ links, total: links.length }));
+      } catch {
+        console.warn('Browser storage cannot hold the workspace listing.');
+      }
+    }
+  }
+
+  private static removeCacheKey(key: string | null): void {
+    if (!key) return;
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      // Storage is best effort.
+    }
+  }
+
+  private static readOfflineLinks(keys: WorkspaceCacheKeys): LinkItem[] {
+    return this.readRepository(keys.repository)?.links ?? this.readLinksFromKey(keys.links);
+  }
+
+  private static writeOfflineLinks(keys: WorkspaceCacheKeys, links: LinkItem[]): void {
+    this.repositoryRequest += 1;
+    if (this.readRepository(keys.repository)) {
+      this.writeRepository(keys.repository, { links, total: links.length });
+    } else {
+      this.removeCacheKey(keys.linksEtag);
+      this.writeLinksToKey(keys.links, links);
     }
   }
 
@@ -206,7 +295,7 @@ export class ApiService {
   }
 
   private static migrateLegacyLocalCache(workspaceId: string): void {
-    for (const base of CACHE_KEYS) {
+    for (const base of LEGACY_CACHE_KEYS) {
       const legacyValue = localStorage.getItem(base);
       const target = this.namespacedKey(base, workspaceId);
       if (legacyValue !== null && target && localStorage.getItem(target) === null) {
@@ -246,7 +335,9 @@ export class ApiService {
    * Authorization header only.
    */
   private static async request(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+    const generation = this.workspaceGeneration;
     const headers = new Headers(init.headers);
+    if (this.workspaceNamespace) headers.set('X-OmniLink-Workspace', this.workspaceNamespace);
     if (this.serviceToken && !headers.has('Authorization')) {
       headers.set('Authorization', `Bearer ${this.serviceToken}`);
     }
@@ -256,7 +347,14 @@ export class ApiService {
       headers,
       credentials: init.credentials ?? 'same-origin',
     });
+    this.assertWorkspace(generation);
 
+    if (res.status === 409 && (await res.clone().json().catch(() => null))?.code === 'WORKSPACE_CHANGED') {
+      this.assertWorkspace(generation);
+      this.clearWorkspaceNamespace();
+      this.notifyAuthenticationRequired();
+      throw new ApiHttpError(409, 'The signed-in workspace changed. Reload before continuing.');
+    }
     if (res.status === 401) {
       this.clearWorkspaceNamespace();
       this.notifyAuthenticationRequired();
@@ -274,11 +372,11 @@ export class ApiService {
 
   // Load from local storage cache
   static getLocalCache(): LinkItem[] {
-    return this.readLinksFromKey(this.currentCacheKeys().links);
+    return this.readOfflineLinks(this.currentCacheKeys());
   }
 
   static setLocalCache(links: LinkItem[]): void {
-    this.writeLinksToKey(this.currentCacheKeys().links, links);
+    this.writeOfflineLinks(this.currentCacheKeys(), links);
   }
 
   // Load from local stats cache
@@ -290,8 +388,46 @@ export class ApiService {
     this.writeStatsToKey(this.currentCacheKeys().stats, stats);
   }
 
-  // Fetch all links with filter queries & ETag / 304 Not Modified optimization
-  static async fetchLinks(filters?: Partial<FilterState>): Promise<{ links: LinkItem[]; total: number; isOffline?: boolean; notModified?: boolean }> {
+  static async fetchAllLinks(
+    { fresh = false, cacheResult = true }: { fresh?: boolean; cacheResult?: boolean } = {},
+  ): Promise<LinksResult> {
+    const cacheKeys = this.currentCacheKeys();
+    const generation = this.workspaceGeneration;
+    const requestId = cacheResult ? ++this.repositoryRequest : null;
+    const cached = fresh ? null : this.readRepository(cacheKeys.repository);
+
+    try {
+      const url = '/api/links?isArchived=all';
+      const headers = cached?.etag ? { 'If-None-Match': cached.etag } : undefined;
+      let res = await this.request(url, { headers, cache: 'no-store' });
+      this.assertWorkspace(generation);
+      if (res.status === 304) {
+        const current = this.readRepository(cacheKeys.repository);
+        if (cached?.etag && typeof cached.etag === 'string' && current?.etag === cached.etag) {
+          return { links: current.links, total: current.total, notModified: true };
+        }
+        res = await this.request(url, { cache: 'no-store' });
+      }
+      if (!res.ok) throw new ApiHttpError(res.status, `Could not load the workspace links (HTTP ${res.status}).`);
+      const data = await res.json();
+      this.assertWorkspace(generation);
+      if (!Array.isArray(data?.links) || data.total !== data.links.length) {
+        throw new Error('The server returned an incomplete workspace link list.');
+      }
+      const { links, total } = data;
+      if (requestId === this.repositoryRequest) {
+        this.writeRepository(cacheKeys.repository, { links, total, etag: res.headers.get('etag') ?? undefined });
+      }
+      return { links, total };
+    } catch (err) {
+      if (fresh || generation !== this.workspaceGeneration || this.isAuthenticationError(err)) throw err;
+      const links = this.readOfflineLinks(cacheKeys);
+      return { links, total: links.length, isOffline: true };
+    }
+  }
+
+  // Fetch links using the API's active-only default with optional filters.
+  static async fetchLinks(filters?: Partial<FilterState>): Promise<LinksResult> {
     const isDefaultFetch =
       !filters ||
       (!filters.searchQuery &&
@@ -300,7 +436,8 @@ export class ApiService {
         (!filters.tag || filters.tag === 'all') &&
         (!filters.readStatus || filters.readStatus === 'all') &&
         !filters.onlyFavorites &&
-        !filters.includeArchived);
+        !filters.includeArchived &&
+        !filters.sortBy);
 
     const params = new URLSearchParams();
     if (filters?.searchQuery) params.append('q', filters.searchQuery);
@@ -334,7 +471,7 @@ export class ApiService {
 
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
-      if (cacheGeneration !== this.workspaceGeneration) return { links: data.links, total: data.total };
+      if (cacheGeneration !== this.workspaceGeneration) return { links: [], total: 0 };
       
       const newEtag = res.headers.get('etag');
       if (newEtag && isDefaultFetch) {
@@ -349,8 +486,8 @@ export class ApiService {
       }
       return { links: data.links, total: data.total };
     } catch (err) {
-      if (cacheGeneration !== this.workspaceGeneration) return { links: [], total: 0 };
       if (this.isAuthenticationError(err)) throw err;
+      if (cacheGeneration !== this.workspaceGeneration) return { links: [], total: 0 };
       console.warn('Server fetch failed, falling back to local cache:', err);
       let local = this.readLinksFromKey(cacheKeys.links);
       
@@ -446,8 +583,8 @@ export class ApiService {
         updatedAt: new Date().toISOString(),
         notes: payload.notes || '',
       };
-      const cache = this.readLinksFromKey(cacheKeys.links);
-      this.writeLinksToKey(cacheKeys.links, [localItem, ...cache]);
+      const cache = this.readOfflineLinks(cacheKeys);
+      this.writeOfflineLinks(cacheKeys, [localItem, ...cache]);
       return localItem;
     }
   }
@@ -457,7 +594,7 @@ export class ApiService {
     const cacheKeys = this.currentCacheKeys();
     const cacheGeneration = this.workspaceGeneration;
     try {
-      const res = await this.request(`/api/links/${id}`, {
+      const res = await this.request(`/api/links/${encodeURIComponent(id)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updates),
@@ -468,11 +605,11 @@ export class ApiService {
     } catch (err) {
       if (cacheGeneration !== this.workspaceGeneration) throw err;
       if (this.isAuthenticationError(err)) throw err;
-      const cache = this.readLinksFromKey(cacheKeys.links);
+      const cache = this.readOfflineLinks(cacheKeys);
       const idx = cache.findIndex(l => l.id === id);
       if (idx !== -1) {
         cache[idx] = { ...cache[idx], ...updates, updatedAt: new Date().toISOString() };
-        this.writeLinksToKey(cacheKeys.links, cache);
+        this.writeOfflineLinks(cacheKeys, cache);
         return cache[idx];
       }
       throw err;
@@ -527,7 +664,7 @@ export class ApiService {
     const cacheKeys = this.currentCacheKeys();
     const cacheGeneration = this.workspaceGeneration;
     try {
-      const res = await this.request(`/api/links/merge/${id}`, {
+      const res = await this.request(`/api/links/merge/${encodeURIComponent(id)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -542,7 +679,7 @@ export class ApiService {
       if (cacheGeneration !== this.workspaceGeneration) throw err;
       if (this.isAuthenticationError(err)) throw err;
       // Offline fallback: perform local merge
-      const cache = this.readLinksFromKey(cacheKeys.links);
+      const cache = this.readOfflineLinks(cacheKeys);
       const idx = cache.findIndex((l) => l.id === id);
       if (idx !== -1) {
         const existing = cache[idx];
@@ -579,7 +716,7 @@ export class ApiService {
         };
 
         cache[idx] = mergedItem;
-        this.writeLinksToKey(cacheKeys.links, cache);
+        this.writeOfflineLinks(cacheKeys, cache);
         return mergedItem;
       }
       throw err;
@@ -591,14 +728,14 @@ export class ApiService {
     const cacheKeys = this.currentCacheKeys();
     const cacheGeneration = this.workspaceGeneration;
     try {
-      const res = await this.request(`/api/links/${id}`, { method: 'DELETE' });
+      const res = await this.request(`/api/links/${encodeURIComponent(id)}`, { method: 'DELETE' });
       if (!res.ok) throw new Error('Delete failed');
       return true;
     } catch (err) {
       if (cacheGeneration !== this.workspaceGeneration) throw err;
       if (this.isAuthenticationError(err)) throw err;
-      const cache = this.readLinksFromKey(cacheKeys.links).filter(l => l.id !== id);
-      this.writeLinksToKey(cacheKeys.links, cache);
+      const cache = this.readOfflineLinks(cacheKeys).filter(l => l.id !== id);
+      this.writeOfflineLinks(cacheKeys, cache);
       return true;
     }
   }
@@ -760,14 +897,48 @@ export class ApiService {
     }
   }
 
-  // Import links to repository
-  static async importLinks(links: LinkItem[], mode: 'merge' | 'replace'): Promise<boolean> {
+  private static async requestImport(links: LinkItem[], mode: 'merge' | 'replace'): Promise<Response> {
+    const generation = this.workspaceGeneration;
     const res = await this.request('/api/import', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ links, mode }),
     });
-    return res.ok;
+    this.assertWorkspace(generation);
+    if (res.ok) {
+      // A committed import supersedes snapshots and GETs started before it.
+      const cacheKeys = this.currentCacheKeys();
+      this.repositoryRequest += 1;
+      const snapshot = this.readRepository(cacheKeys.repository);
+      if (snapshot?.etag) {
+        this.writeRepository(cacheKeys.repository, { links: snapshot.links, total: snapshot.total });
+      }
+      this.removeCacheKey(cacheKeys.linksEtag);
+      this.removeCacheKey(cacheKeys.statsEtag);
+    }
+    return res;
+  }
+
+  // Keep the boolean form for callers that only check the HTTP outcome.
+  static async importLinks(links: LinkItem[], mode: 'merge' | 'replace'): Promise<boolean> {
+    return (await this.requestImport(links, mode)).ok;
+  }
+
+  static async importLinksWithResult(links: LinkItem[], mode: 'merge' | 'replace'): Promise<ImportLinksResult> {
+    const generation = this.workspaceGeneration;
+    const res = await this.requestImport(links, mode);
+    const result = await res.json().catch(() => null);
+    this.assertWorkspace(generation);
+    if (!res.ok) {
+      const message = typeof result?.error === 'string' ? result.error : `Import failed (HTTP ${res.status}).`;
+      throw new ApiHttpError(res.status, message);
+    }
+    if (result?.success !== true || ![result.count, result.skipped, result.total].every(
+      (value) => Number.isSafeInteger(value) && value >= 0,
+    )) {
+      throw new Error('The server did not confirm the restore counts. Check the repository before retrying.');
+    }
+    return result;
   }
 
   // =====================================
@@ -814,7 +985,7 @@ export class ApiService {
 
   // Update feed settings
   static async updateRssFeed(id: string, updates: Partial<RssFeed>): Promise<RssFeed> {
-    const res = await this.request(`/api/rss/feeds/${id}`, {
+    const res = await this.request(`/api/rss/feeds/${encodeURIComponent(id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(updates),
@@ -829,7 +1000,7 @@ export class ApiService {
 
   // Delete feed subscription
   static async deleteRssFeed(id: string, deleteAssociatedLinks = false): Promise<boolean> {
-    const res = await this.request(`/api/rss/feeds/${id}?deleteAssociatedLinks=${deleteAssociatedLinks}`, {
+    const res = await this.request(`/api/rss/feeds/${encodeURIComponent(id)}?deleteAssociatedLinks=${deleteAssociatedLinks}`, {
       method: 'DELETE',
     });
     return res.ok;
@@ -851,7 +1022,7 @@ export class ApiService {
 
   // Sync single feed
   static async syncRssFeed(id: string): Promise<RssSyncResult> {
-    const res = await this.request(`/api/rss/feeds/${id}/sync`, {
+    const res = await this.request(`/api/rss/feeds/${encodeURIComponent(id)}/sync`, {
       method: 'POST',
     });
     if (!res.ok) {
@@ -952,7 +1123,7 @@ export class ApiService {
 
   // Get or extract offline reader mode article snapshot
   static async getReaderSnapshot(linkId: string): Promise<ReaderSnapshot> {
-    const res = await this.request(`/api/links/${linkId}/reader`);
+    const res = await this.request(`/api/links/${encodeURIComponent(linkId)}/reader`);
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || 'Failed to fetch article content');
@@ -963,7 +1134,7 @@ export class ApiService {
 
   // Force capture fresh offline reader snapshot
   static async captureReaderSnapshot(linkId: string): Promise<ReaderSnapshot> {
-    const res = await this.request(`/api/links/${linkId}/reader/snapshot`, {
+    const res = await this.request(`/api/links/${encodeURIComponent(linkId)}/reader/snapshot`, {
       method: 'POST',
     });
     if (!res.ok) {
