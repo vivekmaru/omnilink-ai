@@ -20,6 +20,7 @@ import { AddLinkModal } from './components/AddLinkModal';
 import { ToastContainer, ToastMessage } from './components/Toast';
 import { ApiAuthenticationError, ApiHttpError, ApiService, attachReader, isLocalDraft } from './services/api';
 import { useRoute } from './hooks/useRoute';
+import { rememberLibraryScroll, restoreLibraryScroll, type LibraryScroll } from './utils/libraryScroll';
 import { clearFeedFilter, defaultLibraryFilters, hasLibraryFilters, matchesLinkFilters } from './utils/libraryFilters';
 import { linkPath, settingsPath, SettingsSection } from './utils/route';
 import { canManageServiceTokens, useSession } from './components/AuthGate';
@@ -120,6 +121,7 @@ export default function App() {
 
   // Selection for Batch Actions
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
 
   // Modals state
   const [addModalOpen, setAddModalOpen] = useState(false);
@@ -140,7 +142,7 @@ export default function App() {
     [navigate, route.name]
   );
   const mainScrollRef = useRef<HTMLDivElement>(null);
-  const savedLibraryScroll = useRef(0);
+  const savedLibraryScroll = useRef<LibraryScroll>({ top: 0 });
   const [rssFeeds, setRssFeeds] = useState<RssFeed[]>([]);
   const rssRequestRef = useRef(0);
 
@@ -778,7 +780,7 @@ export default function App() {
 
   const handleBatchDelete = () => {
     if (selectedIds.length === 0) return;
-    const batchIds = links.filter((link) => selectedIds.includes(link.id)).map((link) => link.id);
+    const batchIds = links.filter((link) => selectedIdSet.has(link.id)).map((link) => link.id);
     if (batchIds.length === 0) return;
     const generation = ApiService.getWorkspaceGeneration();
     const label = `${batchIds.length} ${batchIds.length === 1 ? 'link' : 'links'}`;
@@ -844,8 +846,9 @@ export default function App() {
   };
 
   const handleOpenDetail = (link: LinkItem) => {
-    if (route.name === 'home') {
-      savedLibraryScroll.current = mainScrollRef.current?.scrollTop ?? 0;
+    const pane = mainScrollRef.current;
+    if (route.name === 'home' && pane) {
+      savedLibraryScroll.current = rememberLibraryScroll(pane);
     }
     setSelectedLink(link);
     navigate(linkPath(link.id));
@@ -857,11 +860,9 @@ export default function App() {
       ? links.find((l) => l.id === route.id) ?? (selectedLink?.id === route.id ? selectedLink : null)
       : null;
 
-  // Return to the same spot in the library after leaving an article.
   useLayoutEffect(() => {
-    if (route.name === 'home' && mainScrollRef.current) {
-      mainScrollRef.current.scrollTop = savedLibraryScroll.current;
-    }
+    const pane = mainScrollRef.current;
+    if (route.name === 'home' && pane) return restoreLibraryScroll(pane, savedLibraryScroll.current);
   }, [route.name]);
 
   useEffect(() => {
@@ -1172,12 +1173,12 @@ export default function App() {
               <>
                 {/* View 1: 3-Column Card Grid */}
                 {currentView === 'grid' && (
-                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 sm:gap-4">
+                  <div className="bookmark-grid relative grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 sm:gap-4">
                     {filteredLinks.map((link) => (
                       <LinkCard
                         key={link.id}
                         link={link}
-                        isSelected={selectedIds.includes(link.id)}
+                        isSelected={selectedIdSet.has(link.id)}
                         onToggleSelect={(id) =>
                           setSelectedIds((prev) =>
                             prev.includes(id) ? prev.filter((i) => i !== id) : [...prev, id]
@@ -1366,7 +1367,7 @@ export default function App() {
               setSelectedFeedTitle(feedTitle);
               setSelectedIds([]);
               if (currentView === 'cluster') handleViewChange('grid');
-              savedLibraryScroll.current = 0;
+              savedLibraryScroll.current = { top: 0 };
               if (mainScrollRef.current) mainScrollRef.current.scrollTop = 0;
               if (route.name !== 'home') navigate('/');
             }}

@@ -5,7 +5,7 @@
 
 ## Engineering roadmap
 
-Updated 13 December 2026 against `8c6a921` and the bookmark compression branch. The August findings below describe the original system. Use [the current architecture](../ARCHITECTURE.md) for implemented behavior and the [product requirements](../PRD.md) for intended features.
+Updated 13 December 2026 against `2c67ac6` and the bookmark grid branch. The August findings below describe the original system. Use [the current architecture](../ARCHITECTURE.md) for implemented behavior and the [product requirements](../PRD.md) for intended features.
 
 OmniLink helps developers and researchers capture, read and retrieve links across the web app, extension, mobile and MCP clients. Preserving the library and isolating each workspace take priority over new retrieval features. Small work fits one component, medium work crosses components, and large work needs a migration or coordinated rollout.
 
@@ -61,6 +61,19 @@ The direct server now offers gzip for the complete compact listing. [HTTP smoke 
 Node 26.5.1 made three warm-ups and 21 HTTP 200 requests per encoding on fresh connections, timed through JSON parsing. The decoded bytes matched on every request. Compression adds CPU work on fast connections. On a second run the 10,000-link medians were 61.39 ms plain and 177.81 ms gzip.
 
 In headless Chromium at a simulated 10 Mbps and 30 ms latency, the median listing request fell from 482 to 147 ms. Median time from navigation to insertion of all 750 active cards fell from 1,020 to 697 ms. Five fresh browser contexts per build alternated between `8c6a921` and gzip using the 1,000-link fixture. A reverse proxy that already compresses JSON may deliver little additional benefit.
+
+### Rendering large bookmark grids
+
+The grid animates the first 24 cards and uses CSS `content-visibility: auto` on later cards so the browser can defer offscreen layout. All matches remain in the DOM for browser Find and selection. An open menu disables containment on that card so it can extend past the card border. [Scroll restoration](../src/utils/libraryScroll.ts) saves the first visible row and its offset because estimated heights can change when returning from an article.
+
+Local headless Chromium, 1440 × 900, production builds against `2c67ac6`. Each pair used fresh browser contexts and alternated build order. The synthetic bookmarks had a mix of short and wrapping titles and summaries, with one quarter archived. Times are medians in milliseconds. The grid measurement starts at the end of the listing response and ends on the second animation frame after the cards enter the DOM. Selection starts with a synthetic Shift-click and ends on the second animation frame. These timings exclude the network and do not measure physical display latency.
+
+| Bookmarks | Active cards | Trials per build | Grid before → after | First selection before → after |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 750 | 5 | 151 → 48 | 56 → 25 |
+| 10,000 | 7,500 | 3 | 1,703 → 437 | 563 → 197 |
+
+With 750 short cards at 390, 1024 and 1440 pixels wide, all nine returns after scrolling, jumping or opening a saved link through the add dialog landed within one pixel of the previous location. The [scroll tests](../tests/libraryScroll.test.ts) cover new input, cancellation, missing cards and changed row heights. The 7,500-card page still had 117,316 DOM elements. Reducing that count needs separate checks for search, keyboard access, scroll restoration and selection across the entire result.
 
 ### Open work in priority order
 

@@ -113,6 +113,18 @@
   animation: cardEntrance 0.25s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+/* Animate the first few rows without starting an animation per bookmark. */
+.bookmark-grid > :nth-child(n + 25) {
+  animation: none;
+
+  /* Allow open menus to paint beyond the card. Estimate two lines each
+     for title and summary until the browser remembers the actual height. */
+  &:not(:has([role="menu"])) {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 7.3125rem;
+  }
+}
+
 .card-interactive {
   transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.2s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.2s ease;
 }
