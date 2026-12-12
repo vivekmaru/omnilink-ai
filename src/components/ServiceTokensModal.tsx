@@ -6,6 +6,8 @@ import { SERVICE_TOKEN_SCOPES, type ServiceToken, type ServiceTokenScope } from 
 interface ServiceTokensModalProps {
   isOpen: boolean;
   onClose: () => void;
+  /** 'page' renders inline in the Settings page instead of as a pop-up. */
+  variant?: 'modal' | 'page';
 }
 
 const SCOPE_DESCRIPTIONS: Record<ServiceTokenScope, string> = {
@@ -43,13 +45,13 @@ function errorMessage(err: unknown, fallback: string): string {
 }
 
 const inputClass =
-  'w-full rounded-md border px-3 py-2 text-sm bg-[var(--input-bg)] border-black/10 dark:border-white/10 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-[#d97757]/60';
+  'w-full rounded-md border px-3 py-2 text-sm bg-[var(--input-bg)] border-black/10 dark:border-white/10 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-accent/60';
 const ghostButtonClass =
   'rounded-md border border-black/10 dark:border-white/10 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/5 transition-colors disabled:opacity-50';
 const primaryButtonClass =
-  'rounded-md bg-[#d97757] hover:bg-[#c46243] px-4 py-2 text-sm font-semibold text-white transition-colors disabled:opacity-50';
+  'rounded-md bg-accent hover:bg-accent-hover px-4 py-2 text-sm font-semibold text-on-accent transition-colors disabled:opacity-50';
 
-export const ServiceTokensModal: React.FC<ServiceTokensModalProps> = ({ isOpen, onClose }) => {
+export const ServiceTokensModal: React.FC<ServiceTokensModalProps> = ({ isOpen, onClose, variant = 'modal' }) => {
   const [tokens, setTokens] = useState<ServiceToken[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -85,6 +87,7 @@ export const ServiceTokensModal: React.FC<ServiceTokensModalProps> = ({ isOpen, 
   }, [isOpen, loadTokens]);
 
   if (!isOpen) return null;
+  const isPage = variant === 'page';
 
   const toggleScope = (scope: ServiceTokenScope) => {
     setScopes((current) => (current.includes(scope) ? current.filter((s) => s !== scope) : [...current, scope]));
@@ -143,42 +146,44 @@ export const ServiceTokensModal: React.FC<ServiceTokensModalProps> = ({ isOpen, 
   return (
     <div
       id="service-tokens-modal-backdrop"
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs"
-      onClick={handleClose}
+      className={isPage ? 'h-full' : 'fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs'}
+      onClick={isPage ? undefined : handleClose}
     >
       <div
-        role="dialog"
-        aria-modal="true"
+        role={isPage ? 'region' : 'dialog'}
+        aria-modal={isPage ? undefined : true}
         aria-labelledby="service-tokens-modal-title"
-        className="w-full max-w-2xl rounded-xl border shadow-2xl overflow-hidden flex flex-col text-slate-900 dark:text-[#f9fafb]"
+        className={isPage ? 'h-full flex flex-col overflow-hidden text-slate-900 dark:text-ink' : 'w-full max-w-2xl rounded-xl border shadow-2xl overflow-hidden flex flex-col text-slate-900 dark:text-ink'}
         style={{ backgroundColor: 'var(--card-bg)', borderColor: 'var(--card-border)' }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-4 px-6 py-5 border-b border-black/10 dark:border-white/10">
           <div className="flex items-start gap-3">
-            <KeyRound className="w-5 h-5 mt-1 text-[#d97757] dark:text-[#e08264] shrink-0" />
+            <KeyRound className="w-5 h-5 mt-1 text-accent shrink-0" />
             <div>
-              <h3 id="service-tokens-modal-title" className="text-2xl font-semibold tracking-tight">
+              <h3 id="service-tokens-modal-title" className="text-lg font-semibold tracking-tight text-slate-900 dark:text-ink">
                 Service tokens
               </h3>
-              <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+              <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
                 Tokens let the browser extension, mobile shortcuts and MCP clients reach this workspace.
               </p>
             </div>
           </div>
-          <button
-            onClick={handleClose}
-            aria-label="Close"
-            className="flex items-center gap-1.5 p-1.5 rounded-md text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
-          >
-            <span className="font-mono text-xs text-slate-400">ESC</span>
-            <X className="w-5 h-5" />
-          </button>
+          {!isPage && (
+            <button
+              onClick={handleClose}
+              aria-label="Close"
+              className="flex items-center gap-1.5 p-1.5 rounded-md text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
+            >
+              <span className="font-mono text-xs text-slate-400">ESC</span>
+              <X className="w-5 h-5" />
+            </button>
+          )}
         </div>
 
-        <div className="p-6 space-y-8 max-h-[75vh] overflow-y-auto">
+        <div className={`p-6 space-y-8 overflow-y-auto ${isPage ? 'flex-1' : 'max-h-[75vh]'}`}>
           {newToken ? (
-            <section aria-live="polite" className="rounded-md border border-[#d97757]/30 bg-[#d97757]/5 p-4 space-y-3">
+            <section aria-live="polite" className="rounded-md border border-accent/30 bg-accent/5 p-4 space-y-3">
               <div>
                 <h4 className="text-sm font-semibold">Copy “{newToken.name}” now</h4>
                 <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
@@ -240,7 +245,7 @@ export const ServiceTokensModal: React.FC<ServiceTokensModalProps> = ({ isOpen, 
                       type="checkbox"
                       checked={scopes.includes(scope)}
                       onChange={() => toggleScope(scope)}
-                      className="accent-[#d97757]"
+                      className="accent-accent"
                     />
                     <span className="text-slate-800 dark:text-slate-200">{SCOPE_DESCRIPTIONS[scope]}</span>
                     <span className="font-mono text-xs text-slate-500 dark:text-slate-400">{scope}</span>

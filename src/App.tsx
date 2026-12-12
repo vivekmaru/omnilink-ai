@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } from 'react';
 import {
   Plus,
   Search,
@@ -8,7 +8,6 @@ import {
   Bookmark,
   ExternalLink,
   FileDown,
-  Check,
   Circle,
   Folder,
 } from 'lucide-react';
@@ -20,21 +19,19 @@ import { LinkListView } from './components/LinkListView';
 import { AddLinkModal } from './components/AddLinkModal';
 import { ToastContainer, ToastMessage } from './components/Toast';
 import { ApiService } from './services/api';
+import { useRoute } from './hooks/useRoute';
+import { linkPath, settingsPath, SettingsSection } from './utils/route';
 import { canManageServiceTokens, useSession } from './components/AuthGate';
 
 // Code-splitting heavy secondary views and modal bundles via React.lazy
 const KanbanView = React.lazy(() => import('./components/KanbanView').then((m) => ({ default: m.KanbanView })));
 const ClusterView = React.lazy(() => import('./components/ClusterView').then((m) => ({ default: m.ClusterView })));
-const LinkDetailModal = React.lazy(() => import('./components/LinkDetailModal').then((m) => ({ default: m.LinkDetailModal })));
+const LinkArticlePage = React.lazy(() => import('./components/LinkArticlePage').then((m) => ({ default: m.LinkArticlePage })));
 const AskRepoModal = React.lazy(() => import('./components/AskRepoModal').then((m) => ({ default: m.AskRepoModal })));
-const ExtensionModal = React.lazy(() => import('./components/ExtensionModal').then((m) => ({ default: m.ExtensionModal })));
-const MobileShareModal = React.lazy(() => import('./components/MobileShareModal').then((m) => ({ default: m.MobileShareModal })));
-const BackupModal = React.lazy(() => import('./components/BackupModal').then((m) => ({ default: m.BackupModal })));
 const KeyboardShortcutsModal = React.lazy(() => import('./components/KeyboardShortcutsModal').then((m) => ({ default: m.KeyboardShortcutsModal })));
+const SettingsPage = React.lazy(() => import('./components/SettingsPage').then((m) => ({ default: m.SettingsPage })));
 const ExportModal = React.lazy(() => import('./components/ExportModal').then((m) => ({ default: m.ExportModal })));
 const RssFeedsModal = React.lazy(() => import('./components/RssFeedsModal').then((m) => ({ default: m.RssFeedsModal })));
-const ModelOrchestratorModal = React.lazy(() => import('./components/ModelOrchestratorModal').then((m) => ({ default: m.ModelOrchestratorModal })));
-const ServiceTokensModal = React.lazy(() => import('./components/ServiceTokensModal').then((m) => ({ default: m.ServiceTokensModal })));
 const AnalyticsModal = React.lazy(() => import('./components/AnalyticsModal').then((m) => ({ default: m.AnalyticsModal })));
 import {
   ClusterGroup,
@@ -114,20 +111,24 @@ export default function App() {
 
   // Modals state
   const [addModalOpen, setAddModalOpen] = useState(false);
-  const [detailModalOpen, setDetailModalOpen] = useState(false);
   const [askRepoModalOpen, setAskRepoModalOpen] = useState(false);
-  const [extensionModalOpen, setExtensionModalOpen] = useState(false);
-  const [mobileShareModalOpen, setMobileShareModalOpen] = useState(false);
-  const [backupModalOpen, setBackupModalOpen] = useState(false);
   const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [rssModalOpen, setRssModalOpen] = useState(false);
-  const [modelOrchestratorModalOpen, setModelOrchestratorModalOpen] = useState(false);
   const [analyticsModalOpen, setAnalyticsModalOpen] = useState(false);
-  const [serviceTokensModalOpen, setServiceTokensModalOpen] = useState(false);
   const canManageTokens = canManageServiceTokens(useSession());
   const [exportSingleLink, setExportSingleLink] = useState<LinkItem | null>(null);
   const [selectedLink, setSelectedLink] = useState<LinkItem | null>(null);
+
+  // The article page lives at /link/:id; everything else is the library.
+  const { route, navigate, goBack } = useRoute();
+  // Moving between Settings sections replaces the entry, so Back leaves Settings in one step.
+  const openSettings = useCallback(
+    (section: SettingsSection) => navigate(settingsPath(section), { replace: route.name === 'settings' }),
+    [navigate, route.name]
+  );
+  const mainScrollRef = useRef<HTMLDivElement>(null);
+  const savedLibraryScroll = useRef(0);
   const [rssFeeds, setRssFeeds] = useState<RssFeed[]>([]);
 
   // Pre-fill state for Add Link Modal (e.g. from URL params or Mobile Share)
@@ -146,16 +147,8 @@ export default function App() {
 
       // Escape: Dismiss active top modal
       if (e.key === 'Escape') {
-        if (serviceTokensModalOpen) {
-          setServiceTokensModalOpen(false);
-          return;
-        }
         if (analyticsModalOpen) {
           setAnalyticsModalOpen(false);
-          return;
-        }
-        if (modelOrchestratorModalOpen) {
-          setModelOrchestratorModalOpen(false);
           return;
         }
         if (shortcutsModalOpen) {
@@ -171,11 +164,6 @@ export default function App() {
           setExportSingleLink(null);
           return;
         }
-        if (detailModalOpen) {
-          setDetailModalOpen(false);
-          setSelectedLink(null);
-          return;
-        }
         if (addModalOpen) {
           setAddModalOpen(false);
           return;
@@ -184,16 +172,9 @@ export default function App() {
           setAskRepoModalOpen(false);
           return;
         }
-        if (extensionModalOpen) {
-          setExtensionModalOpen(false);
-          return;
-        }
-        if (mobileShareModalOpen) {
-          setMobileShareModalOpen(false);
-          return;
-        }
-        if (backupModalOpen) {
-          setBackupModalOpen(false);
+        // Leave the article or Settings page last, and never while typing (unsaved notes).
+        if (route.name !== 'home' && !isInput) {
+          goBack();
           return;
         }
       }
@@ -231,7 +212,7 @@ export default function App() {
       // Model Orchestrator: Cmd/Ctrl + O
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'o') {
         e.preventDefault();
-        setModelOrchestratorModalOpen(true);
+        openSettings('ai-models');
         return;
       }
 
@@ -245,29 +226,28 @@ export default function App() {
       // Export Markdown: Cmd/Ctrl + Shift + E
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'e') {
         e.preventDefault();
-        setExportSingleLink(null);
-        setExportModalOpen(true);
+        openSettings('export');
         return;
       }
 
       // Extension: Cmd/Ctrl + E
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'e') {
         e.preventDefault();
-        setExtensionModalOpen(true);
+        openSettings('extension');
         return;
       }
 
       // Mobile Share: Cmd/Ctrl + M
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'm') {
         e.preventDefault();
-        setMobileShareModalOpen(true);
+        openSettings('mobile');
         return;
       }
 
       // Backup: Cmd/Ctrl + B
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
         e.preventDefault();
-        setBackupModalOpen(true);
+        openSettings('backup');
         return;
       }
 
@@ -356,15 +336,12 @@ export default function App() {
     shortcutsModalOpen,
     rssModalOpen,
     exportModalOpen,
-    detailModalOpen,
+    route,
+    openSettings,
+    goBack,
     addModalOpen,
     askRepoModalOpen,
-    extensionModalOpen,
-    mobileShareModalOpen,
-    backupModalOpen,
-    modelOrchestratorModalOpen,
     analyticsModalOpen,
-    serviceTokensModalOpen,
   ]);
 
   // Sync dark mode class with HTML tag
@@ -393,7 +370,7 @@ export default function App() {
           notes: shareData.notes || '',
         });
         setAddModalOpen(true);
-        addToast('ai', `Captured link from mobile share: ${shareData.url.slice(0, 35)}...`);
+        addToast('ai', `Saved from your phone: ${shareData.url.slice(0, 35)}…`);
         window.history.replaceState({}, document.title, window.location.pathname);
       }
     }
@@ -537,7 +514,7 @@ export default function App() {
       addToast('info', 'Saved locally only; it will not sync automatically. Save again when connected.');
       return;
     }
-    addToast('success', 'Link saved to repository');
+    addToast('success', 'Link saved');
     ApiService.fetchStats().then(setStats).catch(() => {});
   };
 
@@ -596,8 +573,10 @@ export default function App() {
     // Optimistically remove from state
     setLinks((prev) => prev.filter((l) => l.id !== id));
     if (selectedLink?.id === id) {
-      setDetailModalOpen(false);
       setSelectedLink(null);
+    }
+    if (route.name === 'link' && route.id === id) {
+      goBack();
     }
 
     // Hold deletion in buffer for 6 seconds before persisting to backend
@@ -613,7 +592,7 @@ export default function App() {
 
     pendingDeletionsRef.current.set(id, { timer, link: linkToDelete });
 
-    addToast('info', 'Bookmark deleted', {
+    addToast('info', 'Link deleted', {
       duration: 6000,
       action: {
         label: 'Undo',
@@ -623,7 +602,7 @@ export default function App() {
             clearTimeout(pending.timer);
             pendingDeletionsRef.current.delete(id);
             setLinks((prev) => [pending.link, ...prev]);
-            addToast('success', 'Bookmark restored');
+            addToast('success', 'Link restored');
           }
         },
       },
@@ -656,7 +635,7 @@ export default function App() {
     const link = links.find((l) => l.id === id);
     if (!link) return;
     setSyncStatus('syncing');
-    addToast('ai', 'Extracting metadata with Gemini 3.7 Flash...');
+    addToast('ai', 'Re-reading the page…');
     try {
       const extraction = await ApiService.extractAI(link.url, link.title, link.notes, link.id);
       const tldr = extraction.summary?.tldr || extraction.tldr || link.summary?.tldr || 'Saved in repository';
@@ -690,11 +669,11 @@ export default function App() {
       });
       handleLinkUpdated(updated);
       setSyncStatus('synced');
-      addToast('ai', 'AI extraction complete');
+      addToast('ai', 'Summary and tags updated');
     } catch (e) {
       console.error('AI Re-extraction notice:', e);
       setSyncStatus('synced');
-      addToast('info', 'AI extraction updated');
+      addToast('info', "Couldn't refresh the summary");
     }
   };
 
@@ -714,14 +693,14 @@ export default function App() {
       ApiService.fetchStats().then(setStats).catch(() => {});
     }, 6000);
 
-    addToast('info', `Deleted ${batchIds.length} bookmarks`, {
+    addToast('info', `Deleted ${batchIds.length} ${batchIds.length === 1 ? 'link' : 'links'}`, {
       duration: 6000,
       action: {
         label: 'Undo',
         onClick: () => {
           clearTimeout(batchTimer);
           setLinks((prev) => [...linksToDelete, ...prev.filter((l) => !batchIds.includes(l.id))]);
-          addToast('success', `Restored ${batchIds.length} bookmarks`);
+          addToast('success', `Restored ${batchIds.length} ${batchIds.length === 1 ? 'link' : 'links'}`);
         },
       },
     });
@@ -734,7 +713,7 @@ export default function App() {
     setLinks((prev) =>
       prev.map((l) => (batchIds.includes(l.id) ? { ...l, readStatus: 'read' } : l))
     );
-    addToast('success', `Marked ${batchIds.length} bookmarks as Reviewed`);
+    addToast('success', `Marked ${batchIds.length} ${batchIds.length === 1 ? 'link' : 'links'} as read`);
     setSelectedIds([]);
     ApiService.fetchStats().then(setStats).catch(() => {});
   };
@@ -746,7 +725,7 @@ export default function App() {
     setLinks((prev) =>
       prev.map((l) => (batchIds.includes(l.id) ? { ...l, readStatus: 'unread' } : l))
     );
-    addToast('success', `Marked ${batchIds.length} bookmarks as Unread`);
+    addToast('success', `Marked ${batchIds.length} ${batchIds.length === 1 ? 'link' : 'links'} as unread`);
     setSelectedIds([]);
     ApiService.fetchStats().then(setStats).catch(() => {});
   };
@@ -758,15 +737,40 @@ export default function App() {
     setLinks((prev) =>
       prev.map((l) => (batchIds.includes(l.id) ? { ...l, category: newCategory } : l))
     );
-    addToast('success', `Assigned ${batchIds.length} bookmarks to "${newCategory}"`);
+    addToast('success', `Moved ${batchIds.length} ${batchIds.length === 1 ? 'link' : 'links'} to ${newCategory}`);
     setSelectedIds([]);
     ApiService.fetchStats().then(setStats).catch(() => {});
   };
 
   const handleOpenDetail = (link: LinkItem) => {
+    if (route.name === 'home') {
+      savedLibraryScroll.current = mainScrollRef.current?.scrollTop ?? 0;
+    }
     setSelectedLink(link);
-    setDetailModalOpen(true);
+    navigate(linkPath(link.id));
   };
+
+  // Prefer the live copy in `links` so edits made elsewhere show on the page.
+  const pageLink =
+    route.name === 'link'
+      ? links.find((l) => l.id === route.id) ?? (selectedLink?.id === route.id ? selectedLink : null)
+      : null;
+
+  // Return to the same spot in the library after leaving an article.
+  useLayoutEffect(() => {
+    if (route.name === 'home' && mainScrollRef.current) {
+      mainScrollRef.current.scrollTop = savedLibraryScroll.current;
+    }
+  }, [route.name]);
+
+  useEffect(() => {
+    if (!pageLink) return;
+    const previousTitle = document.title;
+    document.title = pageLink.title || pageLink.url;
+    return () => {
+      document.title = previousTitle;
+    };
+  }, [pageLink?.id, pageLink?.title]);
 
   const handleSimulateMobileShare = (url: string, title: string) => {
     setPrefillData({ url, title, notes: 'Saved from Mobile Quick Share sheet' });
@@ -807,18 +811,11 @@ export default function App() {
         availableCategories={availableCategories}
         darkMode={darkMode}
         onToggleDarkMode={() => setDarkMode(!darkMode)}
-        onOpenBackup={() => setBackupModalOpen(true)}
-        onOpenMobileShare={() => setMobileShareModalOpen(true)}
-        onOpenExtension={() => setExtensionModalOpen(true)}
         onOpenShortcutsHelp={() => setShortcutsModalOpen(true)}
-        onOpenExportMarkdown={() => {
-          setExportSingleLink(null);
-          setExportModalOpen(true);
-        }}
+        onOpenSettings={() => navigate(settingsPath(), { replace: route.name === 'settings' })}
+        settingsActive={route.name === 'settings'}
         onOpenRssFeeds={() => setRssModalOpen(true)}
-        onOpenModelOrchestrator={() => setModelOrchestratorModalOpen(true)}
         onOpenAnalytics={() => setAnalyticsModalOpen(true)}
-        onOpenServiceTokens={canManageTokens ? () => setServiceTokensModalOpen(true) : undefined}
         syncStatus={syncStatus}
         isMobileOpen={mobileSidebarOpen}
         onCloseMobile={() => setMobileSidebarOpen(false)}
@@ -829,278 +826,291 @@ export default function App() {
         {/* Cohesive Header Toolbar with Search and Action Buttons */}
         <Navbar
           searchQuery={filters.searchQuery}
-          onSearchChange={(searchQuery) => handleFilterChange({ searchQuery })}
+          onSearchChange={(searchQuery) => {
+            handleFilterChange({ searchQuery });
+            if (route.name !== 'home') navigate('/');
+          }}
           onOpenAddModal={() => {
             setPrefillData({});
             setAddModalOpen(true);
           }}
           onOpenAskRepo={() => setAskRepoModalOpen(true)}
           onOpenShortcutsHelp={() => setShortcutsModalOpen(true)}
-          onOpenExportMarkdown={() => {
-            setExportSingleLink(null);
-            setExportModalOpen(true);
-          }}
-          onOpenRssFeeds={() => setRssModalOpen(true)}
-          onOpenModelOrchestrator={() => setModelOrchestratorModalOpen(true)}
-          onOpenAnalytics={() => setAnalyticsModalOpen(true)}
-          onOpenBackup={() => setBackupModalOpen(true)}
-          onOpenMobileShare={() => setMobileShareModalOpen(true)}
-          onOpenExtension={() => setExtensionModalOpen(true)}
-          rssFeedsCount={rssFeeds.length}
           onToggleMobileSidebar={() => setMobileSidebarOpen(!mobileSidebarOpen)}
           currentView={currentView}
           onViewChange={setCurrentView}
         />
 
-        {/* Detailed Filters & Sorters */}
-        {currentView !== 'cluster' && (
-          <FilterBar
-            filters={filters}
-            onFilterChange={handleFilterChange}
-            availableCategories={availableCategories}
-            availableTags={availableTags}
-            activeCount={filteredLinks.length}
-            totalCount={links.length}
-            selectedCount={selectedIds.length}
-            onSelectAllFiltered={() => setSelectedIds(filteredLinks.map((l) => l.id))}
-            onClearSelection={() => setSelectedIds([])}
-            isAllSelected={filteredLinks.length > 0 && filteredLinks.every((l) => selectedIds.includes(l.id))}
-          />
-        )}
-
-        {/* Batch Actions Bar */}
-        {selectedIds.length > 0 && (
-          <div className="bg-[#d97757]/10 dark:bg-[#e08264]/10 border-b border-[#d97757]/20 dark:border-[#e08264]/20 px-4 sm:px-8 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs shrink-0 animate-in fade-in slide-in-from-top-1 duration-150">
-            <div className="flex items-center gap-3">
-              <span className="text-xs font-bold text-[#d97757] dark:text-[#e08264] flex items-center gap-1.5">
-                <Check className="w-3.5 h-3.5 stroke-[3]" />
-                <span>{selectedIds.length} {selectedIds.length === 1 ? 'ITEM' : 'ITEMS'} SELECTED</span>
-              </span>
-              {filteredLinks.length > selectedIds.length && (
+        {route.name === 'settings' ? (
+          <main className="flex-1 overflow-hidden">
+            <React.Suspense fallback={null}>
+              <SettingsPage
+                section={route.section}
+                onSelectSection={(section) => openSettings(section)}
+                onBack={() => goBack()}
+                canManageTokens={canManageTokens}
+                links={links}
+                filteredLinks={filteredLinks}
+                selectedIds={selectedIds}
+                onLinksRestored={(restored) => {
+                  setLinks(restored);
+                  ApiService.fetchStats().then(setStats).catch(() => {});
+                  addToast('success', `Restored ${restored.length} links from backup`);
+                }}
+                onSimulateShare={handleSimulateMobileShare}
+                onToast={addToast}
+              />
+            </React.Suspense>
+          </main>
+        ) : route.name === 'link' ? (
+          <main className="flex-1 overflow-hidden">
+            {pageLink ? (
+              <React.Suspense fallback={null}>
+                <LinkArticlePage
+                  key={pageLink.id}
+                  link={pageLink}
+                  onBack={() => goBack()}
+                  onUpdateLink={handleLinkUpdated}
+                  onOpenExportModal={(link) => {
+                    setExportSingleLink(link);
+                    setExportModalOpen(true);
+                  }}
+                />
+              </React.Suspense>
+            ) : loading ? (
+              <div className="p-16 text-center">
+                <div className="w-8 h-8 border-2 border-accent border-t-transparent rounded-full animate-spin mx-auto" />
+              </div>
+            ) : (
+              <div className="p-16 text-center space-y-3">
+                <p className="text-sm text-slate-600 dark:text-slate-300">This link isn't in your library.</p>
                 <button
                   type="button"
-                  onClick={() => setSelectedIds(filteredLinks.map((l) => l.id))}
-                  className="text-xs text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 underline underline-offset-2 cursor-pointer"
+                  onClick={() => navigate('/')}
+                  className="text-sm text-accent hover:underline cursor-pointer"
                 >
-                  Select all {filteredLinks.length} filtered
+                  Back to all links
                 </button>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-              {/* Category selector */}
-              <div className="relative">
-                <select
-                  defaultValue=""
-                  onChange={(e) => {
-                    if (e.target.value) {
-                      handleBatchCategorize(e.target.value);
-                      e.target.value = '';
-                    }
-                  }}
-                  className="pl-2.5 pr-6 py-1 bg-white dark:bg-[#1f1e1d] rounded-lg font-medium text-xs text-slate-700 dark:text-slate-300 shadow-2xs border border-black/10 dark:border-white/10 cursor-pointer appearance-none"
-                  aria-label="Move selected bookmarks to category"
-                >
-                  <option value="" disabled>Move to Category...</option>
-                  {availableCategories.map((cat) => (
-                    <option key={cat} value={cat}>
-                      {cat}
-                    </option>
-                  ))}
-                </select>
-                <Folder className="w-3 h-3 absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
               </div>
+            )}
+          </main>
+        ) : (
+          <>
+          {/* Detailed Filters & Sorters */}
+          {currentView !== 'cluster' && (
+            <FilterBar
+              filters={filters}
+              onFilterChange={handleFilterChange}
+              availableCategories={availableCategories}
+              availableTags={availableTags}
+              activeCount={filteredLinks.length}
+              totalCount={links.length}
+            />
+          )}
 
-              <button
-                type="button"
-                onClick={() => {
-                  setExportSingleLink(null);
-                  setExportModalOpen(true);
-                }}
-                className="flex items-center gap-1.5 px-3 py-1 bg-white dark:bg-[#1f1e1d] rounded-lg font-medium text-slate-800 dark:text-slate-200 shadow-2xs hover:bg-slate-50 dark:hover:bg-white/5 border border-black/10 dark:border-white/10 cursor-pointer"
-              >
-                <FileDown className="w-3.5 h-3.5 text-[#d97757] dark:text-[#e08264]" />
-                <span className="hidden sm:inline">Export .md ({selectedIds.length})</span>
-                <span className="sm:hidden">Export</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleBatchMarkRead}
-                className="flex items-center gap-1.5 px-3 py-1 bg-white dark:bg-[#1f1e1d] rounded-lg font-medium text-slate-800 dark:text-slate-200 shadow-2xs hover:bg-slate-50 dark:hover:bg-white/5 border border-black/10 dark:border-white/10 cursor-pointer"
-                title="Mark all selected as Reviewed"
-              >
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
-                <span>Mark Reviewed</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleBatchMarkUnread}
-                className="flex items-center gap-1.5 px-3 py-1 bg-white dark:bg-[#1f1e1d] rounded-lg font-medium text-slate-800 dark:text-slate-200 shadow-2xs hover:bg-slate-50 dark:hover:bg-white/5 border border-black/10 dark:border-white/10 cursor-pointer"
-                title="Mark all selected as Unread"
-              >
-                <Circle className="w-3.5 h-3.5 text-amber-500" />
-                <span>Mark Unread</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleBatchDelete}
-                className="flex items-center gap-1.5 px-3 py-1 bg-rose-600 hover:bg-rose-500 text-white rounded-lg font-medium shadow-2xs cursor-pointer transition-colors"
-                title="Delete all selected bookmarks (with 6s Undo)"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>Delete ({selectedIds.length})</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setSelectedIds([])}
-                className="px-2.5 py-1 text-xs font-medium text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 rounded-md border border-black/5 dark:border-white/5 hover:bg-black/5 dark:hover:bg-white/5 transition-all cursor-pointer"
-              >
-                Clear
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Scrollable Main Content */}
-        <div className="flex-1 overflow-y-auto p-3.5 sm:p-8">
-          {loading ? (
-            <div className="p-16 text-center space-y-3">
-              <div className="w-8 h-8 border-2 border-[#d97757] border-t-transparent rounded-full animate-spin mx-auto" />
-              <div className="text-xs text-slate-500 dark:text-slate-400">
-                Loading OmniLink Repository...
-              </div>
-            </div>
-          ) : filteredLinks.length === 0 && currentView !== 'cluster' ? (
-            <div
-              className="p-8 sm:p-12 text-center border border-black/10 dark:border-white/10 rounded-2xl space-y-5 max-w-lg mx-auto shadow-sm mt-4 sm:mt-8 animate-card-entrance"
-              style={{ backgroundColor: 'var(--card-bg)' }}
-            >
-              <div className="w-14 h-14 rounded-2xl bg-[#d97757]/10 dark:bg-[#e08264]/10 flex items-center justify-center mx-auto text-[#d97757] dark:text-[#e08264]">
-                <Search className="w-6 h-6" />
-              </div>
-              <div className="space-y-1.5">
-                <h3 className="font-newsreader font-medium text-2xl text-slate-900 dark:text-slate-100">
-                  {filters.searchQuery || filters.platform !== 'all' || filters.category !== 'all' || filters.tag !== 'all'
-                    ? 'No Matching Links'
-                    : 'Your Repository is Ready'}
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto leading-relaxed">
-                  {filters.searchQuery || filters.platform !== 'all' || filters.category !== 'all' || filters.tag !== 'all'
-                    ? 'No links match your active filters or query. Try resetting filters or adjusting terms.'
-                    : 'Extract web articles, GitHub repositories, Reddit threads, or YouTube videos with Gemini AI.'}
-                </p>
-              </div>
-
-              <div className="flex items-center justify-center gap-3 pt-2">
-                {filters.searchQuery || filters.platform !== 'all' || filters.category !== 'all' || filters.tag !== 'all' ? (
+          {/* Batch Actions Bar */}
+          {selectedIds.length > 0 && (
+            <div className="border-b px-3 sm:px-8 py-2 flex flex-wrap items-center justify-between gap-2.5 text-xs shrink-0" style={{ backgroundColor: 'var(--sidebar-bg)', borderColor: 'var(--card-border)' }}>
+              <div className="flex items-center gap-3">
+                <span className="font-medium text-slate-900 dark:text-ink tabular-nums">
+                  {selectedIds.length} selected
+                </span>
+                {filteredLinks.length > selectedIds.length && (
                   <button
-                    onClick={() =>
-                      handleFilterChange({
-                        searchQuery: '',
-                        platform: 'all',
-                        category: 'all',
-                        tag: 'all',
-                        readStatus: 'all',
-                        onlyFavorites: false,
-                        includeArchived: false,
-                      })
-                    }
-                    className="px-4 py-2 bg-black/5 dark:bg-white/10 hover:bg-black/10 dark:hover:bg-white/15 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-200 transition-colors"
+                    type="button"
+                    onClick={() => setSelectedIds(filteredLinks.map((l) => l.id))}
+                    className="text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 underline-offset-2 hover:underline cursor-pointer"
                   >
-                    Reset All Filters
+                    Select all {filteredLinks.length}
                   </button>
-                ) : (
-                  <>
-                    <button
-                      onClick={() => {
-                        setPrefillData({});
-                        setAddModalOpen(true);
-                      }}
-                      className="flex items-center gap-1.5 px-4 py-2 bg-[#d97757] hover:bg-[#c46243] dark:bg-[#e08264] dark:hover:bg-[#e9957a] text-white text-xs font-semibold rounded-xl shadow-xs transition-all active:scale-95"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>Add New Link (N)</span>
-                    </button>
-                    <button
-                      onClick={() => {
-                        setPrefillData({
-                          url: 'https://github.com/google/gemini-api',
-                          title: 'Google Gemini API Official Repository',
-                          notes: 'Official SDKs and examples for Gemini multimodal models',
-                        });
-                        setAddModalOpen(true);
-                      }}
-                      className="px-3 py-2 bg-black/5 dark:bg-white/5 hover:bg-black/10 dark:hover:bg-white/10 border border-black/5 dark:border-white/5 rounded-xl text-xs text-slate-700 dark:text-slate-300 transition-colors"
-                    >
-                      + Sample GitHub Repo
-                    </button>
-                  </>
                 )}
               </div>
-            </div>
-          ) : (
-            <>
-              {/* View 1: 3-Column Card Grid */}
-              {currentView === 'grid' && (
-                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5 sm:gap-5">
-                  {filteredLinks.map((link) => (
-                    <LinkCard
-                      key={link.id}
-                      link={link}
-                      isSelected={selectedIds.includes(link.id)}
-                      onToggleSelect={(id) =>
-                        setSelectedIds((prev) =>
-                          prev.includes(id) ? prev.filter((i) => i !== id) : [...prev, id]
-                        )
+
+              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                {/* Category selector */}
+                <div className="relative">
+                  <select
+                    defaultValue=""
+                    onChange={(e) => {
+                      if (e.target.value) {
+                        handleBatchCategorize(e.target.value);
+                        e.target.value = '';
                       }
-                      selectionMode={selectedIds.length > 0}
-                      onSelect={handleOpenDetail}
-                      onToggleFavorite={handleToggleFavorite}
-                      onToggleArchive={handleToggleArchive}
-                      onDelete={handleDelete}
-                      onReExtractAI={handleReExtractAI}
-                      onExportMarkdown={(link) => {
-                        setExportSingleLink(link);
-                        setExportModalOpen(true);
-                      }}
-                    />
-                  ))}
+                    }}
+                    className="pl-2.5 pr-6 py-1 bg-white dark:bg-surface rounded-md font-medium text-xs text-slate-700 dark:text-slate-300 border border-black/10 dark:border-white/10 cursor-pointer appearance-none"
+                    aria-label="Move selected bookmarks to category"
+                  >
+                    <option value="" disabled>Move to…</option>
+                    {availableCategories.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
+                  </select>
+                  <Folder className="w-3 h-3 absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
                 </div>
-              )}
 
-              {/* View 2: High Density List Table */}
-              {currentView === 'list' && (
-                <LinkListView
-                  links={filteredLinks}
-                  selectedIds={selectedIds}
-                  onToggleSelectId={(id) =>
-                    setSelectedIds((prev) =>
-                      prev.includes(id) ? prev.filter((i) => i !== id) : [...prev, id]
-                    )
-                  }
-                  onSelectAll={() => setSelectedIds(filteredLinks.map((l) => l.id))}
-                  onClearSelection={() => setSelectedIds([])}
-                  onOpenDetail={handleOpenDetail}
-                  onToggleFavorite={handleToggleFavorite}
-                  onToggleArchive={handleToggleArchive}
-                  onDelete={handleDelete}
-                />
-              )}
-
-              {/* View 3: Kanban Triaging Lanes */}
-              {currentView === 'kanban' && (
-                <React.Suspense
-                  fallback={
-                    <div className="p-12 text-center text-xs text-slate-400">
-                      Loading Kanban Lanes...
-                    </div>
-                  }
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExportSingleLink(null);
+                    setExportModalOpen(true);
+                  }}
+                  className="flex items-center gap-1.5 px-3 py-1 bg-white dark:bg-surface rounded-md font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-white/5 border border-black/10 dark:border-white/10 cursor-pointer"
                 >
-                  <KanbanView
+                  <FileDown className="w-3.5 h-3.5" />
+                  <span>Export</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleBatchMarkRead}
+                  className="flex items-center gap-1.5 px-3 py-1 bg-white dark:bg-surface rounded-md font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-white/5 border border-black/10 dark:border-white/10 cursor-pointer"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>Mark read</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleBatchMarkUnread}
+                  className="flex items-center gap-1.5 px-3 py-1 bg-white dark:bg-surface rounded-md font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-white/5 border border-black/10 dark:border-white/10 cursor-pointer"
+                >
+                  <Circle className="w-3.5 h-3.5" />
+                  <span>Mark unread</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleBatchDelete}
+                  className="flex items-center gap-1.5 px-3 py-1 rounded-md font-medium text-rose-600 dark:text-rose-400 border border-rose-500/30 hover:bg-rose-500/10 cursor-pointer transition-colors"
+                  title="Delete selected links (you can undo)"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds([])}
+                  className="px-2 py-1 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 transition-colors cursor-pointer"
+                >
+                  Done
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Scrollable Main Content */}
+          <div ref={mainScrollRef} className="flex-1 overflow-y-auto p-3.5 sm:p-8">
+            {loading ? (
+              <div className="p-16 text-center space-y-3">
+                <div className="w-8 h-8 border-2 border-accent border-t-transparent rounded-full animate-spin mx-auto" />
+                <div className="text-xs text-slate-500 dark:text-slate-400">
+                  Loading OmniLink Repository...
+                </div>
+              </div>
+            ) : filteredLinks.length === 0 && currentView !== 'cluster' ? (
+              <div
+                className="p-8 sm:p-12 text-center border border-black/10 dark:border-white/10 rounded-2xl space-y-5 max-w-lg mx-auto shadow-sm mt-4 sm:mt-8 animate-card-entrance"
+                style={{ backgroundColor: 'var(--card-bg)' }}
+              >
+                <div className="w-14 h-14 rounded-2xl bg-accent/10 flex items-center justify-center mx-auto text-accent">
+                  <Search className="w-6 h-6" />
+                </div>
+                <div className="space-y-1.5">
+                  <h3 className="font-semibold text-xl text-slate-900 dark:text-slate-100">
+                    {filters.searchQuery || filters.platform !== 'all' || filters.category !== 'all' || filters.tag !== 'all'
+                      ? 'No Matching Links'
+                      : 'Your Repository is Ready'}
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto leading-relaxed">
+                    {filters.searchQuery || filters.platform !== 'all' || filters.category !== 'all' || filters.tag !== 'all'
+                      ? 'No links match your active filters or query. Try resetting filters or adjusting terms.'
+                      : 'Extract web articles, GitHub repositories, Reddit threads, or YouTube videos with Gemini AI.'}
+                  </p>
+                </div>
+
+                <div className="flex items-center justify-center gap-3 pt-2">
+                  {filters.searchQuery || filters.platform !== 'all' || filters.category !== 'all' || filters.tag !== 'all' ? (
+                    <button
+                      onClick={() =>
+                        handleFilterChange({
+                          searchQuery: '',
+                          platform: 'all',
+                          category: 'all',
+                          tag: 'all',
+                          readStatus: 'all',
+                          onlyFavorites: false,
+                          includeArchived: false,
+                        })
+                      }
+                      className="px-4 py-2 bg-black/5 dark:bg-white/10 hover:bg-black/10 dark:hover:bg-white/15 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-200 transition-colors"
+                    >
+                      Clear filters
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        onClick={() => {
+                          setPrefillData({});
+                          setAddModalOpen(true);
+                        }}
+                        className="flex items-center gap-1.5 px-4 py-2 bg-accent hover:bg-accent-hover text-on-accent text-xs font-semibold rounded-xl shadow-xs transition-all active:scale-95"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Add link</span>
+                      </button>
+                      <button
+                        onClick={() => {
+                          setPrefillData({
+                            url: 'https://github.com/google/gemini-api',
+                            title: 'Google Gemini API Official Repository',
+                            notes: 'Official SDKs and examples for Gemini multimodal models',
+                          });
+                          setAddModalOpen(true);
+                        }}
+                        className="px-3 py-2 bg-black/5 dark:bg-white/5 hover:bg-black/10 dark:hover:bg-white/10 border border-black/5 dark:border-white/5 rounded-xl text-xs text-slate-700 dark:text-slate-300 transition-colors"
+                      >
+                        + Sample GitHub Repo
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <>
+                {/* View 1: 3-Column Card Grid */}
+                {currentView === 'grid' && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 sm:gap-4">
+                    {filteredLinks.map((link) => (
+                      <LinkCard
+                        key={link.id}
+                        link={link}
+                        isSelected={selectedIds.includes(link.id)}
+                        onToggleSelect={(id) =>
+                          setSelectedIds((prev) =>
+                            prev.includes(id) ? prev.filter((i) => i !== id) : [...prev, id]
+                          )
+                        }
+                        selectionMode={selectedIds.length > 0}
+                        onSelect={handleOpenDetail}
+                        onToggleFavorite={handleToggleFavorite}
+                        onToggleArchive={handleToggleArchive}
+                        onDelete={handleDelete}
+                        onReExtractAI={handleReExtractAI}
+                        onExportMarkdown={(link) => {
+                          setExportSingleLink(link);
+                          setExportModalOpen(true);
+                        }}
+                      />
+                    ))}
+                  </div>
+                )}
+
+                {/* View 2: High Density List Table */}
+                {currentView === 'list' && (
+                  <LinkListView
                     links={filteredLinks}
                     selectedIds={selectedIds}
                     onToggleSelectId={(id) =>
@@ -1108,33 +1118,61 @@ export default function App() {
                         prev.includes(id) ? prev.filter((i) => i !== id) : [...prev, id]
                       )
                     }
+                    onSelectAll={() => setSelectedIds(filteredLinks.map((l) => l.id))}
+                    onClearSelection={() => setSelectedIds([])}
                     onOpenDetail={handleOpenDetail}
-                    onUpdateStatus={handleUpdateStatus}
                     onToggleFavorite={handleToggleFavorite}
+                    onToggleArchive={handleToggleArchive}
+                    onDelete={handleDelete}
                   />
-                </React.Suspense>
-              )}
+                )}
 
-              {/* View 4: Vector AI Spatial Cluster Map */}
-              {currentView === 'cluster' && (
-                <React.Suspense
-                  fallback={
-                    <div className="p-12 text-center text-xs text-slate-400">
-                      Loading Vector Knowledge Space...
-                    </div>
-                  }
-                >
-                  <ClusterView
-                    links={links}
-                    clusters={clusters}
-                    onClustersUpdated={setClusters}
-                    onOpenDetail={handleOpenDetail}
-                  />
-                </React.Suspense>
-              )}
-            </>
-          )}
-        </div>
+                {/* View 3: Kanban Triaging Lanes */}
+                {currentView === 'kanban' && (
+                  <React.Suspense
+                    fallback={
+                      <div className="p-12 text-center text-xs text-slate-400">
+                        Loading Kanban Lanes...
+                      </div>
+                    }
+                  >
+                    <KanbanView
+                      links={filteredLinks}
+                      selectedIds={selectedIds}
+                      onToggleSelectId={(id) =>
+                        setSelectedIds((prev) =>
+                          prev.includes(id) ? prev.filter((i) => i !== id) : [...prev, id]
+                        )
+                      }
+                      onOpenDetail={handleOpenDetail}
+                      onUpdateStatus={handleUpdateStatus}
+                      onToggleFavorite={handleToggleFavorite}
+                    />
+                  </React.Suspense>
+                )}
+
+                {/* View 4: Vector AI Spatial Cluster Map */}
+                {currentView === 'cluster' && (
+                  <React.Suspense
+                    fallback={
+                      <div className="p-12 text-center text-xs text-slate-400">
+                        Loading Vector Knowledge Space...
+                      </div>
+                    }
+                  >
+                    <ClusterView
+                      links={links}
+                      clusters={clusters}
+                      onClustersUpdated={setClusters}
+                      onOpenDetail={handleOpenDetail}
+                    />
+                  </React.Suspense>
+                )}
+              </>
+            )}
+          </div>
+          </>
+        )}
       </div>
 
       {/* Lazy Loaded Modals */}
@@ -1151,22 +1189,6 @@ export default function App() {
       />
 
       <React.Suspense fallback={null}>
-        {detailModalOpen && (
-          <LinkDetailModal
-            link={selectedLink}
-            isOpen={detailModalOpen}
-            onClose={() => {
-              setDetailModalOpen(false);
-              setSelectedLink(null);
-            }}
-            onUpdateLink={handleLinkUpdated}
-            onOpenExportModal={(link) => {
-              setExportSingleLink(link);
-              setExportModalOpen(true);
-            }}
-          />
-        )}
-
         {askRepoModalOpen && (
           <AskRepoModal
             isOpen={askRepoModalOpen}
@@ -1176,42 +1198,7 @@ export default function App() {
               setAskRepoModalOpen(false);
               handleOpenDetail(link);
             }}
-            onOpenModelOrchestrator={() => setModelOrchestratorModalOpen(true)}
-          />
-        )}
-
-        {serviceTokensModalOpen && (
-          <ServiceTokensModal
-            isOpen={serviceTokensModalOpen}
-            onClose={() => setServiceTokensModalOpen(false)}
-          />
-        )}
-
-        {extensionModalOpen && (
-          <ExtensionModal
-            isOpen={extensionModalOpen}
-            onClose={() => setExtensionModalOpen(false)}
-          />
-        )}
-
-        {mobileShareModalOpen && (
-          <MobileShareModal
-            isOpen={mobileShareModalOpen}
-            onClose={() => setMobileShareModalOpen(false)}
-            onSimulateShare={handleSimulateMobileShare}
-          />
-        )}
-
-        {backupModalOpen && (
-          <BackupModal
-            isOpen={backupModalOpen}
-            onClose={() => setBackupModalOpen(false)}
-            links={links}
-            onLinksRestored={(restored) => {
-              setLinks(restored);
-              ApiService.fetchStats().then(setStats).catch(() => {});
-              addToast('success', `Restored ${restored.length} links from backup`);
-            }}
+            onOpenModelOrchestrator={() => openSettings('ai-models')}
           />
         )}
 
@@ -1242,15 +1229,12 @@ export default function App() {
               setAddModalOpen(true);
             }}
             onOpenAskRepo={() => setAskRepoModalOpen(true)}
-            onOpenExtension={() => setExtensionModalOpen(true)}
-            onOpenMobileShare={() => setMobileShareModalOpen(true)}
-            onOpenBackup={() => setBackupModalOpen(true)}
-            onOpenExportMarkdown={() => {
-              setExportSingleLink(null);
-              setExportModalOpen(true);
-            }}
+            onOpenExtension={() => openSettings('extension')}
+            onOpenMobileShare={() => openSettings('mobile')}
+            onOpenBackup={() => openSettings('backup')}
+            onOpenExportMarkdown={() => openSettings('export')}
             onOpenRssFeeds={() => setRssModalOpen(true)}
-            onOpenModelOrchestrator={() => setModelOrchestratorModalOpen(true)}
+            onOpenModelOrchestrator={() => openSettings('ai-models')}
             onOpenAnalytics={() => setAnalyticsModalOpen(true)}
             onToggleTheme={() => {
               setDarkMode((prev) => !prev);
@@ -1286,13 +1270,6 @@ export default function App() {
                 includeArchived: false,
               }));
             }}
-          />
-        )}
-
-        {modelOrchestratorModalOpen && (
-          <ModelOrchestratorModal
-            isOpen={modelOrchestratorModalOpen}
-            onClose={() => setModelOrchestratorModalOpen(false)}
           />
         )}
 

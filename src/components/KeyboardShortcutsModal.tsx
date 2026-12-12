@@ -1,26 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import {
-  X,
-  Keyboard,
-  Search,
-  Sparkles,
-  Plus,
-  LayoutGrid,
-  List,
-  Columns3,
-  Network,
-  ShieldCheck,
-  Share2,
-  Chrome,
-  Sun,
-  Moon,
-  Bookmark,
-  Star,
-  Archive,
-  ArrowRight,
-  Command,
-  Cpu,
-} from 'lucide-react';
+import { X, Keyboard, Search } from 'lucide-react';
 import { ViewMode } from '../types';
 
 export interface ShortcutItem {
@@ -51,11 +30,11 @@ interface KeyboardShortcutsModalProps {
 }
 
 const SHORTCUT_CATEGORIES = [
-  { id: 'all', label: 'All Shortcuts' },
-  { id: 'navigation', label: 'Navigation & Search' },
-  { id: 'actions', label: 'Actions & Modals' },
-  { id: 'views', label: 'Views & Layout' },
-  { id: 'filters', label: 'Triage & Filters' },
+  { id: 'all', label: 'All' },
+  { id: 'navigation', label: 'Search' },
+  { id: 'actions', label: 'Actions' },
+  { id: 'views', label: 'Views' },
+  { id: 'filters', label: 'Filters' },
 ] as const;
 
 const SHORTCUTS_DATA: ShortcutItem[] = [
@@ -63,32 +42,32 @@ const SHORTCUTS_DATA: ShortcutItem[] = [
   {
     id: 'search',
     category: 'navigation',
-    title: 'Search Repository',
-    description: 'Instantly focus the global search bar across titles, tags, and AI insights',
+    title: 'Search links',
+    description: 'Jump to the search box',
     keys: [['⌘', 'K'], ['/']],
     actionId: 'focus-search',
   },
   {
     id: 'ask-ai',
     category: 'navigation',
-    title: 'Ask Repo AI Assistant',
-    description: 'Open conversational RAG search over your saved knowledge base',
+    title: 'Ask AI',
+    description: 'Ask a question about your saved links',
     keys: [['⌘', 'J']],
     actionId: 'open-ask-ai',
   },
   {
     id: 'help',
     category: 'navigation',
-    title: 'Keyboard Shortcuts Help',
-    description: 'Open this searchable keyboard navigation and actions reference',
+    title: 'Keyboard shortcuts',
+    description: 'Show this list',
     keys: [['?'], ['⌘', '/']],
     actionId: 'open-help',
   },
   {
     id: 'dismiss',
     category: 'navigation',
-    title: 'Dismiss / Clear Search',
-    description: 'Close the active modal or clear search query input',
+    title: 'Close or clear',
+    description: 'Close the open window or clear the search',
     keys: [['Esc']],
     actionId: 'dismiss',
   },
@@ -97,72 +76,72 @@ const SHORTCUTS_DATA: ShortcutItem[] = [
   {
     id: 'add-link',
     category: 'actions',
-    title: 'Add New Link',
-    description: 'Open the link ingestion modal with real-time keyword auto-tagging',
+    title: 'Add link',
+    description: 'Save a new link',
     keys: [['N'], ['⌘', 'N']],
     actionId: 'open-add-link',
   },
   {
     id: 'extension',
     category: 'actions',
-    title: 'Chrome Extension & Bookmarklet',
-    description: 'Open extension generator package and 1-click drag-to-bookmarks setup',
+    title: 'Browser extension',
+    description: 'Set up the Chrome extension or bookmarklet',
     keys: [['⌘', 'E']],
     actionId: 'open-extension',
   },
   {
     id: 'mobile-share',
     category: 'actions',
-    title: 'Mobile Quick Share & QR Connect',
-    description: 'Connect mobile device or simulate Web Share Target payload ingestion',
+    title: 'Save from your phone',
+    description: 'Connect your phone with a QR code',
     keys: [['⌘', 'M']],
     actionId: 'open-mobile-share',
   },
   {
     id: 'backup',
     category: 'actions',
-    title: 'AES-256 Encrypted Vault Backup',
-    description: 'Export or restore zero-knowledge encrypted backups and JSON datasets',
+    title: 'Backup',
+    description: 'Export or restore an encrypted backup',
     keys: [['⌘', 'B']],
     actionId: 'open-backup',
   },
   {
     id: 'export-markdown',
     category: 'actions',
-    title: 'Export Markdown (Obsidian / Notion)',
-    description: 'Generate Markdown with YAML frontmatter, Obsidian callouts, and code blocks',
+    title: 'Export Markdown',
+    description: 'Export links as Markdown for Obsidian or Notion',
     keys: [['⌘', '⇧', 'E']],
     actionId: 'open-export-markdown',
   },
   {
     id: 'rss-feeds',
     category: 'actions',
-    title: 'RSS Feeds & Dev Blogs Subscriptions',
-    description: 'Manage RSS feed subscriptions, discover feeds, and run instant background sync',
+    title: 'RSS feeds',
+    description: 'Manage and sync your feeds',
     keys: [['⌘', 'R']],
     actionId: 'open-rss-feeds',
   },
   {
     id: 'model-orchestrator',
     category: 'actions',
-    title: 'Gemini Model Orchestrator & Router',
-    description: 'Inspect multi-tier model routing matrix, latency telemetry, and failover chains',
+    title: 'AI models',
+    description: 'See which models are used and how they perform',
     keys: [['⌘', 'O']],
     actionId: 'open-model-orchestrator',
   },
   {
     id: 'analytics',
     category: 'actions',
-    title: 'Knowledge Analytics & Usage Insights',
-    description: 'Inspect reading velocity, platform breakdown, tag frequencies, and completion ratios',
+    title: 'Analytics',
+    description: 'Reading stats, sources and tags',
     keys: [['⌘', '⇧', 'A'], ['⌘', 'A']],
     actionId: 'open-analytics',
   },
   {
     id: 'toggle-theme',
     category: 'actions',
-    title: 'Toggle Dark / Light Mode',
-    description: 'Switch between near-black technical canvas and crisp light theme',
+    title: 'Dark or light theme',
+    description: 'Switch between dark and light',
     keys: [['⌘', 'D'], ['T']],
     actionId: 'toggle-theme',
   },
@@ -171,32 +150,32 @@ const SHORTCUTS_DATA: ShortcutItem[] = [
   {
     id: 'view-grid',
     category: 'views',
-    title: 'Card Grid View',
-    description: 'Switch to spacious 3-column desktop card grid with full insight badges',
+    title: 'Grid',
+    description: 'Show links as cards',
     keys: [['1']],
     actionId: 'view-grid',
   },
   {
     id: 'view-list',
     category: 'views',
-    title: 'Compact List View',
-    description: 'Switch to high-density tabular view for rapid triage and keyboard scanning',
+    title: 'List',
+    description: 'Show links as a compact list',
     keys: [['2']],
     actionId: 'view-list',
   },
   {
     id: 'view-kanban',
     category: 'views',
-    title: 'Kanban Workflow Board',
-    description: 'Switch to drag-and-drop lanes for Unread, Reading, and Reviewed links',
+    title: 'Board',
+    description: 'Drag links between To read, Reading and Read',
     keys: [['3']],
     actionId: 'view-kanban',
   },
   {
     id: 'view-cluster',
     category: 'views',
-    title: 'AI Semantic Topic Clusters',
-    description: 'Switch to neural knowledge graph grouping links by high-dimensional topics',
+    title: 'Topics',
+    description: 'Group links by topic',
     keys: [['4']],
     actionId: 'view-cluster',
   },
@@ -205,48 +184,48 @@ const SHORTCUTS_DATA: ShortcutItem[] = [
   {
     id: 'filter-all',
     category: 'filters',
-    title: 'Filter: All Bookmarks',
-    description: 'Show all unarchived bookmarks in repository',
+    title: 'All links',
+    description: 'Show everything except archived links',
     keys: [['G', 'A']],
     actionId: 'filter-all',
   },
   {
     id: 'filter-unread',
     category: 'filters',
-    title: 'Filter: Unread Inbox',
-    description: 'Show links waiting for triage and deep reading',
+    title: 'To read',
+    description: 'Show links you have not read yet',
     keys: [['G', 'U']],
     actionId: 'filter-unread',
   },
   {
     id: 'filter-reading',
     category: 'filters',
-    title: 'Filter: Currently Reading',
-    description: 'Show active in-progress study materials',
+    title: 'Reading',
+    description: 'Show links you are partway through',
     keys: [['G', 'R']],
     actionId: 'filter-reading',
   },
   {
     id: 'filter-read',
     category: 'filters',
-    title: 'Filter: Reviewed & Done',
-    description: 'Show finished and processed knowledge assets',
+    title: 'Read',
+    description: 'Show links you have finished',
     keys: [['G', 'D']],
     actionId: 'filter-read',
   },
   {
     id: 'filter-starred',
     category: 'filters',
-    title: 'Filter: Starred / Favorites',
-    description: 'Show pinned and favorite bookmarks',
+    title: 'Starred',
+    description: 'Show starred links',
     keys: [['G', 'S']],
     actionId: 'filter-starred',
   },
   {
     id: 'filter-archived',
     category: 'filters',
-    title: 'Filter: Archive Vault',
-    description: 'View archived items removed from main library',
+    title: 'Archived',
+    description: 'Show archived links',
     keys: [['G', 'X']],
     actionId: 'filter-archived',
   },
@@ -383,59 +362,37 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({
     }
   };
 
-  const getCategoryIcon = (category: string) => {
-    switch (category) {
-      case 'navigation':
-        return <Search className="w-3.5 h-3.5 text-[#d97757] dark:text-[#e08264]" />;
-      case 'actions':
-        return <Plus className="w-3.5 h-3.5 text-[#d97757] dark:text-[#e08264]" />;
-      case 'views':
-        return <LayoutGrid className="w-3.5 h-3.5 text-[#d97757] dark:text-[#e08264]" />;
-      case 'filters':
-        return <Bookmark className="w-3.5 h-3.5 text-[#d97757] dark:text-[#e08264]" />;
-      default:
-        return <Keyboard className="w-3.5 h-3.5 text-slate-400" />;
-    }
-  };
-
   return (
     <div
       id="keyboard-shortcuts-dialog"
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in duration-150"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs animate-in fade-in duration-150"
       onClick={onClose}
     >
       <div
         role="dialog"
         aria-modal="true"
         aria-labelledby="shortcuts-modal-title"
-        className="w-full max-w-2xl max-h-[85vh] flex flex-col rounded-2xl border border-black/10 dark:border-white/10 shadow-2xl overflow-hidden transition-all bg-white dark:bg-[#18181b] text-slate-900 dark:text-slate-100"
+        className="w-full max-w-2xl max-h-[85vh] flex flex-col rounded-xl border shadow-xl overflow-hidden text-slate-900 dark:text-slate-100"
+        style={{ backgroundColor: 'var(--card-bg)', borderColor: 'var(--card-border)' }}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Header */}
-        <div className="p-5 pb-4 border-b border-black/10 dark:border-white/10 bg-black/[0.02] dark:bg-white/[0.02]">
+        <div className="px-6 pt-4 border-b border-black/[0.08] dark:border-white/[0.08]">
           <div className="flex items-center justify-between gap-3 mb-4">
-            <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl bg-black/5 dark:bg-white/5 text-[#d97757] dark:text-[#e08264] flex items-center justify-center border border-black/5 dark:border-white/5">
-                <Keyboard className="w-4 h-4" />
-              </div>
-              <div>
-                <h3 id="shortcuts-modal-title" className="font-newsreader text-lg font-medium text-slate-900 dark:text-[#f7f6f3] flex items-center gap-2">
-                  Keyboard Shortcuts
-                  <span className="font-mono text-[11px] font-normal px-2 py-0.5 rounded-full bg-black/5 dark:bg-white/5 text-slate-500 dark:text-slate-400">
-                    {filteredShortcuts.length} of {SHORTCUTS_DATA.length}
-                  </span>
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Navigate, triage, and trigger actions with rapid desktop hotkeys
-                </p>
-              </div>
+            <div>
+              <h3 id="shortcuts-modal-title" className="text-base font-semibold text-slate-900 dark:text-ink">
+                Keyboard shortcuts
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Press a key, or click a row to run it
+              </p>
             </div>
 
             <button
               id="close-shortcuts-modal-btn"
               onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
-              title="Close dialog (Esc)"
+              className="p-1.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
+              aria-label="Close"
             >
               <X className="w-4 h-4" />
             </button>
@@ -450,8 +407,8 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({
               id="shortcuts-search-input"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search shortcuts by action, description, or key..."
-              className="w-full pl-9.5 pr-8 py-2 rounded-xl text-xs outline-none transition-all border text-slate-900 dark:text-[#f7f6f3] placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-black/5 dark:bg-white/[0.04] border-transparent focus:border-[#d97757] focus:bg-white dark:focus:bg-[#18181b]"
+              placeholder="Search shortcuts"
+              className="w-full pl-9.5 pr-8 py-2 rounded-md text-sm outline-none transition-colors border text-slate-900 dark:text-ink placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-white dark:bg-surface border-black/10 dark:border-white/10 focus:border-accent"
             />
             {searchQuery && (
               <button
@@ -467,15 +424,15 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({
           </div>
 
           {/* Category Filter Pills */}
-          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1 text-xs">
+          <div className="flex items-center gap-5 overflow-x-auto no-scrollbar text-sm">
             {SHORTCUT_CATEGORIES.map((cat) => (
               <button
                 key={cat.id}
                 onClick={() => setSelectedCategory(cat.id)}
-                className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors shrink-0 ${
+                className={`py-2 -mb-px border-b-2 transition-colors shrink-0 ${
                   selectedCategory === cat.id
-                    ? 'bg-[#d97757]/15 text-[#d97757] dark:text-[#e08264] border border-[#d97757]/30 font-semibold'
-                    : 'text-slate-600 dark:text-slate-400 hover:bg-black/5 dark:hover:bg-white/5 border border-transparent'
+                    ? 'border-accent text-slate-900 dark:text-ink font-medium'
+                    : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                 }`}
               >
                 {cat.label}
@@ -485,7 +442,7 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({
         </div>
 
         {/* Shortcuts List Content */}
-        <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-2 bg-white dark:bg-[#18181b]">
+        <div className="flex-1 overflow-y-auto px-3 py-2 sm:px-4">
           {filteredShortcuts.length === 0 ? (
             <div className="py-12 text-center space-y-2">
               <Keyboard className="w-8 h-8 mx-auto text-slate-300 dark:text-slate-600" />
@@ -497,36 +454,26 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({
               </p>
               <button
                 onClick={() => setSearchQuery('')}
-                className="mt-2 text-xs font-medium text-[#d97757] hover:underline"
+                className="mt-2 text-xs font-medium text-accent hover:underline"
               >
-                Clear Search Query
+                Clear search
               </button>
             </div>
           ) : (
-            <div className="space-y-2">
+            <div className="divide-y divide-black/[0.06] dark:divide-white/[0.06]">
               {filteredShortcuts.map((item) => (
                 <div
                   key={item.id}
                   onClick={() => handleTriggerAction(item.actionId)}
-                  className="group flex items-center justify-between p-3 rounded-xl border border-black/5 dark:border-white/5 hover:border-[#d97757]/40 bg-black/[0.02] dark:bg-white/[0.02] hover:bg-black/[0.04] dark:hover:bg-white/[0.04] transition-all cursor-pointer"
+                  className="group flex items-center justify-between px-2 py-2.5 rounded-md hover:bg-black/[0.03] dark:hover:bg-white/[0.04] transition-colors cursor-pointer"
                 >
-                  <div className="flex items-start gap-3 min-w-0 pr-4">
-                    <div className="mt-0.5 shrink-0 p-1.5 rounded-lg bg-white dark:bg-[#1e1e24] border border-black/10 dark:border-white/10 shadow-2xs">
-                      {getCategoryIcon(item.category)}
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <h4 className="text-xs font-semibold text-slate-900 dark:text-[#f7f6f3] group-hover:text-[#d97757] dark:group-hover:text-[#e08264] transition-colors">
-                          {item.title}
-                        </h4>
-                        <span className="hidden sm:inline-block font-mono text-[10px] uppercase tracking-wider text-slate-400">
-                          {item.category}
-                        </span>
-                      </div>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-1">
-                        {item.description}
-                      </p>
-                    </div>
+                  <div className="min-w-0 pr-4">
+                    <h4 className="text-sm font-medium text-slate-900 dark:text-ink">
+                      {item.title}
+                    </h4>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 line-clamp-1">
+                      {item.description}
+                    </p>
                   </div>
 
                   {/* Key Combo Display */}
@@ -534,7 +481,7 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({
                     {item.keys.map((combo, idx) => (
                       <React.Fragment key={idx}>
                         {idx > 0 && (
-                          <span className="text-[10px] text-slate-400 font-mono px-0.5">
+                          <span className="text-xs text-slate-400 px-0.5">
                             or
                           </span>
                         )}
@@ -542,7 +489,7 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({
                           {combo.map((key, kIdx) => (
                             <kbd
                               key={kIdx}
-                              className="inline-flex items-center justify-center min-w-[22px] h-[22px] px-1.5 rounded-md font-mono text-[10px] font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-[#1e1e24] border border-black/10 dark:border-white/15 shadow-2xs group-hover:border-[#d97757]/40 transition-all"
+                              className="inline-flex items-center justify-center min-w-[22px] h-[22px] px-1.5 rounded font-sans text-[11px] font-medium text-slate-600 dark:text-slate-300 bg-black/[0.03] dark:bg-white/[0.06] border border-black/10 dark:border-white/10"
                             >
                               {key === '⌘' ? (
                                 <span className="text-[11px]">⌘</span>
@@ -554,9 +501,6 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({
                         </div>
                       </React.Fragment>
                     ))}
-                    <div className="hidden group-hover:flex items-center pl-1.5 text-[#d97757] dark:text-[#e08264]">
-                      <ArrowRight className="w-3.5 h-3.5" />
-                    </div>
                   </div>
                 </div>
               ))}
@@ -564,25 +508,6 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({
           )}
         </div>
 
-        {/* Modal Footer Tip */}
-        <div className="p-3.5 px-5 border-t border-black/10 dark:border-white/10 bg-black/[0.02] dark:bg-white/[0.02] flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 font-mono">
-          <div className="flex items-center gap-2">
-            <span>Press</span>
-            <kbd className="px-1.5 py-0.5 rounded font-mono text-[10px] bg-white dark:bg-white/10 border border-black/10 dark:border-white/10 font-medium">
-              ?
-            </kbd>
-            <span>anywhere to toggle this guide</span>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <span className="hidden sm:inline">Click any item to execute</span>
-            <span>•</span>
-            <kbd className="px-1.5 py-0.5 rounded font-mono text-[10px] bg-white dark:bg-white/10 border border-black/10 dark:border-white/10 font-medium">
-              Esc
-            </kbd>
-            <span>to close</span>
-          </div>
-        </div>
       </div>
     </div>
   );
