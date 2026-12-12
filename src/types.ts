@@ -72,6 +72,7 @@ export interface ClusterGroup {
 
 export interface FilterState {
   searchQuery: string;
+  feedId?: string;
   platform: PlatformType | 'all';
   category: string | 'all';
   tag: string | 'all';
@@ -199,6 +200,7 @@ export interface RssSyncResult {
   feedTitle?: string;
   newItemsCount: number;
   totalFeedsProcessed?: number;
+  error?: string;
   errors?: string[];
   newLinks?: LinkItem[];
 }

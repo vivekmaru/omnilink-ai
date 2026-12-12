@@ -76,9 +76,15 @@ export const CheckDuplicateSchema = z.object({
 
 export const AddRssFeedSchema = z.object({
   url: z.string().url('A valid RSS/Atom feed URL is required.'),
+  siteUrl: z.string().url().optional(),
   title: z.string().max(300).optional(),
+  description: z.string().optional(),
   category: z.string().max(100).optional(),
   tags: z.array(z.string().max(50)).optional(),
+  defaultTags: z.array(z.string().max(50)).optional(),
+  autoAiExtract: z.boolean().optional(),
+  pollIntervalMinutes: z.number().int().positive().optional(),
+  initialSync: z.boolean().optional(),
 });
 
 // Middleware factory for body validation

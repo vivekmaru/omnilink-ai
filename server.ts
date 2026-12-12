@@ -1718,18 +1718,11 @@ app.get('/api/rss/feeds', (req, res) => {
   try {
     const workspaceId = workspaceFor(req);
     const feeds = RssFeedManager.getAll(workspaceId);
-    const workspaceLinks = omniDb.getAllLinks(workspaceId);
-    
-    // Augment feeds with unread counts and total items present in repository
-    const augmentedFeeds = feeds.map((feed) => {
-      const feedLinks = workspaceLinks.filter((l) => l.feedId === feed.id);
-      const unreadCount = feedLinks.filter((l) => l.readStatus === 'unread').length;
-      return {
-        ...feed,
-        repoItemsCount: feedLinks.length,
-        unreadCount,
-      };
-    });
+    const counts = omniDb.getFeedCounts(workspaceId);
+    const augmentedFeeds = feeds.map(feed => ({
+      ...feed,
+      ...(counts.get(feed.id) ?? { repoItemsCount: 0, unreadCount: 0 }),
+    }));
 
     res.json({ feeds: augmentedFeeds });
   } catch (err: any) {
@@ -1741,7 +1734,7 @@ app.get('/api/rss/feeds', (req, res) => {
 app.post('/api/rss/feeds', validateBody(AddRssFeedSchema), async (req, res) => {
   try {
     const workspaceId = workspaceFor(req);
-    const { url, title, description, category, defaultTags, autoAiExtract, pollIntervalMinutes, siteUrl, initialSync } = req.body;
+    const { url, title, description, category, defaultTags = req.body.tags, autoAiExtract, pollIntervalMinutes, siteUrl, initialSync } = req.body;
 
     let finalFeedUrl = url.trim();
     let finalTitle = title;
@@ -2367,10 +2360,15 @@ async function start() {
       }
       }, 3000);
 
-      // Auto-poll enabled RSS feeds every 15 minutes
+      // Check due times cheaply. A slow poll must finish before the next starts.
+      let polling = false;
       setInterval(async () => {
+        if (polling) return;
+        polling = true;
         try {
-          const syncResult = await RssFeedManager.syncAllEnabledFeeds(omniDb.getAllLinks(), getGenAI());
+          const syncResult = await RssFeedManager.syncAllEnabledFeeds(
+            () => omniDb.getAllLinks(), getGenAI(), LOCAL_WORKSPACE_ID, Date.now(),
+          );
           if (syncResult.newLinks.length > 0) {
             omniDb.bulkInsert(syncResult.newLinks);
             saveLinks();
@@ -2379,8 +2377,10 @@ async function start() {
           }
         } catch (err: any) {
           console.warn('[RSS Background Sync] Polling error:', err.message);
+        } finally {
+          polling = false;
         }
-      }, 15 * 60 * 1000);
+      }, 60_000);
     }
   });
 }

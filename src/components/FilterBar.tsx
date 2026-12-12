@@ -1,10 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ArrowUpDown, SlidersHorizontal, X } from 'lucide-react';
 import { FilterState } from '../types';
+import { clearFeedFilter, defaultLibraryFilters, hasLibraryFilters } from '../utils/libraryFilters';
 
 interface FilterBarProps {
   filters: FilterState;
   onFilterChange: (updates: Partial<FilterState>) => void;
+  feedTitle?: string;
   availableCategories: string[];
   availableTags: string[];
   activeCount?: number;
@@ -17,6 +19,7 @@ const selectClass =
 export const FilterBar: React.FC<FilterBarProps> = ({
   filters,
   onFilterChange,
+  feedTitle,
   availableCategories,
   availableTags,
   activeCount,
@@ -42,30 +45,18 @@ export const FilterBar: React.FC<FilterBarProps> = ({
     };
   }, [open]);
 
-  const isFiltered =
-    filters.readStatus !== 'all' ||
-    filters.category !== 'all' ||
-    filters.tag !== 'all' ||
-    filters.platform !== 'all' ||
-    filters.onlyFavorites ||
-    filters.includeArchived ||
-    filters.searchQuery.trim().length > 0;
-
-  const chips: { key: 'category' | 'tag'; label: string }[] = [];
-  if (filters.category !== 'all') chips.push({ key: 'category', label: filters.category });
-  if (filters.tag !== 'all') chips.push({ key: 'tag', label: `#${filters.tag}` });
-
-  const handleClearFilters = () => {
-    onFilterChange({
-      readStatus: 'all',
-      category: 'all',
-      tag: 'all',
-      platform: 'all',
-      onlyFavorites: false,
-      includeArchived: false,
-      searchQuery: '',
+  const chips: { key: 'feed' | 'category' | 'tag'; label: string; clear: Partial<FilterState> }[] = [];
+  if (filters.feedId) {
+    chips.push({
+      key: 'feed',
+      label: feedTitle ? `Feed: ${feedTitle}` : 'RSS feed',
+      clear: clearFeedFilter,
     });
-  };
+  }
+  if (filters.category !== 'all') {
+    chips.push({ key: 'category', label: filters.category, clear: { category: 'all' } });
+  }
+  if (filters.tag !== 'all') chips.push({ key: 'tag', label: `#${filters.tag}`, clear: { tag: 'all' } });
 
   return (
     <div
@@ -139,24 +130,25 @@ export const FilterBar: React.FC<FilterBarProps> = ({
         {chips.map((chip) => (
           <span
             key={chip.key}
-            className="hidden sm:inline-flex items-center gap-1 max-w-[12rem] pl-2 pr-1 py-1 rounded-md bg-black/[0.05] dark:bg-white/[0.08] text-slate-700 dark:text-slate-200"
+            title={chip.label}
+            className={`${chip.key === 'feed' ? 'inline-flex' : 'hidden sm:inline-flex'} items-center gap-1 min-w-0 max-w-[12rem] pl-2 pr-1 py-1 rounded-md bg-black/[0.05] dark:bg-white/[0.08] text-slate-700 dark:text-slate-200`}
           >
             <span className="truncate">{chip.label}</span>
             <button
               type="button"
-              onClick={() => onFilterChange({ [chip.key]: 'all' })}
-              className="p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-100"
-              aria-label={`Remove ${chip.label} filter`}
+              onClick={() => onFilterChange(chip.clear)}
+              className="shrink-0 p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-100"
+              aria-label={chip.key === 'feed' ? 'Remove RSS feed filter' : `Remove ${chip.label} filter`}
             >
               <X className="w-3 h-3" />
             </button>
           </span>
         ))}
 
-        {isFiltered && (
+        {hasLibraryFilters(filters) && (
           <button
             type="button"
-            onClick={handleClearFilters}
+            onClick={() => onFilterChange(defaultLibraryFilters)}
             className="shrink-0 px-1.5 py-1 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 underline-offset-2 hover:underline"
           >
             Clear

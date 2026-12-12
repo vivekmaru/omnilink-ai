@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ExternalLink,
   Sparkles,
@@ -12,7 +12,7 @@ import {
   RotateCw,
 } from 'lucide-react';
 import { LinkItem, ReadStatus } from '../types';
-import { ApiService } from '../services/api';
+import { ApiAuthenticationError, ApiHttpError, ApiService, isLocalDraft } from '../services/api';
 import { analyzeAndSuggestTags } from '../services/autoTagging';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
@@ -20,6 +20,7 @@ interface LinkArticlePageProps {
   link: LinkItem;
   onBack: () => void;
   onUpdateLink: (updated: LinkItem) => void;
+  onReloadLibrary: () => Promise<boolean>;
   onOpenExportModal?: (link: LinkItem) => void;
 }
 
@@ -46,6 +47,7 @@ export const LinkArticlePage: React.FC<LinkArticlePageProps> = ({
   link,
   onBack,
   onUpdateLink,
+  onReloadLibrary,
   onOpenExportModal,
 }) => {
   const [notes, setNotes] = useState(link.notes || '');
@@ -64,6 +66,27 @@ export const LinkArticlePage: React.FC<LinkArticlePageProps> = ({
   const [aiLoading, setAiLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [savedSuccess, setSavedSuccess] = useState(false);
+  const [saveError, setSaveError] = useState<'rejected' | 'unconfirmed' | null>(null);
+  const [isReloading, setIsReloading] = useState(false);
+  const [reloadFailed, setReloadFailed] = useState(false);
+  const localDraft = isLocalDraft(link);
+  const previousLink = useRef(link);
+
+  // Preserve edits while refreshing untouched fields from the server.
+  useEffect(() => {
+    const before = previousLink.current;
+    previousLink.current = link;
+    setNotes(value => value === (before.notes || '') ? link.notes || '' : value);
+    setCategory(value => value === before.category ? link.category : value);
+    setReadStatus(value => value === before.readStatus ? link.readStatus : value);
+    setTags(value => value.join('\n') === before.tags.join('\n') ? link.tags : value);
+  }, [link]);
+
+  useEffect(() => {
+    if (!savedSuccess) return;
+    const timer = setTimeout(() => setSavedSuccess(false), 2000);
+    return () => clearTimeout(timer);
+  }, [savedSuccess]);
 
   let linkHost = link.url;
   try {
@@ -91,6 +114,7 @@ export const LinkArticlePage: React.FC<LinkArticlePageProps> = ({
     readStatus !== link.readStatus ||
     tags.join('\n') !== (link.tags || []).join('\n') ||
     tagInput.trim() !== '';
+  const showSaved = savedSuccess && !hasChanges;
 
   const handleCopyUrl = () => {
     navigator.clipboard.writeText(link.url);
@@ -150,19 +174,43 @@ export const LinkArticlePage: React.FC<LinkArticlePageProps> = ({
   };
 
   const handleSave = async () => {
+    const generation = ApiService.getWorkspaceGeneration();
     setIsSaving(true);
+    setSavedSuccess(false);
+    setSaveError(null);
+    setReloadFailed(false);
     try {
       const nextTags = withPendingTag();
       setTags(nextTags);
       setTagInput('');
-      const updated = await ApiService.updateLink(link.id, { notes, category, readStatus, tags: nextTags });
+      const updates: Partial<LinkItem> = {};
+      if (notes !== (link.notes || '')) updates.notes = notes;
+      if (category !== link.category) updates.category = category;
+      if (readStatus !== link.readStatus) updates.readStatus = readStatus;
+      if (nextTags.join('\n') !== link.tags.join('\n')) updates.tags = nextTags;
+      const updated = await ApiService.updateLink(link.id, updates);
+      if (generation !== ApiService.getWorkspaceGeneration()) return;
       onUpdateLink(updated);
       setSavedSuccess(true);
-      setTimeout(() => setSavedSuccess(false), 2000);
     } catch (e) {
-      console.error('Failed to update link:', e);
+      if (generation !== ApiService.getWorkspaceGeneration()) return;
+      setSaveError(localDraft || e instanceof ApiAuthenticationError || e instanceof ApiHttpError ? 'rejected' : 'unconfirmed');
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const handleReloadAfterSaveError = async () => {
+    const generation = ApiService.getWorkspaceGeneration();
+    setIsReloading(true);
+    setReloadFailed(false);
+    try {
+      const refreshed = await onReloadLibrary();
+      if (generation !== ApiService.getWorkspaceGeneration()) return;
+      if (refreshed) setSaveError(null);
+      else setReloadFailed(true);
+    } finally {
+      setIsReloading(false);
     }
   };
 
@@ -465,14 +513,33 @@ export const LinkArticlePage: React.FC<LinkArticlePageProps> = ({
               <button
                 type="button"
                 onClick={handleSave}
-                disabled={isSaving || (!hasChanges && !savedSuccess)}
+                disabled={isSaving || isReloading || !hasChanges}
                 className={`w-full flex items-center justify-center gap-2 py-2 text-sm font-medium rounded-lg transition-colors disabled:opacity-40 cursor-pointer ${
-                  savedSuccess ? 'bg-emerald-600 dark:bg-emerald-500 text-white' : 'bg-accent hover:bg-accent-hover text-on-accent'
+                  showSaved ? 'bg-emerald-600 dark:bg-emerald-500 text-white disabled:opacity-100' : 'bg-accent hover:bg-accent-hover text-on-accent'
                 }`}
               >
-                {savedSuccess && <Check className="w-4 h-4" />}
-                <span>{isSaving ? 'Saving…' : savedSuccess ? 'Saved' : 'Save changes'}</span>
+                {showSaved && <Check className="w-4 h-4" />}
+                <span>{isSaving ? 'Saving…' : showSaved ? (localDraft ? 'Saved on this device' : 'Saved') : 'Save changes'}</span>
               </button>
+              {saveError && (
+                <div className="space-y-2 text-sm">
+                  <p role="alert" className="text-rose-700 dark:text-rose-400">
+                    {reloadFailed ? 'Couldn’t reload the library. Your edits are still here.' : saveError === 'unconfirmed'
+                      ? 'Couldn’t verify the save. Reload the library to check, or try saving again.'
+                      : 'Couldn’t save your changes. Try again.'}
+                  </p>
+                  {saveError === 'unconfirmed' && (
+                    <button
+                      type="button"
+                      onClick={handleReloadAfterSaveError}
+                      disabled={isReloading}
+                      className="text-accent hover:underline disabled:opacity-40 cursor-pointer"
+                    >
+                      {isReloading ? 'Reloading…' : 'Reload library'}
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="pt-5 border-t border-black/10 dark:border-white/10">

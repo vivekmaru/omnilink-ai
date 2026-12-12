@@ -40,6 +40,10 @@ Update an existing bookmark's metadata or status.
 - **Request Body (Zod `UpdateLinkSchema`)**: Partial `LinkItem` fields.
 - **Response**: `{ "link": LinkItem }`
 
+### `POST /api/links/merge/:id`
+
+Send `{"mode":"smart","tags":["news"],"notes":"Second note"}` to combine tags and append a new note. Use `"overwrite"` to replace supplied fields. The server returns the updated bookmark in `link`. Clients should check the returned bookmark ID before replacing a cached copy. If the response is lost, refresh the library before retrying.
+
 ### `DELETE /api/links/:id`
 Permanently delete a bookmark and its associated vector embeddings.
 - **Response**: `{ "success": true, "id": string }`
@@ -70,6 +74,27 @@ Requires an owner session or `repository:admin` service token in multi-user mode
 Only use `replace` to overwrite the current workspace. The entire change commits in one transaction. Existing URLs in a merge retain their metadata. Colliding IDs for distinct links are regenerated. Success returns `{ "success": true, "count": 1, "skipped": 2, "total": 2 }` for the first example. The server rebuilds the text index during insertion. Vector embeddings are separate and may require reindexing.
 
 ---
+
+### `GET /api/rss/feeds`
+
+Returns the workspace subscriptions. Each feed has a stable `id`. Match it to the bookmark's `feedId`, since multiple feeds may have the same title. `unreadCount` excludes archived posts. `repoItemsCount` includes every post from that feed.
+
+### `POST /api/rss/feeds`
+
+Send the feed URL and optional title, site URL, description, category, default tags, AI preference, poll interval and initial sync preference. With a known feed URL, the following request saves the subscription without fetching posts immediately.
+
+```json
+{
+  "url": "https://example.org/feed.xml",
+  "title": "Project notes",
+  "defaultTags": ["engineering"],
+  "autoAiExtract": false,
+  "initialSync": false,
+  "pollIntervalMinutes": 60
+}
+```
+
+Local background polling checks due times once a minute. Manual sync ignores the schedule. A single-feed sync can return an `error` alongside zero new items. Check `errors` after syncing all feeds because some subscriptions may have succeeded.
 
 ## ⚡ 2. Mobile Ingress & Quick Capture
 

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Rss, Plus, RefreshCw, Trash2, ExternalLink, Search, Download, Upload, X, Pause, Play, Check } from 'lucide-react';
 import { RssFeed, RssDiscoveryResult } from '../types';
 import { ApiService } from '../services/api';
@@ -6,7 +6,7 @@ import { ApiService } from '../services/api';
 interface RssFeedsModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onFeedsUpdated: () => void;
+  onFeedsUpdated: (options?: { refreshLinks?: boolean; removedFeedId?: string }) => void;
   onToast: (type: 'success' | 'error' | 'info', message: string) => void;
   onFilterByFeed?: (feedId: string, feedTitle: string) => void;
 }
@@ -26,6 +26,7 @@ export const RssFeedsModal: React.FC<RssFeedsModalProps> = ({
     Array<Omit<RssFeed, 'id' | 'createdAt' | 'updatedAt' | 'totalFetchedCount'> & { isSubscribed: boolean }>
   >([]);
   const [loading, setLoading] = useState(false);
+  const loadRequestRef = useRef(0);
   const [syncingAll, setSyncingAll] = useState(false);
   const [syncingFeedId, setSyncingFeedId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -53,6 +54,7 @@ export const RssFeedsModal: React.FC<RssFeedsModalProps> = ({
 
   // Load feeds and catalog (silent option prevents modal flickering)
   const loadData = async (silent = false) => {
+    const requestId = ++loadRequestRef.current;
     if (!silent && feeds.length === 0) {
       setLoading(true);
     }
@@ -61,12 +63,14 @@ export const RssFeedsModal: React.FC<RssFeedsModalProps> = ({
         ApiService.fetchRssFeeds(),
         ApiService.fetchRssCatalog(),
       ]);
-      setFeeds(feedsData);
-      setCatalog(catalogData);
+      if (requestId === loadRequestRef.current) {
+        setFeeds(feedsData);
+        setCatalog(catalogData);
+      }
     } catch (err: any) {
       console.warn('Failed loading RSS data:', err);
     } finally {
-      setLoading(false);
+      if (requestId === loadRequestRef.current) setLoading(false);
     }
   };
 
@@ -137,8 +141,8 @@ export const RssFeedsModal: React.FC<RssFeedsModalProps> = ({
       setFeedTagsInput('rss, engineering');
       setActiveTab('subscriptions');
 
-      loadData();
-      onFeedsUpdated();
+      void loadData(true);
+      onFeedsUpdated({ refreshLinks: res.newItemsCount > 0 });
     } catch (err: any) {
       onToast('error', err.message || 'Could not add feed');
     } finally {
@@ -168,8 +172,8 @@ export const RssFeedsModal: React.FC<RssFeedsModalProps> = ({
         `Added ${item.title} with ${res.newItemsCount} new unread links.`
       );
 
-      loadData();
-      onFeedsUpdated();
+      void loadData(true);
+      onFeedsUpdated({ refreshLinks: res.newItemsCount > 0 });
     } catch (err: any) {
       onToast('error', err.message || 'Could not add feed');
     }
@@ -180,13 +184,15 @@ export const RssFeedsModal: React.FC<RssFeedsModalProps> = ({
     setSyncingFeedId(feed.id);
     try {
       const res = await ApiService.syncRssFeed(feed.id);
-      if (res.newItemsCount > 0) {
+      if (res.error) {
+        onToast('error', `Could not sync ${feed.title}. ${res.error}`);
+      } else if (res.newItemsCount > 0) {
         onToast('success', `${res.newItemsCount} new links from ${feed.title}.`);
       } else {
         onToast('info', `${feed.title} is up to date.`);
       }
-      loadData();
-      onFeedsUpdated();
+      void loadData(true);
+      onFeedsUpdated({ refreshLinks: !res.error || res.newItemsCount > 0 });
     } catch (err: any) {
       onToast('error', err.message || `Failed to sync ${feed.title}`);
     } finally {
@@ -199,13 +205,16 @@ export const RssFeedsModal: React.FC<RssFeedsModalProps> = ({
     setSyncingAll(true);
     try {
       const res = await ApiService.syncAllRssFeeds();
-      if (res.newItemsCount > 0) {
+      if (res.errors?.length) {
+        const failedFeeds = `${res.errors.length} ${res.errors.length === 1 ? 'feed' : 'feeds'}`;
+        onToast('error', `Sync added ${res.newItemsCount} unread links. Could not sync ${failedFeeds}. ${res.errors[0]}`);
+      } else if (res.newItemsCount > 0) {
         onToast('success', `Synced: ${res.newItemsCount} new unread links.`);
       } else {
-        onToast('info', `All ${res.totalFeedsProcessed || feeds.length} feeds are up to date.`);
+        onToast('info', `All ${res.totalFeedsProcessed ?? feeds.length} feeds are up to date.`);
       }
-      loadData();
-      onFeedsUpdated();
+      void loadData(true);
+      onFeedsUpdated({ refreshLinks: true });
     } catch (err: any) {
       onToast('error', err.message || 'Sync failed');
     } finally {
@@ -282,7 +291,8 @@ export const RssFeedsModal: React.FC<RssFeedsModalProps> = ({
     if (!feedToUnsubscribe) return;
     setIsUnsubscribing(true);
     try {
-      await ApiService.deleteRssFeed(feedToUnsubscribe.id, deleteAssociatedArticles);
+      const removed = await ApiService.deleteRssFeed(feedToUnsubscribe.id, deleteAssociatedArticles);
+      if (!removed) throw new Error('Failed to unsubscribe from feed');
       onToast(
         'info',
         deleteAssociatedArticles
@@ -290,8 +300,8 @@ export const RssFeedsModal: React.FC<RssFeedsModalProps> = ({
           : `Unsubscribed from ${feedToUnsubscribe.title}`
       );
       setFeedToUnsubscribe(null);
-      loadData();
-      onFeedsUpdated();
+      void loadData(true);
+      onFeedsUpdated({ refreshLinks: deleteAssociatedArticles, removedFeedId: feedToUnsubscribe.id });
     } catch (err: any) {
       onToast('error', err.message || 'Failed to unsubscribe from feed');
     } finally {
@@ -345,8 +355,8 @@ export const RssFeedsModal: React.FC<RssFeedsModalProps> = ({
       );
       setOpmlText('');
       setActiveTab('subscriptions');
-      loadData();
-      onFeedsUpdated();
+      void loadData(true);
+      onFeedsUpdated({ refreshLinks: res.importedCount > 0 });
     } catch (err: any) {
       onToast('error', err.message || 'OPML import failed');
     } finally {
@@ -591,7 +601,7 @@ export const RssFeedsModal: React.FC<RssFeedsModalProps> = ({
                 </div>
               ) : (
                 <ul className="divide-y divide-black/[0.08] dark:divide-white/[0.08] rounded-lg border border-black/[0.08] dark:border-white/[0.08] overflow-hidden">
-                  {filteredFeeds.map((feed: any) => {
+                  {filteredFeeds.map((feed) => {
                     const isSyncing = syncingFeedId === feed.id;
                     const statusText = feed.enabled
                       ? feed.lastFetchedAt
@@ -633,7 +643,7 @@ export const RssFeedsModal: React.FC<RssFeedsModalProps> = ({
                           </div>
                           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                             {statusText}
-                            {feed.unreadCount !== undefined && feed.unreadCount > 0 && (
+                            {(onFilterByFeed || Boolean(feed.unreadCount)) && (
                               <>
                                 {' · '}
                                 {onFilterByFeed ? (
@@ -646,7 +656,7 @@ export const RssFeedsModal: React.FC<RssFeedsModalProps> = ({
                                     title="Show this feed's links"
                                     className="underline-offset-2 hover:underline hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
                                   >
-                                    {feed.unreadCount} unread
+                                    {feed.unreadCount ?? 0} unread
                                   </button>
                                 ) : (
                                   <span>{feed.unreadCount} unread</span>

@@ -45,6 +45,22 @@ afterEach(() => {
   }
 });
 
+describe('RSS counts', () => {
+  it('scopes counts to the active workspace and excludes archived links from unread', () => {
+    const db = openTempDb();
+    db.ensureWorkspace('neighbor');
+    const feed = { feedId: 'shared-id', feedTitle: 'News', isRssFeedItem: true };
+    db.insertLink({ ...makeLink('active'), ...feed });
+    db.insertLink({ ...makeLink('archived'), ...feed, isArchived: true });
+    db.insertLink({ ...makeLink('neighbor'), ...feed }, 'neighbor');
+    db.insertLink(makeLink('unrelated'));
+    expect(db.getFeedCounts(LOCAL_WORKSPACE_ID)).toEqual(new Map([
+      ['shared-id', { repoItemsCount: 2, unreadCount: 1 }],
+    ]));
+    expect(db.getFeedCounts('neighbor').get('shared-id')).toEqual({ repoItemsCount: 1, unreadCount: 1 });
+  });
+});
+
 describe('workspace library restore', () => {
   it('merges new URLs without reassigning existing links or losing colliding entries', () => {
     const db = openTempDb();

@@ -582,6 +582,16 @@ export class OmniLinkDB {
     return row.count;
   }
 
+  getFeedCounts(workspaceId: string) {
+    type Counts = { feedId: string; repoItemsCount: number; unreadCount: number };
+    const rows = this.db.prepare<[string], Counts>(`
+      SELECT feed_id AS feedId, COUNT(*) AS repoItemsCount,
+             SUM(CASE WHEN read_status = 'unread' AND is_archived = 0 THEN 1 ELSE 0 END) AS unreadCount
+      FROM links WHERE workspace_id = ? AND feed_id IS NOT NULL GROUP BY feed_id
+    `).all(workspaceId);
+    return new Map(rows.map(({ feedId, ...counts }) => [feedId, counts]));
+  }
+
   // Get all links (ordered by created_at DESC)
   getAllLinks(workspaceId: string = LOCAL_WORKSPACE_ID): LinkItem[] {
     const rows = this.db.prepare('SELECT * FROM links WHERE workspace_id = ? ORDER BY created_at DESC').all(workspaceId);
