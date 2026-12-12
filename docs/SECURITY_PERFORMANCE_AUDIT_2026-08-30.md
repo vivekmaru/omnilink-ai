@@ -5,7 +5,7 @@
 
 ## Engineering roadmap
 
-Updated 12 December 2026 against `4c16d2f` and the bookmark download branch. The August findings below describe the original system. Use [the current architecture](../ARCHITECTURE.md) for implemented behavior and the [product requirements](../PRD.md) for intended features.
+Updated 13 December 2026 against `8c6a921` and the bookmark compression branch. The August findings below describe the original system. Use [the current architecture](../ARCHITECTURE.md) for implemented behavior and the [product requirements](../PRD.md) for intended features.
 
 OmniLink helps developers and researchers capture, read and retrieve links across the web app, extension, mobile and MCP clients. Preserving the library and isolating each workspace take priority over new retrieval features. Small work fits one component, medium work crosses components, and large work needs a migration or coordinated rollout.
 
@@ -48,6 +48,19 @@ The web app now requests `view=library` and loads saved article bodies on demand
 | 10,000 | 46,096,691 | 4,827,801 | 397.54 ms | 61.05 ms | 558.38 ms | 78.10 ms |
 
 These timings cover the listing API. Savings depend on saved article size. Chromium checks covered retry, offline reopening during a session, archived articles, edits and matching JSON and decrypted backups including unopened articles.
+
+### Transfer size on slower connections
+
+The direct server now offers gzip for the complete compact listing. [HTTP smoke tests](../scripts/smoke-library.mjs) compare decoded responses, encoding preferences, HEAD and conditional requests. A separate synthetic fixture used varied IDs, URLs, notes and summaries, tied timestamps, 25% archived links and no saved articles. Its byte counts are independent of the reader measurements above.
+
+| Bookmarks | Plain bytes | Gzip bytes | Reduction | Loopback median, plain → gzip | Loopback p95, plain → gzip |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 551,876 | 133,788 | 75.8% | 6.67 → 9.71 ms | 7.23 → 15.82 ms |
+| 10,000 | 5,529,135 | 1,332,700 | 75.9% | 56.74 → 112.52 ms | 78.11 → 174.67 ms |
+
+Node 26.5.1 made three warm-ups and 21 HTTP 200 requests per encoding on fresh connections, timed through JSON parsing. The decoded bytes matched on every request. Compression adds CPU work on fast connections. On a second run the 10,000-link medians were 61.39 ms plain and 177.81 ms gzip.
+
+In headless Chromium at a simulated 10 Mbps and 30 ms latency, the median listing request fell from 482 to 147 ms. Median time from navigation to insertion of all 750 active cards fell from 1,020 to 697 ms. Five fresh browser contexts per build alternated between `8c6a921` and gzip using the 1,000-link fixture. A reverse proxy that already compresses JSON may deliver little additional benefit.
 
 ### Open work in priority order
 
