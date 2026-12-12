@@ -20,6 +20,10 @@ Retrieve bookmarks with optional sorting and filtering.
   - `isArchived` defaults to active links. Use `true` for archived links only, or `all` for a complete listing.
 - **Response**: `{ "links": LinkItem[], "total": number }`
 
+### `GET /api/stats`
+
+The dashboard counts all bookmarks in the active workspace, including archived bookmarks. It returns `totalLinks`, `unreadCount`, `favoritesCount`, `archivedCount`, `platformCounts` (also returned as `platformBreakdown`), `categoriesBreakdown`, `topCategories` and up to 15 `topTags`. In local mode, send the previous stats ETag in `If-None-Match` to receive HTTP 304 when the data is unchanged.
+
 ### `POST /api/links`
 Add a new bookmark with automatic AI metadata extraction and background vector indexing.
 - **Request Body (Zod `CreateLinkSchema`)**:

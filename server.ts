@@ -1651,44 +1651,7 @@ app.get('/api/ai/embeddings/status', (req, res) => {
 // GET /api/stats - Dashboard metrics with ETag support
 app.get('/api/stats', (req, res) => {
   if (localNotModified(req, res, 'stats')) return;
-  const workspaceLinks = linksFor(req);
-  const total = workspaceLinks.length;
-  const unread = workspaceLinks.filter((l) => l.readStatus === 'unread').length;
-  const favorites = workspaceLinks.filter((l) => l.isFavorite).length;
-  const archived = workspaceLinks.filter((l) => l.isArchived).length;
-
-  const platformCounts: Record<string, number> = {};
-  const categoryCounts: Record<string, number> = {};
-  const tagCounts: Record<string, number> = {};
-
-  for (const item of workspaceLinks) {
-    platformCounts[item.platform] = (platformCounts[item.platform] || 0) + 1;
-    categoryCounts[item.category] = (categoryCounts[item.category] || 0) + 1;
-    for (const t of item.tags) {
-      tagCounts[t] = (tagCounts[t] || 0) + 1;
-    }
-  }
-
-  const topCategories = Object.entries(categoryCounts)
-    .map(([category, count]) => ({ category, count }))
-    .sort((a, b) => b.count - a.count);
-
-  const topTags = Object.entries(tagCounts)
-    .map(([tag, count]) => ({ tag, count }))
-    .sort((a, b) => b.count - a.count)
-    .slice(0, 15);
-
-  res.json({
-    totalLinks: total,
-    unreadCount: unread,
-    favoritesCount: favorites,
-    archivedCount: archived,
-    platformCounts,
-    platformBreakdown: platformCounts,
-    categoriesBreakdown: categoryCounts,
-    topCategories,
-    topTags,
-  });
+  res.json(omniDb.getStats(workspaceFor(req)));
 });
 
 // POST /api/import - Restore repository from backup

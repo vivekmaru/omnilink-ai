@@ -45,6 +45,64 @@ afterEach(() => {
   }
 });
 
+describe('dashboard counts', () => {
+  it('includes archives, keeps newest-first ties and treats category and tag names as data', () => {
+    const db = openTempDb();
+    db.ensureWorkspace('neighbor');
+    db.insertLink({ ...makeLink('other'), category: 'Hidden', tags: ['private'] }, 'neighbor');
+    db.insertLink({
+      ...makeLink('first'), createdAt: '2026-01-01T00:00:00Z',
+      isArchived: true, category: 'constructor', tags: ['common', 'older'],
+    });
+    db.insertLink({
+      ...makeLink('second'), createdAt: '2026-01-02T00:00:00Z',
+      isFavorite: true, readStatus: 'read', category: '__proto__', tags: ['__proto__', 'common', 'constructor'],
+    });
+    expect(db.getStats()).toEqual({
+      totalLinks: 2, unreadCount: 1, favoritesCount: 1, archivedCount: 1,
+      platformCounts: { other: 2 }, platformBreakdown: { other: 2 },
+      categoriesBreakdown: { ['__proto__']: 1, constructor: 1 },
+      topCategories: [{ category: '__proto__', count: 1 }, { category: 'constructor', count: 1 }],
+      topTags: [
+        { tag: 'common', count: 2 }, { tag: '__proto__', count: 1 },
+        { tag: 'constructor', count: 1 }, { tag: 'older', count: 1 },
+      ],
+    });
+  });
+
+  it('keeps the top 15 tags and tolerates malformed legacy tags and missing read status', () => {
+    const { db, filename } = createTempDb();
+    const tags = Array.from({ length: 18 }, (_, i) => 'tag-' + i);
+    db.insertLink({ ...makeLink('many'), tags });
+    db.insertLink(makeLink('legacy'));
+    const legacy = new Database(filename);
+    try {
+      legacy.prepare("UPDATE links SET tags = ?, read_status = NULL WHERE id = 'legacy'").run('invalid');
+    } finally {
+      legacy.close();
+    }
+    expect(db.getStats()).toMatchObject({
+      totalLinks: 2, unreadCount: 2, topTags: tags.slice(0, 15).map(tag => ({ tag, count: 1 })),
+    });
+  });
+
+  it('counts string tags in legacy data without changing the exported bookmark', () => {
+    const { db, filename } = createTempDb();
+    db.insertLink(makeLink('mixed'));
+    db.insertLink(makeLink('nonarray'));
+    const legacy = new Database(filename);
+    try {
+      const update = legacy.prepare('UPDATE links SET tags = ? WHERE id = ?');
+      update.run('["valid",42]', 'mixed');
+      update.run('null', 'nonarray');
+    } finally {
+      legacy.close();
+    }
+    expect(db.getStats().topTags).toEqual([{ tag: 'valid', count: 1 }]);
+    expect(db.getAllLinks().find(link => link.id === 'mixed')?.tags).toEqual(['valid', 42]);
+  });
+});
+
 describe('RSS counts', () => {
   it('scopes counts to the active workspace and excludes archived links from unread', () => {
     const db = openTempDb();
