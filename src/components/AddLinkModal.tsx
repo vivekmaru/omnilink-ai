@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useId, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useId, useRef } from 'react';
 import {
   X,
   Plus,
@@ -11,10 +11,12 @@ import {
   Eye,
   Calendar,
 } from 'lucide-react';
-import { ApiService } from '../services/api';
+import { ApiService, isLocalDraft } from '../services/api';
 import { AutoTaggingResult, LinkItem, DuplicateCheckResult } from '../types';
 import { analyzeAndSuggestTags } from '../services/autoTagging';
-import { checkDuplicateInLinks, normalizeUrl } from '../utils/url';
+import { checkDuplicateInLinks } from '../utils/url';
+
+const emptyLinks: LinkItem[] = [];
 
 interface AddLinkModalProps {
   isOpen: boolean;
@@ -34,7 +36,7 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
   onLinkAdded,
   onLinkUpdated,
   onOpenDetail,
-  existingLinks = [],
+  existingLinks = emptyLinks,
   initialUrl = '',
   initialTitle = '',
   initialNotes = '',
@@ -64,6 +66,27 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
 
   const checkDebounceRef = useRef<NodeJS.Timeout | null>(null);
 
+  const formId = useId();
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const previewRequest = useRef(0);
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!isOpen || !dialog) return;
+    dialog.showModal();
+    return () => {
+      previewRequest.current++;
+      dialog.close();
+    };
+  }, [isOpen]);
+
+  useLayoutEffect(() => {
+    if (isOpen) dialogRef.current?.querySelector<HTMLElement>('[data-entry]')?.focus();
+    setError(null);
+    setFetchingMeta(false);
+    previewRequest.current++;
+  }, [isOpen, activeTab]);
+
   // Sync initial props
   useEffect(() => {
     if (initialUrl) setUrl(initialUrl);
@@ -75,6 +98,8 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
 
   // Real-time background duplicate check as user types or pastes URL
   useEffect(() => {
+    if (!isOpen || activeTab !== 'single') return;
+    let current = true;
     const trimmed = url.trim();
 
     if (!trimmed || trimmed.length < 5) {
@@ -99,21 +124,22 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
       checkDebounceRef.current = setTimeout(async () => {
         try {
           const res = await ApiService.checkDuplicate(trimmed, existingLinks);
-          setDuplicateResult(res.isDuplicate ? res : null);
+          if (current) setDuplicateResult(res.isDuplicate ? res : null);
         } catch (e) {
           console.warn('Duplicate check error:', e);
         } finally {
-          setCheckingDuplicate(false);
+          if (current) setCheckingDuplicate(false);
         }
       }, 250);
     }
 
     return () => {
+      current = false;
       if (checkDebounceRef.current) {
         clearTimeout(checkDebounceRef.current);
       }
     };
-  }, [url, existingLinks]);
+  }, [isOpen, activeTab, url, existingLinks]);
 
   // Compute keyword-based auto-tagging & category suggestions dynamically as user types
   useEffect(() => {
@@ -149,30 +175,17 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
 
   const fetchUrlMetadata = async (targetUrl: string) => {
     if (!targetUrl.startsWith('http')) return;
+    const request = ++previewRequest.current;
     setFetchingMeta(true);
     try {
       const meta = await ApiService.previewMetadata(targetUrl);
-      if (meta.title && !title.trim()) {
-        setTitle(meta.title);
-      }
-      if (meta.description && !description.trim()) {
-        setDescription(meta.description);
-      }
-      // Re-run suggestion engine with new meta
-      const nextSug = analyzeAndSuggestTags({
-        url: targetUrl,
-        title: meta.title || title,
-        description: meta.description || description,
-        notes,
-      });
-      setSuggestions(nextSug);
-      if (!isCategoryManuallySet && nextSug.suggestedCategory?.category) {
-        setCategory(nextSug.suggestedCategory.category);
-      }
+      if (request !== previewRequest.current) return;
+      setTitle((value) => value.trim() ? value : meta.title || '');
+      setDescription((value) => value.trim() ? value : meta.description || '');
     } catch (e) {
       console.warn('Metadata preview fetch skipped:', e);
     } finally {
-      setFetchingMeta(false);
+      if (request === previewRequest.current) setFetchingMeta(false);
     }
   };
 
@@ -232,6 +245,7 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
 
   const handleSingleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading || mergingLoading) return;
     if (!url.trim()) {
       setError('Enter a URL.');
       return;
@@ -361,6 +375,7 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
 
   const handleBulkSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading || mergingLoading) return;
     const urls = bulkUrls
       .split('\n')
       .map((u) => u.trim())
@@ -371,11 +386,17 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
       return;
     }
 
+    const known = new Set(existingLinks.filter(link => !isLocalDraft(link)).map(link => link.url.trim()));
+    const additions = [...new Set<string>(urls)].filter(url => !known.has(url));
+    if (!additions.length) {
+      setError('All of these links are already saved.');
+      return;
+    }
     setLoading(true);
     setError(null);
 
     try {
-      for (const u of urls) {
+      for (const u of additions) {
         const link = await ApiService.createLink({
           url: u,
           autoAiExtract: true,
@@ -394,85 +415,77 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
   const existing = duplicateResult?.existingLink;
   const isBlockedDuplicate = Boolean(duplicateResult?.isDuplicate && !allowDuplicateOverride);
 
-  const labelClass = 'block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5';
+  const labelClass = 'block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5';
   const inputClass =
-    'w-full rounded-md border border-black/10 dark:border-white/10 bg-white dark:bg-surface px-3 py-2 text-sm text-slate-900 dark:text-ink placeholder:text-slate-400 focus:outline-none focus:border-accent';
+    'w-full rounded-md border border-black/10 dark:border-white/10 bg-white dark:bg-surface px-3 py-2 text-base sm:text-sm text-slate-900 dark:text-ink placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus:border-accent focus:ring-2 focus:ring-accent/30';
   const primaryButtonClass =
-    'flex items-center justify-center gap-2 bg-accent hover:bg-accent-hover text-on-accent rounded-md px-4 py-2 text-sm font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed';
+    'min-h-11 flex items-center justify-center gap-2 bg-accent hover:bg-accent-hover text-on-accent rounded-md px-4 py-2 text-sm font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed';
   const secondaryButtonClass =
-    'flex items-center justify-center gap-2 border border-black/10 dark:border-white/10 rounded-md px-4 py-2 text-sm text-slate-700 dark:text-slate-200 hover:bg-black/5 dark:hover:bg-white/5 transition-colors disabled:opacity-50';
+    'min-h-11 flex items-center justify-center gap-2 border border-black/10 dark:border-white/10 rounded-md px-4 py-2 text-sm text-slate-700 dark:text-slate-200 hover:bg-black/5 dark:hover:bg-white/5 transition-colors disabled:opacity-50';
   const panelClass = 'rounded-lg border border-black/[0.08] dark:border-white/[0.08]';
   const spinner = <div className="w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full animate-spin" />;
 
   const tabClass = (tab: 'single' | 'bulk') =>
-    `-mb-px pb-2.5 text-sm border-b-2 transition-colors ${
+    `-mb-px min-h-11 text-sm border-b-2 transition-colors ${
       activeTab === tab
         ? 'border-accent text-slate-900 dark:text-ink font-medium'
-        : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+        : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
     }`;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
-      <div
+      <dialog
+        ref={dialogRef}
         id="add-link-modal-card"
-        role="dialog"
         aria-modal="true"
         aria-labelledby="add-link-modal-title"
-        className="w-full max-w-xl rounded-xl border shadow-xl overflow-hidden max-h-[92vh] flex flex-col"
+        onCancel={onClose}
+        className="fixed inset-0 m-auto w-[calc(100%_-_1.5rem)] max-w-xl max-h-[calc(100dvh_-_1.5rem)] sm:max-h-[92dvh] open:flex flex-col overflow-hidden rounded-xl border p-0 text-slate-900 dark:text-ink shadow-xl backdrop:bg-black/50"
         style={{
           backgroundColor: 'var(--card-bg)',
           borderColor: 'var(--card-border)',
         }}
       >
-        {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-black/[0.08] dark:border-white/[0.08] shrink-0">
-          <div>
-            <h3 id="add-link-modal-title" className="text-base font-semibold text-slate-900 dark:text-ink">
-              Add link
-            </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Articles, threads, repos, videos and papers
-            </p>
-          </div>
+        <div className="flex items-center justify-between pl-4 pr-2 sm:pl-6 sm:pr-4 pt-2 shrink-0">
+          <h2 id="add-link-modal-title" className="text-lg font-semibold">Add link</h2>
           <button
             onClick={onClose}
             aria-label="Close"
-            className="p-1.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
+            className="p-3 rounded-md text-slate-600 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
           >
-            <X className="w-4 h-4" />
+            <X className="w-5 h-5" />
           </button>
         </div>
 
         {/* Tab switch */}
-        <div className="flex border-b border-black/[0.08] dark:border-white/[0.08] px-6 pt-3 gap-5 shrink-0">
-          <button onClick={() => setActiveTab('single')} className={tabClass('single')}>
+        <div className="flex border-b border-black/[0.08] dark:border-white/[0.08] px-4 sm:px-6 gap-5 shrink-0">
+          <button aria-pressed={activeTab === 'single'} disabled={loading || mergingLoading} onClick={() => setActiveTab('single')} className={tabClass('single')}>
             One link
           </button>
-          <button onClick={() => setActiveTab('bulk')} className={tabClass('bulk')}>
+          <button aria-pressed={activeTab === 'bulk'} disabled={loading || mergingLoading} onClick={() => setActiveTab('bulk')} className={tabClass('bulk')}>
             Several links
           </button>
         </div>
 
         {error && (
-          <div className="mx-6 mt-4 px-3 py-2 rounded-md border border-rose-500/30 text-rose-600 dark:text-rose-400 text-sm flex items-center gap-2 shrink-0">
+          <div role="alert" className="mx-4 sm:mx-6 mt-3 max-h-[20dvh] overflow-y-auto break-words px-3 py-2 rounded-md border border-rose-500/30 text-rose-600 dark:text-rose-400 text-sm flex items-center gap-2 shrink-0">
             <AlertCircle className="w-4 h-4 shrink-0" />
             <span>{error}</span>
           </div>
         )}
 
         {/* Scrollable Form Body */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-4">
+        <div className="min-h-0 overflow-y-auto overscroll-contain p-4 sm:px-6">
           {activeTab === 'single' ? (
-            <form onSubmit={handleSingleSubmit} className="space-y-4">
+            <form id={formId} onSubmit={handleSingleSubmit} className="space-y-4">
               {/* URL with background check status */}
               <div>
-                <div className="flex items-center justify-between mb-1.5">
+                <div className="flex flex-wrap items-center justify-between mb-1.5">
                   <div className="flex items-center gap-2">
-                    <label className="text-xs font-medium text-slate-500 dark:text-slate-400">URL</label>
+                    <label htmlFor="add-link-url" className="text-xs font-medium text-slate-600 dark:text-slate-400">URL (required)</label>
                     {checkingDuplicate && (
                       <span className="text-xs text-slate-400 flex items-center gap-1">
                         <RefreshCw className="w-3 h-3 animate-spin" />
-                        Checking if it's already saved…
+                        Checking…
                       </span>
                     )}
                   </div>
@@ -482,10 +495,10 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
                       type="button"
                       onClick={() => fetchUrlMetadata(url.trim())}
                       disabled={fetchingMeta}
-                      className="flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
+                      className="flex items-center gap-1 text-xs text-slate-600 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
                     >
                       <RefreshCw className={`w-3 h-3 ${fetchingMeta ? 'animate-spin' : ''}`} />
-                      <span>{fetchingMeta ? 'Fetching…' : 'Fill in title and description'}</span>
+                      <span>{fetchingMeta ? 'Fetching…' : 'Fetch details'}</span>
                     </button>
                   )}
                 </div>
@@ -493,11 +506,21 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
                 <div className="relative">
                   <LinkIcon className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
                   <input
+                    data-entry
+                    id="add-link-url"
                     type="url"
+                    pattern="[Hh][Tt][Tt][Pp][Ss]?://.+"
+                    title="Enter a URL starting with http:// or https://."
+                    autoCapitalize="none"
+                    spellCheck={false}
                     required
                     value={url}
                     onBlur={handleUrlBlur}
                     onChange={(e) => {
+                      previewRequest.current++;
+                      setFetchingMeta(false);
+                      setDuplicateResult(null);
+                      setError(null);
                       setUrl(e.target.value);
                       if (allowDuplicateOverride) setAllowDuplicateOverride(false);
                     }}
@@ -514,7 +537,7 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
 
               {/* Already-saved notice with merge / update options */}
               {duplicateResult?.isDuplicate && existing && !allowDuplicateOverride && (
-                <div id="duplicate-warning-banner" className={`${panelClass} p-4 space-y-3`}>
+                <div id="duplicate-warning-banner" role="status" className={`${panelClass} p-4 space-y-3`}>
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex items-start gap-2">
                       <AlertTriangle className="w-4 h-4 mt-0.5 text-slate-400 shrink-0" />
@@ -522,14 +545,14 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
                         <div className="text-sm font-medium text-slate-900 dark:text-ink">
                           You've already saved this link
                         </div>
-                        <div className="text-xs text-slate-500 dark:text-slate-400">
+                        <div className="text-xs text-slate-600 dark:text-slate-400">
                           {duplicateResult.matchType === 'exact'
                             ? 'Same URL as a saved link'
                             : 'Same page as a saved link (URL differs slightly)'}
                         </div>
                       </div>
                     </div>
-                    <span className="text-xs text-slate-500 dark:text-slate-400 shrink-0">{existing.category}</span>
+                    <span className="text-xs text-slate-600 dark:text-slate-400 max-w-[40%] break-words">{existing.category}</span>
                   </div>
 
                   {/* Saved link summary */}
@@ -538,7 +561,7 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
                       <div className="text-sm font-medium text-slate-900 dark:text-slate-100 line-clamp-1">
                         {existing.title || existing.url}
                       </div>
-                      <span className="text-xs text-slate-500 dark:text-slate-400 shrink-0 capitalize">
+                      <span className="text-xs text-slate-600 dark:text-slate-400 shrink-0 capitalize">
                         {existing.readStatus}
                       </span>
                     </div>
@@ -549,7 +572,7 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
                       </p>
                     )}
 
-                    <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
                       <span className="flex items-center gap-1">
                         <Calendar className="w-3 h-3 text-slate-400" />
                         {new Date(existing.createdAt).toLocaleDateString('en-US', {
@@ -599,31 +622,34 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
                     </button>
                   </div>
 
-                  <div className="flex items-center justify-between text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <button
                       type="button"
                       onClick={handleViewExisting}
-                      className="flex items-center gap-1 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
+                      className="flex items-center gap-1 text-slate-600 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
                     >
                       <Eye className="w-3 h-3" />
                       <span>Open saved link</span>
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={() => setAllowDuplicateOverride(true)}
-                      className="text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
-                    >
-                      Save a copy anyway
-                    </button>
+                    {(existing.url.trim() !== url.trim() || isLocalDraft(existing)) && (
+                      <button
+                        type="button"
+                        onClick={() => setAllowDuplicateOverride(true)}
+                        className="text-slate-600 dark:text-slate-400 hover:text-ink"
+                      >
+                        {isLocalDraft(existing) ? 'Save online' : 'Save a copy anyway'}
+                      </button>
+                    )}
                   </div>
                 </div>
               )}
 
               {/* Title */}
               <div>
-                <label className={labelClass}>Title</label>
+                <label htmlFor="add-link-title" className={labelClass}>Title</label>
                 <input
+                  id="add-link-title"
                   type="text"
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
@@ -634,8 +660,9 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
 
               {/* Description */}
               <div>
-                <label className={labelClass}>Description</label>
+                <label htmlFor="add-link-description" className={labelClass}>Description</label>
                 <textarea
+                  id="add-link-description"
                   rows={2}
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
@@ -648,13 +675,13 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
               {suggestions && (suggestions.suggestedTags.length > 0 || suggestions.suggestedCategory) && (
                 <div className={`${panelClass} p-4 space-y-3`}>
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium text-slate-500 dark:text-slate-400">Suggestions</span>
+                    <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Suggestions</span>
 
                     {suggestions.suggestedTags.length > 0 && (
                       <button
                         type="button"
                         onClick={handleAcceptAllSuggestions}
-                        className="text-xs text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 flex items-center gap-1"
+                        className="text-xs text-slate-600 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 flex items-center gap-1"
                       >
                         <Check className="w-3 h-3" />
                         <span>Add all tags ({suggestions.suggestedTags.length})</span>
@@ -664,7 +691,7 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
 
                   {suggestions.suggestedCategory && (
                     <div className="flex flex-wrap items-center gap-2 text-sm">
-                      <span className="text-slate-500 dark:text-slate-400">Category:</span>
+                      <span className="text-slate-600 dark:text-slate-400">Category:</span>
                       <span className="font-medium text-slate-900 dark:text-ink">
                         {suggestions.suggestedCategory.category}
                       </span>
@@ -688,13 +715,13 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
 
                   {suggestions.suggestedTags.length > 0 && (
                     <div className="space-y-1.5">
-                      <div className="text-xs text-slate-500 dark:text-slate-400">Click a tag to add or remove it</div>
                       <div className="flex flex-wrap gap-1.5">
                         {suggestions.suggestedTags.map((sug) => {
                           const isSelected = isTagSelected(sug.tag);
                           return (
                             <button
                               key={sug.tag}
+                              aria-pressed={isSelected}
                               type="button"
                               onClick={() => handleToggleTag(sug.tag)}
                               title={`${sug.reason} (${sug.confidence}% confidence)`}
@@ -733,8 +760,9 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
               {/* Category & Tags */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className={labelClass}>Category</label>
+                  <label htmlFor="add-link-category" className={labelClass}>Category</label>
                   <select
+                    id="add-link-category"
                     value={category}
                     onChange={(e) => {
                       setCategory(e.target.value);
@@ -755,8 +783,9 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
                 </div>
 
                 <div>
-                  <label className={labelClass}>Tags</label>
+                  <label htmlFor="add-link-tags" className={labelClass}>Tags</label>
                   <input
+                    id="add-link-tags"
                     type="text"
                     value={tagsInput}
                     onChange={(e) => setTagsInput(e.target.value)}
@@ -768,8 +797,9 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
 
               {/* Notes */}
               <div>
-                <label className={labelClass}>Notes (optional)</label>
+                <label htmlFor="add-link-notes" className={labelClass}>Notes (optional)</label>
                 <textarea
+                  id="add-link-notes"
                   rows={2}
                   value={notes}
                   onChange={(e) => setNotes(e.target.value)}
@@ -783,7 +813,7 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
                 <label className="flex items-center justify-between gap-3 px-3 py-2.5 cursor-pointer">
                   <div>
                     <div className="text-sm text-slate-700 dark:text-slate-200">Add suggested tags when saving</div>
-                    <div className="text-xs text-slate-500 dark:text-slate-400">Only the closest matches</div>
+                    <div className="text-xs text-slate-600 dark:text-slate-400">Only the closest matches</div>
                   </div>
                   <input
                     type="checkbox"
@@ -796,7 +826,7 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
                 <label className="flex items-center justify-between gap-3 px-3 py-2.5 cursor-pointer">
                   <div>
                     <div className="text-sm text-slate-700 dark:text-slate-200">Summarize with AI</div>
-                    <div className="text-xs text-slate-500 dark:text-slate-400">
+                    <div className="text-xs text-slate-600 dark:text-slate-400">
                       Writes a short summary, key points and quotes
                     </div>
                   </div>
@@ -808,35 +838,14 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
                   />
                 </label>
               </div>
-
-              {/* Actions */}
-              <div className="pt-2 flex items-center justify-end gap-2">
-                <button type="button" onClick={onClose} className={secondaryButtonClass}>
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={loading || isBlockedDuplicate}
-                  className={primaryButtonClass}
-                >
-                  {loading ? (
-                    <>
-                      {spinner}
-                      <span>Saving…</span>
-                    </>
-                  ) : isBlockedDuplicate ? (
-                    <span>Already saved</span>
-                  ) : (
-                    <span>Save link</span>
-                  )}
-                </button>
-              </div>
             </form>
           ) : (
-            <form onSubmit={handleBulkSubmit} className="space-y-4">
+            <form id={formId} onSubmit={handleBulkSubmit} className="space-y-4">
               <div>
-                <label className={labelClass}>Links, one per line</label>
+                <label htmlFor="add-link-bulk" className={labelClass}>Links, one per line</label>
                 <textarea
+                  data-entry
+                  id="add-link-bulk"
                   rows={6}
                   required
                   value={bulkUrls}
@@ -846,31 +855,30 @@ export const AddLinkModal: React.FC<AddLinkModalProps> = ({
                 />
               </div>
 
-              <ul className="text-xs text-slate-500 dark:text-slate-400 space-y-1 list-disc pl-4">
+              <ul className="text-xs text-slate-600 dark:text-slate-400 space-y-1 list-disc pl-4">
                 <li>Only lines starting with http:// or https:// are saved.</li>
                 <li>Links you've already saved are skipped.</li>
-                <li>Each link is summarized with AI as it's saved.</li>
+                <li>AI summaries are requested for each new link.</li>
               </ul>
-
-              <div className="pt-2 flex items-center justify-end gap-2">
-                <button type="button" onClick={onClose} className={secondaryButtonClass}>
-                  Cancel
-                </button>
-                <button type="submit" disabled={loading} className={primaryButtonClass}>
-                  {loading ? (
-                    <>
-                      {spinner}
-                      <span>Saving links…</span>
-                    </>
-                  ) : (
-                    <span>Save links</span>
-                  )}
-                </button>
-              </div>
             </form>
           )}
         </div>
-      </div>
-    </div>
+        <div className="shrink-0 flex items-center justify-end gap-2 border-t border-black/[0.08] dark:border-white/[0.08] px-4 sm:px-6 py-3">
+          <button type="button" onClick={onClose} className={secondaryButtonClass}>
+            Cancel
+          </button>
+          <button
+            type="submit"
+            form={formId}
+            disabled={loading || mergingLoading || (activeTab === 'single' && isBlockedDuplicate)}
+            className={primaryButtonClass}
+          >
+            {loading && spinner}
+            {activeTab === 'bulk'
+              ? (loading ? 'Saving links…' : 'Save links')
+              : (loading ? 'Saving…' : isBlockedDuplicate ? 'Already saved' : 'Save link')}
+          </button>
+        </div>
+      </dialog>
   );
 };
