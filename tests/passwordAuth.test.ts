@@ -49,6 +49,7 @@ async function startServer(env: Record<string, string> = {}) {
     if (init.cookie) headers.Cookie = init.cookie;
     if (init.origin !== null && init.method === 'POST') headers.Origin = init.origin ?? origin;
     return fetch(origin + pathname, {
+      signal: AbortSignal.timeout(5_000),
       method: init.method ?? 'GET',
       headers,
       body: init.body === undefined ? undefined : JSON.stringify(init.body),
@@ -184,7 +185,9 @@ describe('password sign-up and sign-in over HTTP', () => {
     expect(missing.status).toBe(403);
   });
 
-  it('throttles repeated failures for one account', async () => {
+  // These scenarios intentionally perform many real scrypt operations. Each
+  // HTTP request still has a five-second deadline, independent of batch size.
+  it('throttles repeated failures for one account', { timeout: 30_000 }, async () => {
     const { call } = await startServer({ OMNILINK_PASSWORD_SIGNUP: 'open' });
     await call('/auth/password/signup', { method: 'POST', body: { email: 'a@example.test', password: 'a long enough password' } });
     for (let attempt = 0; attempt < 10; attempt += 1) {
@@ -194,7 +197,7 @@ describe('password sign-up and sign-in over HTTP', () => {
     expect(blocked.status).toBe(429);
   });
 
-  it('counts concurrent attempts before hashing so a burst cannot exceed the account limit', async () => {
+  it('counts concurrent attempts before hashing so a burst cannot exceed the account limit', { timeout: 30_000 }, async () => {
     const { call } = await startServer({ OMNILINK_PASSWORD_SIGNUP: 'open' });
     await call('/auth/password/signup', { method: 'POST', body: { email: 'a@example.test', password: 'a long enough password' } });
     const burst = await Promise.all(Array.from({ length: 25 }, (_, attempt) =>
@@ -204,7 +207,7 @@ describe('password sign-up and sign-in over HTTP', () => {
     expect(statuses.filter((status) => status === 429)).toHaveLength(15);
   });
 
-  it('does not count a successful sign-in against the client address', async () => {
+  it('does not count a successful sign-in against the client address', { timeout: 60_000 }, async () => {
     const { call } = await startServer({ OMNILINK_PASSWORD_SIGNUP: 'open' });
     await call('/auth/password/signup', { method: 'POST', body: { email: 'a@example.test', password: 'a long enough password' } });
     for (let attempt = 0; attempt < 35; attempt += 1) {
