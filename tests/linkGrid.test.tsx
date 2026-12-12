@@ -86,4 +86,20 @@ describe('bookmark grid', () => {
     click('#link-card-a h3');
     expect(latest.onSelect).toHaveBeenCalledExactlyOnceWith(edited);
   });
+
+  it('opens the keyboard menu, wraps around and restores focus without opening the article', () => {
+    const actions = render(empty, [{ ...first, readingTimeMinutes: 3 }]);
+    expect(document.querySelector('footer')?.textContent).toBe('example.com');
+    click('[aria-label="Actions"]');
+    expect(document.activeElement?.textContent).toBe('Open original');
+    const press = (key: string) => act(() => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+    });
+    press('ArrowUp');
+    expect(document.activeElement?.textContent).toBe('Delete');
+    press('Escape');
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Actions');
+    expect(actions.onSelect).not.toHaveBeenCalled();
+  });
 });

@@ -173,3 +173,67 @@
   scrollbar-width: none;
 }
 
+
+@layer base {
+  button:not(:disabled) { cursor: pointer; }
+  :where(button, a, input, select, textarea):focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+.bookmark-card {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  row-gap: 0.45rem;
+  padding: 1rem 1.125rem;
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
+  border-radius: 0.75rem;
+  cursor: pointer;
+}
+
+.bookmark-card:is(:hover, :focus-within) { border-color: var(--card-hover-border); }
+.bookmark-card.is-selected { border-color: var(--accent); background: var(--accent-subtle); }
+.bookmark-card > p, .bookmark-card > footer { color: var(--ink-muted); }
+.bookmark-card > footer { margin-top: auto; padding-top: 0.25rem; }
+
+.bookmark-toggle {
+  position: relative;
+  align-items: center;
+  justify-content: center;
+  margin: 0.18rem 0.75rem 0 0;
+  width: 1rem;
+  height: 1rem;
+  border: 1px solid var(--ink-muted);
+  border-radius: 0.25rem;
+}
+
+.bookmark-toggle::after { content: ''; position: absolute; inset: -0.35rem; }
+.is-selected .bookmark-toggle { background: var(--accent); color: var(--on-accent); border-color: transparent; }
+
+.bookmark-icon {
+  display: grid;
+  place-items: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  margin-block: -0.45rem;
+  border-radius: 0.5rem;
+}
+
+.bookmark-icon:is(:hover, [aria-expanded=true]) { background: var(--raised-hover); }
+.bookmark-actions { margin-right: -0.55rem; color: var(--ink-muted); }
+.bookmark-actions::before {
+  content: '';
+  width: 0.2rem;
+  height: 0.2rem;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: -0.36rem 0, 0.36rem 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-card-entrance { animation: none; }
+}
