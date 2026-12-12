@@ -145,6 +145,14 @@ Trigger a fresh Mozilla Readability DOM parse and Markdown generation for a link
 
 ## 💬 5. AI RAG & Synthesis
 
+### `GET /api/ai/usage`
+
+The active workspace's monthly allowance resets at midnight UTC on the first day of the month. `used` counts completed units. `reserved` holds capacity for pending requests. Failed and released attempts consume no capacity. For a limit of 100 with 30 used and 10 reserved, `remaining` is 60. Local mode returns null for both limit and remaining. An interrupted process may leave reservations until the next monthly reset.
+
+### `GET /api/ai/orchestrator-stats`
+
+In multi-user mode, `stats.telemetrySource` is `persisted-attempts`. Totals cover completed and failed attempts in the current UTC month for the active workspace. The newest 30 entries omit prompt content and provider error details. Cost, latency and fallback measurements are unavailable. Local mode reports in-memory session activity.
+
 ### `POST /api/ai/ask`
 Ask questions over your entire personal knowledge repository with grounded hybrid search citations.
 - **Request Body (Zod `AskRepoSchema`)**:

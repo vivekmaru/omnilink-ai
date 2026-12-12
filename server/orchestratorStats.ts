@@ -9,20 +9,27 @@ export function getPersistedOrchestratorStats(
   now = new Date(),
 ): ModelOrchestratorStats {
   const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
-  const usage = db.getAiUsage(workspaceId, monthStart)
-    .filter((record) => record.status === 'completed' || record.status === 'failed');
-  const modelBreakdown: Record<string, number> = {};
-  const taskBreakdown: Record<string, number> = {};
-  for (const record of usage) {
-    modelBreakdown[record.model] = (modelBreakdown[record.model] || 0) + 1;
-    taskBreakdown[record.operation] = (taskBreakdown[record.operation] || 0) + 1;
+  const nextMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)).toISOString();
+  const { groups, recent } = db.getAiAttemptStats(workspaceId, monthStart, nextMonth);
+  const modelBreakdown: Record<string, number> = Object.create(null);
+  const taskBreakdown: Record<string, number> = Object.create(null);
+  const failures: Record<string, number> = Object.create(null);
+  let successCount = 0;
+  let failureCount = 0;
+  for (const { model, operation, status, attempts } of groups) {
+    modelBreakdown[model] = (modelBreakdown[model] || 0) + attempts;
+    taskBreakdown[operation] = (taskBreakdown[operation] || 0) + attempts;
+    if (status === 'completed') successCount += attempts;
+    else {
+      failureCount += attempts;
+      failures[model] = (failures[model] || 0) + attempts;
+    }
   }
-  const successCount = usage.filter((record) => record.status === 'completed').length;
   return {
     telemetrySource: 'persisted-attempts',
-    totalRequests: usage.length,
+    totalRequests: successCount + failureCount,
     successCount,
-    failureCount: usage.length - successCount,
+    failureCount,
     // The ledger does not store timing, cost, or fallback-chain metadata.
     // Do not mix in another workspace's in-memory measurements.
     fallbackCount: 0,
@@ -31,12 +38,18 @@ export function getPersistedOrchestratorStats(
     modelBreakdown,
     taskBreakdown,
     activeModels: catalog.activeModels.map((model) => ({
-      ...model,
+      id: model.id,
+      name: model.name,
+      role: model.role,
+      whenUsed: model.whenUsed,
+      tier: model.tier,
+      costPer1kTokens: model.costPer1kTokens,
+      status: !modelBreakdown[model.id] ? 'standby' : failures[model.id] > 3 ? 'degraded' : 'healthy',
       usageCount: modelBreakdown[model.id] || 0,
       avgLatencyMs: 0,
       estimatedCostUsd: 0,
     })),
-    recentLogs: usage.slice(0, 30).map((record) => ({
+    recentLogs: recent.map((record) => ({
       id: record.id,
       timestamp: record.createdAt,
       taskType: record.operation as OrchestrationExecutionTelemetry['taskType'],

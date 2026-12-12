@@ -6,13 +6,13 @@ import { GoogleGenAI, Type } from '@google/genai';
 import dotenv from 'dotenv';
 import { RssFeedManager, CURATED_DEV_FEEDS } from './server/rssService';
 import { ModelOrchestrator } from './server/modelOrchestrator';
-import { getPersistedOrchestratorStats } from './server/orchestratorStats';
-import { isWeakExtractedTitle, titleFromUrl } from './server/linkPreview';
 import { GeminiModelId } from './src/types';
 import { analyzeAndSuggestTags } from './src/services/autoTagging';
 import { normalizeUrl, checkDuplicateInLinks } from './src/utils/url';
 import { LOCAL_WORKSPACE_ID, omniDb } from './server/db';
 import { hybridSearchEngine } from './server/hybridSearch';
+import { getPersistedOrchestratorStats } from './server/orchestratorStats';
+import { isWeakExtractedTitle, titleFromUrl } from './server/linkPreview';
 import { ReadabilityService } from './server/readabilityService';
 import {
   validateBody,
@@ -1218,12 +1218,13 @@ app.get('/api/ai/usage', (req, res) => {
     const now = new Date();
     const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
     const resetAt = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
-    const used = omniDb.getAiUsageTotal(workspaceId, monthStart.toISOString());
+    const { used, reserved } = omniDb.getAiUsageBalance(workspaceId, monthStart.toISOString());
     const limit = runtimeConfig.mode === 'local' ? null : runtimeConfig.quotaMonthlyUnits;
     res.json({
       used,
+      reserved,
       limit,
-      remaining: limit === null ? null : Math.max(0, limit - used),
+      remaining: limit === null ? null : Math.max(0, limit - used - reserved),
       resetAt: resetAt.toISOString(),
       unlimited: limit === null,
     });

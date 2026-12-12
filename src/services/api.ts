@@ -3,6 +3,7 @@ import {
   ClusterGroup,
   FilterState,
   LinkItem,
+  ModelOrchestratorStats,
   SystemStats,
   RssFeed,
   RssDiscoveryResult,
@@ -688,21 +689,14 @@ export class ApiService {
   }
 
   // Model Orchestrator Telemetry & Stats
-  static async getOrchestratorStats(): Promise<any> {
-    try {
-      const res = await this.request('/api/ai/orchestrator-stats');
-      if (!res.ok) throw new Error('Failed to fetch orchestrator stats');
-      const data = await res.json();
-      return data.stats;
-    } catch (e) {
-      if (this.isAuthenticationError(e)) throw e;
-      console.warn('getOrchestratorStats fallback:', e);
-      return null;
-    }
+  static async getOrchestratorStats(signal?: AbortSignal): Promise<ModelOrchestratorStats> {
+    const res = await this.request('/api/ai/orchestrator-stats', { signal });
+    if (!res.ok) throw new ApiHttpError(res.status, 'Unable to load AI activity');
+    return (await res.json()).stats;
   }
 
-  static async getAiUsage(): Promise<{ used: number; limit: number | null; remaining: number | null; resetAt?: string }> {
-    const res = await this.request('/api/ai/usage');
+  static async getAiUsage(signal?: AbortSignal): Promise<{ used: number; reserved?: number; limit: number | null; remaining: number | null; resetAt?: string }> {
+    const res = await this.request('/api/ai/usage', { signal });
     if (!res.ok) throw new ApiHttpError(res.status, 'Unable to load AI usage');
     return res.json();
   }

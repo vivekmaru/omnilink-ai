@@ -184,7 +184,7 @@ export function createServiceAiPermit(
 export function assertAiQuota(context: RequestContext, db: OmniLinkDB, quotaMonthlyUnits: number, estimatedUnits = 1): void {
   if (context.mode === 'local-single-user') return;
   if (!Number.isFinite(quotaMonthlyUnits) || quotaMonthlyUnits <= 0) throw new Error('Multi-user AI quota policy is not configured.');
-  const used = db.getAiUsageTotal(context.workspace.id, startOfCurrentMonth());
+  const used = db.getAiUsageCommittedTotal(context.workspace.id, startOfCurrentMonth());
   if (used + estimatedUnits > quotaMonthlyUnits) throw new Error('AI usage quota exhausted.');
 }
 
