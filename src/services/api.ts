@@ -3,6 +3,7 @@ import {
   ClusterGroup,
   FilterState,
   LinkItem,
+  ModelOrchestratorStats,
   SystemStats,
   RssFeed,
   RssDiscoveryResult,
@@ -644,7 +645,11 @@ export class ApiService {
       if (this.isAuthenticationError(err) || err instanceof ApiHttpError) throw err;
       // Only a genuine transport failure may use the local fallback. HTTP
       // errors (including quota exhaustion) are actionable and must be shown.
-      if (err instanceof Error && err.name !== 'TypeError' && this.isOnline()) throw err;
+      // A browser can remain "online" while the configured server, reverse
+      // proxy, or container is unavailable. Do not convert that failure into
+      // a misleading local-only save; offline fallback is reserved for an
+      // explicitly offline browser state.
+      if (this.isOnline()) throw err;
       // Offline fallback: create item locally
       const localItem: LinkItem & { localDraft: true } = {
         localDraft: true,
@@ -928,21 +933,14 @@ export class ApiService {
   }
 
   // Model Orchestrator Telemetry & Stats
-  static async getOrchestratorStats(): Promise<any> {
-    try {
-      const res = await this.request('/api/ai/orchestrator-stats');
-      if (!res.ok) throw new Error('Failed to fetch orchestrator stats');
-      const data = await res.json();
-      return data.stats;
-    } catch (e) {
-      if (this.isAuthenticationError(e)) throw e;
-      console.warn('getOrchestratorStats fallback:', e);
-      return null;
-    }
+  static async getOrchestratorStats(signal?: AbortSignal): Promise<ModelOrchestratorStats> {
+    const res = await this.request('/api/ai/orchestrator-stats', { signal });
+    if (!res.ok) throw new ApiHttpError(res.status, 'Unable to load AI activity');
+    return (await res.json()).stats;
   }
 
-  static async getAiUsage(): Promise<{ used: number; limit: number | null; remaining: number | null; resetAt?: string }> {
-    const res = await this.request('/api/ai/usage');
+  static async getAiUsage(signal?: AbortSignal): Promise<{ used: number; reserved?: number; limit: number | null; remaining: number | null; resetAt?: string }> {
+    const res = await this.request('/api/ai/usage', { signal });
     if (!res.ok) throw new ApiHttpError(res.status, 'Unable to load AI usage');
     return res.json();
   }
