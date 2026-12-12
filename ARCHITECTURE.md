@@ -1,206 +1,63 @@
-# OmniLink AI - Architecture & Technical Specification
+# OmniLink AI Architecture
 
-## 1. System Overview
+## System overview
 
-OmniLink AI is built on a high-leverage full-stack architecture combining a high-performance **SQLite (WAL mode)** database, an **FTS5 BM25 + Gemini Dense Vector Embeddings + RRF Hybrid Search Engine**, a **Model Context Protocol (MCP) Server**, an **Offline Readability Archiver**, and an **offline-first React 19 + TypeScript frontend** engineered with a refined **Linear × Raycast × Arc** developer aesthetic.
+The React and TypeScript web app supports grid, list and Kanban views, topic clusters, bookmark triage, and a reader for saved article snapshots. Express serves the API and runs Vite as middleware in development. The production build serves the compiled frontend and the same API. The default local URL is `http://127.0.0.1:4000`. The Docker image sets `PORT=3000` and uses `/app/data` for persistent storage.
 
-```
-+---------------------------------------------------------------------------------------------------------+
-|                                              INGRESS & CLIENT SURFACES                                  |
-|  +-----------------------+  +------------------------+  +----------------------+  +-------------------+ |
-|  | Linear/Raycast Web UI |  | Chrome Extension (V3)  |  | Mobile Share Target  |  | Model Context     | |
-|  | - 3-Col Card Grid     |  | - 1-Click Popup Saver  |  | - PWA Native Sheet   |  |   Protocol (MCP)   | |
-|  | - Kanban & Clusters   |  | - Side Panel Dashboard |  | - Apple Shortcuts    |  | - Claude Desktop  | |
-|  | - Offline Reader Mode |  | - Omnibox ('ol <q>')   |  | - Webhook Ingress    |  | - Cursor / Agents | |
-|  | - Keyboard Nav (⌘K)   |  | - Context Menu Saving  |  | - QR Mobile Connect  |  | - STDIO Transport | |
-|  +-----------+-----------+  +-----------+------------+  +----------+-----------+  +---------+---------+ |
-|              |                          |                          |                        |           |
-+--------------|--------------------------|--------------------------|------------------------|-----------+
-               |                          |                          |                        |
-               v                          v                          v                        v
-+---------------------------------------------------------------------------------------------------------+
-|                                              SERVER & API LAYER                                         |
-|  +---------------------------------------------------------------------------------------------------+  |
-|  | Express Application (server.ts) & MCP Server (server/mcpServer.ts)                                 |  |
-|  | - Zod Request Validation Middleware & Global Error Boundaries (validators.ts)                     |  |
-|  | - REST CRUD & Batch Transaction Handlers (/api/links, /api/links/batch)                           |  |
-|  | - Rapid Ingress Webhook (/api/share/quick) for Shortcuts, Bots, and Raycast                       |  |
-|  | - Mozilla Readability Extraction & Markdown Archiving (/api/links/:id/reader)                     |  |
-|  | - Multi-Tier Gemini Model Orchestration & Heuristic Fallbacks (modelOrchestrator.ts)              |  |
-|  | - RSS / Atom Feed Poller & Discovery Engine (/api/rss/*)                                          |  |
-|  | - MCP Tool Dispatcher (search_repository, save_bookmark, get_article_snapshot, ask_repository)     |  |
-|  +-------------------------------------------------+-------------------------------------------------+  |
-+----------------------------------------------------|----------------------------------------------------+
-                                                     |
-                                                     v
-+---------------------------------------------------------------------------------------------------------+
-|                                    STORAGE & HYBRID RETRIEVAL ENGINE                                    |
-|  +---------------------------------------------------------------------------------------------------+  |
-|  | SQLite 3 Database (data/omnilink.db with PRAGMA journal_mode = WAL & NORMAL synchronous)          |  |
-|  |                                                                                                   |  |
-|  |  [ Primary Table: links ]              [ FTS5 Index: links_fts ]         [ Embeddings: embeddings ]|  |
-|  |  • id, url, title, notes,              • Porter stemmer tokenizer        • 768-dim Float32 BLOB    |  |
-|  |    summary, category, tags,            • Indexed: title, url, tags,      • Gemini text-embedding   |  |
-|  |    read_status, reader_snapshot          notes, summary, category        • Cosine Similarity Calc  |  |
-|  |                                                                                                   |  |
-|  |  [ Synchronization Triggers: links_ai, links_ad, links_au ]                                       |  |
-|  |  • Automatically mirror INSERT, UPDATE, and DELETE operations to FTS5 virtual table               |  |
-|  +-------------------------------------------------+-------------------------------------------------+  |
-|                                                    |                                                    |
-|                                                    v                                                    |
-|  +---------------------------------------------------------------------------------------------------+  |
-|  | Reciprocal Rank Fusion (RRF) Engine:  Score(d) = 1/(60 + Rank_FTS(d)) + 1/(60 + Rank_Vector(d))    |  |
-|  +---------------------------------------------------------------------------------------------------+  |
-+---------------------------------------------------------------------------------------------------------+
+```mermaid
+flowchart TD
+    Web["React web app and PWA"] --> Http["Express HTTP API"]
+    Extension["Chrome extension"] --> Http
+    Shortcuts["Shortcuts and quick-share clients"] --> Http
+    Agents["MCP clients"] --> Mcp["Separate MCP stdio process"]
+
+    Http --> HttpContext["Local workspace or authenticated HTTP context"]
+    Mcp --> McpContext["Local workspace or scoped service token"]
+    HttpContext --> Repository["Workspace-scoped repository operations"]
+    McpContext --> Repository
+
+    Repository --> SQLite["SQLite WAL · links, FTS5, embeddings, identities and AI usage"]
+    Repository --> Search["Hybrid search · BM25, vector similarity and rank fusion"]
+    Search --> SQLite
+    Search --> Embeddings["Gemini embeddings or deterministic term hashing"]
+    Repository --> AI["Gemini generation and feature-specific fallbacks"]
+    Repository --> Reader["Reader extraction and saved snapshots"]
+    Reader --> SQLite
+    HttpContext --> Rss["RSS discovery and sync"]
+    Rss --> Repository
 ```
 
----
+## Storage and hybrid search
 
-## 2. SQLite WAL & Hybrid Search Engine Specification
+The database lives at `data/omnilink.db` relative to the process working directory. [server/db.ts](server/db.ts) defines the schema and runs migrations. SQLite uses WAL mode and enables foreign keys.
 
-### Database Schema (`server/db.ts`)
+| Store | Responsibility |
+| --- | --- |
+| `links` | Stores bookmark metadata and optional Markdown snapshots. URLs are unique within a workspace. |
+| `links_fts` | Indexes title, URL, category, tags, notes, and summary. Insert, update, and delete triggers maintain the index. Search joins the index to `links` and restricts results to the active workspace. |
+| `embeddings` | Stores each bookmark's vector as a Float32 BLOB with model and workspace metadata. |
+| Identity and usage tables | Track users, workspaces, memberships, sessions, service tokens, and AI usage. |
 
-```sql
--- 1. Main Links Table
-CREATE TABLE IF NOT EXISTS links (
-  id TEXT PRIMARY KEY,
-  url TEXT NOT NULL UNIQUE,
-  title TEXT NOT NULL,
-  description TEXT,
-  author TEXT,
-  platform TEXT NOT NULL,
-  category TEXT NOT NULL,
-  tags TEXT NOT NULL,                  -- JSON Array
-  summary TEXT NOT NULL,               -- JSON Object { tldr, keyTakeaways, ... }
-  ai_summary TEXT,                     -- JSON Object
-  thumbnail_url TEXT,
-  favicon_url TEXT,
-  notes TEXT,
-  is_favorite INTEGER NOT NULL DEFAULT 0,
-  is_archived INTEGER NOT NULL DEFAULT 0,
-  read_status TEXT NOT NULL DEFAULT 'unread',
-  reading_time_minutes INTEGER DEFAULT 3,
-  ai_score INTEGER DEFAULT 85,
-  feed_id TEXT,
-  feed_title TEXT,
-  is_rss_feed_item INTEGER DEFAULT 0,
-  reader_snapshot TEXT,                -- JSON Object { title, excerpt, contentMarkdown, ... }
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
+[server/hybridSearch.ts](server/hybridSearch.ts) takes the top 30 FTS5 matches by BM25 rank and compares a query vector against the workspace's stored vectors using cosine similarity. The vector branch keeps up to 30 matches with similarity greater than 0.1. Reciprocal Rank Fusion adds `1 / (60 + rank)` for each list containing a bookmark. Category, platform, and reading status filters apply before the final results are returned.
 
--- 2. FTS5 Virtual Table for Lexical BM25 Search
-CREATE VIRTUAL TABLE IF NOT EXISTS links_fts USING fts5(
-  id UNINDEXED,
-  title,
-  url,
-  category,
-  tags,
-  notes,
-  summary,
-  content='links',
-  content_rowid='rowid'
-);
+Gemini's `gemini-embedding-001` produces 768-dimensional vectors. The search engine uses deterministic term hashing when Gemini is unavailable. See the [hybrid search and embeddings guide](docs/HYBRID_SEARCH_AND_EMBEDDINGS.md) for the retrieval design.
 
--- 3. Automatic Triggers for FTS5 Synchronization
-CREATE TRIGGER IF NOT EXISTS links_ai AFTER INSERT ON links BEGIN
-  INSERT INTO links_fts(rowid, id, title, url, category, tags, notes, summary)
-  VALUES (new.rowid, new.id, new.title, new.url, new.category, new.tags, new.notes, new.summary);
-END;
+## HTTP and MCP
 
-CREATE TRIGGER IF NOT EXISTS links_ad AFTER DELETE ON links BEGIN
-  INSERT INTO links_fts(links_fts, rowid, id, title, url, category, tags, notes, summary)
-  VALUES('delete', old.rowid, old.id, old.title, old.url, old.category, old.tags, old.notes, old.summary);
-END;
+[server.ts](server.ts) registers the Express routes for bookmarks, bulk actions, reader snapshots, RSS, import, and AI. [server/modelOrchestrator.ts](server/modelOrchestrator.ts) routes web AI operations that use tiered Gemini models. Features such as metadata extraction and repository answers can use heuristic fallbacks.
 
-CREATE TRIGGER IF NOT EXISTS links_au AFTER UPDATE ON links BEGIN
-  INSERT INTO links_fts(links_fts, rowid, id, title, url, category, tags, notes, summary)
-  VALUES('delete', old.rowid, old.id, old.title, old.url, old.category, old.tags, old.notes, old.summary);
-  INSERT INTO links_fts(rowid, id, title, url, category, tags, notes, summary)
-  VALUES (new.rowid, new.id, new.title, new.url, new.category, new.tags, new.notes, new.summary);
-END;
+[server/mcpServer.ts](server/mcpServer.ts) runs in a separate process over stdio with `npm run mcp`. MCP opens SQLite directly. Launch it from the same working directory as the web server to use the same database. See the [agent tool reference](AGENTS.md) and the [MCP integration guide](docs/MCP_INTEGRATION_GUIDE.md).
 
--- 4. Dense Vector Embeddings Table
-CREATE TABLE IF NOT EXISTS embeddings (
-  link_id TEXT PRIMARY KEY,
-  vector BLOB NOT NULL,                -- 768 Float32 numbers (3072 bytes)
-  dimensions INTEGER NOT NULL,
-  model TEXT NOT NULL,                 -- 'gemini-embedding-001' or fallback 'term-hash-v1'
-  indexed_text TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  FOREIGN KEY(link_id) REFERENCES links(id) ON DELETE CASCADE
-);
-```
+## Mobile and extension capture
 
-### Hybrid Retrieval & Reciprocal Rank Fusion Algorithm
+The PWA's [manifest](public/manifest.json) registers a Web Share Target on supported platforms. [src/App.tsx](src/App.tsx) and [src/utils/url.ts](src/utils/url.ts) handle shared title, text, and URL fields. Shortcuts and other clients can send links to `POST /api/share/quick`.
 
-> For an in-depth breakdown of Generative LLMs vs Embedding Models vs `term-hash-v1`, see [docs/HYBRID_SEARCH_AND_EMBEDDINGS.md](file:///Users/vivek/antigravity/OmniLink-AI---Smart-Link-Repository/docs/HYBRID_SEARCH_AND_EMBEDDINGS.md).
+The [Manifest V3 extension](extension/manifest.json) has a popup for the active tab, a side panel for browsing bookmarks, a context menu for saving, and the `ol <query>` omnibox command.
 
-1. **Step 1 (Lexical FTS5 Retrieval)**:
-   Executes BM25 query over `links_fts` virtual table, yielding a ranked candidate list:
-   $$\text{FTS Candidates} = [(\text{id}_1, \text{rank}_1), (\text{id}_2, \text{rank}_2), \dots]$$
+## Security boundaries
 
-2. **Step 2 (Semantic Vector Retrieval)**:
-   Generates a 768-dimensional normalized query embedding $\vec{q}$ via `gemini-embedding-001` with Matryoshka Representation Learning (`outputDimensionality: 768`) (or offline deterministic `term-hash-v1` vector). Computes Cosine Similarity against all cached bookmark embeddings:
-   $$\text{Sim}(\vec{q}, \vec{v}_i) = \frac{\vec{q} \cdot \vec{v}_i}{\|\vec{q}\|_2 \|\vec{v}_i\|_2}$$
-   Sorts candidates by similarity $\ge 0.1$ and ranks top matches: $[(\text{id}_1, \text{rank}_1), (\text{id}_2, \text{rank}_2), \dots]$.
+Local mode provides a single `local-default` workspace and binds to loopback by default. In multi-user mode, [server/auth/http.ts](server/auth/http.ts) accepts browser sessions established by password or OIDC login and scoped bearer tokens for service clients. The server derives the workspace from the credential and uses [endpoint policy](server/securityBoundary.ts) to check the session member's role or the token's scope. The HTTP auth stack also checks the origin of session-authenticated write requests.
 
-3. **Step 3 (Reciprocal Rank Fusion)**:
-   Combines ranks across both retrieval sets with smoothing constant $K = 60$:
-   $$\text{RRF}(d) = \left(\frac{1}{60 + \text{rank}_{\text{FTS}}(d)}\right) + \left(\frac{1}{60 + \text{rank}_{\text{Vector}}(d)}\right)$$
-   Candidates matching both lexical tokens and semantic concepts achieve the highest combined rank score ($>0.032$).
+Multi-user MCP requires a service token at startup. It checks the token's workspace, scope and validity on each invocation. [server/aiUsage.ts](server/aiUsage.ts) applies workspace AI quotas and records provider attempts for the HTTP and MCP paths that call Gemini.
 
----
-
-## 3. Model Context Protocol (MCP) Server Architecture
-
-The OmniLink MCP Server (`server/mcpServer.ts`) runs on **STDIO** transport using `@modelcontextprotocol/sdk`.
-
-### Tools & Signatures
-- **`search_repository`**: `(query: string, category?: string, platform?: string, readStatus?: string, limit?: number)` &rarr; Hybrid search results.
-- **`save_bookmark`**: `(url: string, title?: string, notes?: string, tags?: string[], category?: string)` &rarr; Inserts link, triggers background indexing & snapshot.
-- **`get_article_snapshot`**: `(id_or_url: string)` &rarr; Returns full-text Markdown reader snapshot.
-- **`ask_repository`**: `(question: string, category?: string)` &rarr; Grounded RAG answer with verified citations.
-- **`list_recent_bookmarks`**: `(limit?: number, readStatus?: string, category?: string)` &rarr; Filtered bookmark list.
-- **`get_repository_stats`**: `()` &rarr; Total bookmarks, unread count, vector index status.
-
----
-
-## 4. Mobile & Extension Ecosystem Architecture
-
-### PWA Web Share Target
-Configured in `public/manifest.json`:
-```json
-{
-  "share_target": {
-    "action": "/",
-    "method": "GET",
-    "params": {
-      "title": "title",
-      "text": "text",
-      "url": "url"
-    }
-  }
-}
-```
-`src/App.tsx` and `src/utils/url.ts` automatically parse query strings and extract embedded URLs from the `text` parameter (handling mobile sharing quirks from YouTube, Reddit, and Twitter/X).
-
-### Chrome Extension (Manifest V3)
-Located in [`extension/`](file:///Users/vivek/antigravity/OmniLink-AI---Smart-Link-Repository/extension):
-- `background.js`: Handles right-click context menus (`chrome.contextMenus`) and Omnibox search keyword `ol <query>` (`chrome.omnibox`).
-- `sidepanel.html` & `sidepanel.js`: Native Chrome Side Panel dashboard (`chrome.sidePanel`).
-- `popup.html` & `popup.js`: Active tab reader and real-time category/tag heuristic suggestions.
-
----
-
-## 5. Security & Error Handling Architecture
-
-1. **Zod Schema Validation (`server/validators.ts`)**:
-   - Strict runtime schema validation across `CreateLinkSchema`, `UpdateLinkSchema`, `BatchActionSchema`, `MergeLinkSchema`, `AskRepoSchema`, `HybridSearchSchema`, and `AddRssFeedSchema`.
-   - Rejects invalid payloads with structured 400 JSON issues.
-2. **HTML Sanitization**:
-   - `sanitize-html` scrubs malicious `<script>`, `<iframe>`, and event handler injections from RSS feed content and user inputs.
-3. **AES-GCM Web Crypto Implementation**:
-   - `PBKDF2` key derivation with `SHA-256` and 100,000 iterations + 16-byte random salt.
-   - `AES-GCM` 256-bit encryption with unique 12-byte initialization vector (`IV`).
-   - Zero-knowledge client-side encryption; keys are never transmitted to the backend.
+[server/validators.ts](server/validators.ts) supplies Zod schemas for API request validation. [server/outboundUrlPolicy.ts](server/outboundUrlPolicy.ts) controls outbound URL fetches used for metadata, reader extraction, and RSS. The reader converts extracted article content to Markdown. [src/services/crypto.ts](src/services/crypto.ts) provides client-side passphrase encryption for encrypted exports using PBKDF2 and AES-GCM.

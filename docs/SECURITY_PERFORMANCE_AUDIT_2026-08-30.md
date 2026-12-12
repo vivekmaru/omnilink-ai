@@ -3,7 +3,46 @@
 **Date:** 2026-08-30  
 **Scope:** Express API, SQLite and FTS access, vector search, AI orchestration, reader extraction, RSS ingestion, browser extension rendering, deployment configuration, and production dependencies.
 
-## Executive summary
+## Engineering roadmap
+
+Updated 12 December 2026 against `a6c6fb7` and the library reliability branch. The August findings below describe the original system. Use [the current architecture](../ARCHITECTURE.md) for implemented behavior and the [product requirements](../PRD.md) for intended features.
+
+OmniLink helps developers and researchers capture, read and retrieve links across the web app, extension, mobile and MCP clients. Preserving the library and isolating each workspace take priority over new retrieval features. Small work fits one component, medium work crosses components, and large work needs a migration or coordinated rollout.
+
+### Delivered on the review branches
+
+| Priority and evidence | Change and impact | Acceptance evidence | Effort |
+| --- | --- | --- | --- |
+| P0 · `POST /api/import` committed delete before insert. A synthetic failed replacement left zero links and embeddings. | Validate before writing. One immediate SQLite transaction restores the selected workspace and its search index or rolls back. Colliding IDs get new IDs. Late snapshot and embedding writes check the original URL. | [Database tests](../tests/db.test.ts) force a mid-write failure and verify links, FTS and embeddings. [HTTP smoke test](../scripts/smoke-library.mjs) covers invalid, repeated and large restores. | M |
+| P0 · HTTP route spelling affected access checks. Session responses were eligible for service worker caching. | Normalize route policy and AI admission, check expected workspace against the session before mutation and cache public assets only. Deny development access to private storage. | Policy, password, client and service worker regressions. A synthetic Vite database request returned 403. | M |
+| P0 · The baseline npm audit reported 2 critical, 8 high and 8 moderate findings. No PR verification job existed. | [PR #26](https://github.com/vivekmaru/omnilink-ai/pull/26) refreshes both locks and gates container publication. | Clean npm install, tests, typecheck and build passed. Both audits reported zero findings at verification time. | S |
+| P1 · Default listing hid archives from backup. The browser treated rejected imports as successful. Startup could reseed a cleared library. | Fetch all records for backup, refresh after merge, show actual counts and persist completion of local bootstrap. | Chromium verified archived reader reload, JSON and encrypted downloads, merge, duplicate retry, invalid input and re-export. Restart test preserved an empty library with a stale JSON mirror. | M |
+| P2 · Revalidation and writes loaded redundant copies of the workspace. Tests could open a developer's SQLite file. | Use SQLite change counters before listing, remove unused in-memory mirror and redirect test storage to temporary directories. | Separate-connection invalidation test, distinct active and full listing validators, test sentinel unchanged. | S |
+
+Local validation passed 224 tests in 27 files on Node 26.5.1, typecheck, production build and the built-server smoke script. In one sequential loopback comparison, each server loaded the same 1,000 synthetic links with 4,000 characters of reader text per link. After five warm-ups, 31 unchanged conditional requests to `GET /api/links` returned 304. Median latency changed from 10.43 ms to 0.44 ms and p95 from 16.61 ms to 0.81 ms. This measures local revalidation only. The branch also includes dependency changes.
+
+### Open work in priority order
+
+| Priority | Evidence and effect | Approach and dependency | Acceptance | Effort |
+| --- | --- | --- | --- | --- |
+| P0 | `/api/ai/orchestrator-stats` returns process-wide logs. Other workspaces can affect reported activity. `getAiUsageTotal` sums failed attempts. | Reconcile [PR #9](https://github.com/vivekmaru/omnilink-ai/pull/9) with current main. Use workspace ledger records and distinguish completed usage from reservations. | Two users see only their own usage, including an empty workspace. Failed attempts release capacity. Concurrent reservations cannot exceed quota. | M |
+| P1 | `ApiService.createLink` can return a local item after an online transport failure. Update and delete also have local fallbacks. Users may assume changes persisted. | Coordinate with #9. Distinguish explicit offline drafts, rejected requests and unconfirmed writes. | Simulate 500, 429 and a dropped connection. The UI reports the saved state accurately after reload and retains unsynced work separately. | M |
+| P1 | A fresh offline launch cannot verify the session in `AuthGate`. The service worker caches public assets only. | Design read-only local access to previously saved snapshots while preserving a live identity check for hosted workspaces. Requires local-mode identification. | Open a cached article offline after restart on a trusted local device. A signed-out hosted user cannot open a cached library. | M |
+| P1 | RSS sync callbacks refresh feed metadata. Selecting a feed searches its display title. Newly imported articles can appear missing. | Refresh links on ingestion and filter by persistent feed ID in the web app. Requires a two-feed fixture. | Two feeds share a title. Sync one, open its articles without reloading, clear filter and see both sets. | S |
+| P1 | Browser imports accept up to 50 MiB of decoded JSON. Larger libraries can exceed the limit. | Support staged, bounded imports with an explicit final commit. Depends on transactional restore and representative snapshot sizes. | Round trip a larger encrypted library. Interrupt before final commit and verify the original library is intact. | L |
+| P1 | Phase 1 and 2 still need deployed identity and outbound-network acceptance. | Use a staging identity provider and controlled networking fixtures under the [release checklist](PHASE_2_OUTBOUND_NETWORKING.md). | Verify two workspaces, revocation, denied destinations, bounded replies and redacted diagnostics. | M |
+| P2 | Phase 3 admission is present. Background indexing still uses a process-wide busy flag in `server/hybridSearch.ts`. | Schedule bounded work per workspace after quota accounting is reconciled. | Simultaneous workspaces make progress with independent cancellation, retry and budget accounting. | M |
+| P2 | Phase 4 remains open. Unconditional list reads materialize full snapshots and vector search scans the workspace. | Benchmark representative libraries. Add opt-in cursor pages and snapshot-free listings. Keep complete export separate. | Page through tied timestamps without gaps or duplicates. Record p50, p95 and transferred bytes at 1k and 10k links against the same fixture. | L |
+| P2 | Phase 5 lacks hosted image and device acceptance. The baseline entry JS measured 304.73 kB raw and 89.12 kB gzip against an unspecified 150 kB target. | Verify Linux images on both target architectures and define the bundle metric with product owners. | Fresh start, persistent restart and read/write smoke pass. CI reports both raw and compressed sizes. | M |
+| P3 | Web search filters substrings in `src/App.tsx`. Hybrid retrieval is available through HTTP and MCP. | Offer explicit hybrid search alongside local filtering after quota handling is stable. | A semantic match appears, filters still work, offline fallback and quota errors are visible. | M |
+| P3 | Extension and mobile clients use separate ingress paths and setup instructions. | Exercise current extension, installed PWA and Shortcut with scoped credentials on target devices. | Each surface saves once, reports duplicates and handles revocation without exposing a credential. | M |
+| P4 | The PRD describes automatic embedding-based clustering. Current groups are requested manually and use model output or heuristics. | Compare opt-in persisted grouping against current results on a consented sample after retrieval benchmarks. | Record grouping quality, rebuild time and cost before choosing a default. | L |
+
+### Reproduce verification
+
+Use a clean checkout and the Node version in the [README](../README.md). Run `npm ci`, `npm run lint`, `npm test`, `npm run build`, `npm run smoke:library` and `npm audit`. The smoke script starts disposable loopback servers, uses synthetic libraries without provider keys and removes its temporary storage. Run `bun audit` for the Bun lock. Local checks do not cover live provider behavior or production deployment. The release proposal [#8](https://github.com/vivekmaru/omnilink-ai/pull/8) is managed by Release Please.
+
+## August 2026 audit summary
 
 OmniLink is currently safe only when it is treated as a trusted, single-user local application. Its HTTP server binds to all interfaces and the deployment documentation supports public hosting and tunnels, but the API has no application authentication or authorization. In that deployment model, anyone who can reach the service can read or mutate the repository, trigger externally billable AI operations, and initiate outbound requests.
 

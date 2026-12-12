@@ -46,7 +46,7 @@ Engineered with a refined **Linear × Raycast × Arc** dark developer aesthetic,
 - **Card Grid View**: Refined 3-column cards with source badges, insight chips, quiet tags, and hover actions.
 - **Compact List View**: High-density engineering table for rapid batch triage.
 - **Kanban Board**: Drag-and-drop workflow across Unread, Reading, and Reviewed lanes.
-- **Semantic Topic Clusters**: Automatic semantic clustering powered by vector embeddings.
+- **Semantic Topic Clusters**: Run a clustering request on demand. The server uses Gemini or a heuristic fallback.
 - **Conversational Ask Repo AI**: Natural language RAG synthesis grounded over your library with similarity badges.
 - **RSS & Atom Feed Ingestion**: Auto-discover and subscribe to developer blogs with OPML import/export.
 - **Zero-Knowledge Encrypted Backups**: Client-side AES-GCM 256-bit passphrase vault encryption.
@@ -56,19 +56,19 @@ Engineered with a refined **Linear × Raycast × Arc** dark developer aesthetic,
 ## 🛠️ Quick Start & Installation
 
 ### 1. Prerequisites
-- **Node.js**: v18.0.0 or higher
-- **npm** or **bun** / **pnpm**
+- **Node.js**: 22.22.2+ on the 22.x line, 24.15+ on 24.x, or 26.x. CI uses Node 22
+- **npm** for the same install as CI and Docker. Bun can also run the package scripts.
 - *(Optional)* **Gemini API Key**: For Gemini Flash AI summaries and 768-dim embeddings (`GEMINI_API_KEY` in `.env`).
 
 ### 2. Setup & Run Locally
 
 ```bash
 # Clone the repository
-git clone https://github.com/your-username/omnilink-ai.git
+git clone https://github.com/vivekmaru/omnilink-ai.git
 cd omnilink-ai
 
 # Install dependencies
-npm install
+npm ci
 
 # Configure environment variables
 cp .env.example .env
@@ -78,9 +78,15 @@ cp .env.example .env
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) in your browser.
+Open [http://127.0.0.1:4000](http://127.0.0.1:4000) in your browser.
 
 ---
+
+## Back up and restore bookmarks
+
+Open **Settings → Backup** while connected to your server. Both the JSON and encrypted downloads include active and archived bookmarks, notes and saved reader snapshots. You need the passphrase to decrypt an encrypted file. Restore merges by exact URL and leaves existing entries intact. A status message shows additions, skips and the new total. The server accepts up to 50 MiB of decoded JSON per restore request.
+
+For full disaster recovery, stop all writers including MCP and copy the whole `data/` directory. The browser export covers bookmarks only. Accounts, service tokens, RSS subscriptions and vector indexes live separately.
 
 ## 🧪 Testing & Verification
 
@@ -95,6 +101,9 @@ npm run test:watch
 
 # Run TypeScript typecheck & production build
 npm run lint && npm run build
+
+# Test the built HTTP server with disposable SQLite libraries
+npm run smoke:library
 ```
 
 ---
@@ -107,15 +116,8 @@ Add OmniLink to your `claude_desktop_config.json` (on macOS: `~/Library/Applicat
 {
   "mcpServers": {
     "omnilink": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "tsx",
-        "/absolute/path/to/OmniLink-AI---Smart-Link-Repository/server/mcpServer.ts"
-      ],
-      "env": {
-        "GEMINI_API_KEY": "YOUR_GEMINI_API_KEY"
-      }
+      "command": "npm",
+      "args": ["--prefix", "/absolute/path/to/omnilink-ai", "run", "--silent", "mcp"]
     }
   }
 }
@@ -127,16 +129,17 @@ Restart Claude Desktop, and Claude will now have direct access to `search_reposi
 
 ## 📚 Documentation & Integration Guides
 
+- [**Engineering roadmap and current validation**](docs/SECURITY_PERFORMANCE_AUDIT_2026-08-30.md#engineering-roadmap)
 - 🛡️ [**Security & Performance Audit (2026-08-30)**](docs/SECURITY_PERFORMANCE_AUDIT_2026-08-30.md)
 - 🧭 [**Phase 1 Security Boundary Plan**](docs/PHASE_1_SECURITY_BOUNDARY_PLAN.md)
-- 📖 [**Architecture & Technical Specification**](file:///Users/vivek/antigravity/OmniLink-AI---Smart-Link-Repository/ARCHITECTURE.md)
-- 🤖 [**AI Agent Integration & Surface Guide**](file:///Users/vivek/antigravity/OmniLink-AI---Smart-Link-Repository/AGENTS.md)
-- 🖥️ [**Unraid Server Deployment & 1-Click Update Guide**](file:///Users/vivek/antigravity/OmniLink-AI---Smart-Link-Repository/docs/UNRAID_DEPLOYMENT_GUIDE.md)
-- 🚀 [**Production Deployment Guide (Docker / Compose / Fly.io)**](file:///Users/vivek/antigravity/OmniLink-AI---Smart-Link-Repository/docs/DEPLOYMENT_GUIDE.md)
-- 🔌 [**Model Context Protocol (MCP) Integration Guide**](file:///Users/vivek/antigravity/OmniLink-AI---Smart-Link-Repository/docs/MCP_INTEGRATION_GUIDE.md)
-- 📱 [**Mobile Quick Share & Apple Shortcuts Guide**](file:///Users/vivek/antigravity/OmniLink-AI---Smart-Link-Repository/docs/MOBILE_QUICK_SHARE_GUIDE.md)
-- 🌐 [**Chrome Extension Setup & Omnibox Guide**](file:///Users/vivek/antigravity/OmniLink-AI---Smart-Link-Repository/docs/CHROME_EXTENSION_GUIDE.md)
-- 📡 [**REST API Reference & Zod Schemas**](file:///Users/vivek/antigravity/OmniLink-AI---Smart-Link-Repository/docs/API_REFERENCE.md)
+- 📖 [**Architecture & Technical Specification**](ARCHITECTURE.md)
+- 🤖 [**AI Agent Integration & Surface Guide**](AGENTS.md)
+- 🖥️ [**Unraid Server Deployment & 1-Click Update Guide**](docs/UNRAID_DEPLOYMENT_GUIDE.md)
+- 🚀 [**Production Deployment Guide (Docker / Compose / Fly.io)**](docs/DEPLOYMENT_GUIDE.md)
+- 🔌 [**Model Context Protocol (MCP) Integration Guide**](docs/MCP_INTEGRATION_GUIDE.md)
+- 📱 [**Mobile Quick Share & Apple Shortcuts Guide**](docs/MOBILE_QUICK_SHARE_GUIDE.md)
+- 🌐 [**Chrome Extension Setup & Omnibox Guide**](docs/CHROME_EXTENSION_GUIDE.md)
+- 📡 [**REST API Reference & Zod Schemas**](docs/API_REFERENCE.md)
 
 ---
 
