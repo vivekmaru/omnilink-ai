@@ -40,6 +40,10 @@ Update an existing bookmark's metadata or status.
 - **Request Body (Zod `UpdateLinkSchema`)**: Partial `LinkItem` fields.
 - **Response**: `{ "link": LinkItem }`
 
+### `POST /api/links/merge/:id`
+
+Send `{"mode":"smart","tags":["news"],"notes":"Second note"}` to combine tags and append a new note. Use `"overwrite"` to replace supplied fields. The server returns the updated bookmark in `link`. Clients should check the returned bookmark ID before replacing a cached copy. If the response is lost, refresh the library before retrying.
+
 ### `DELETE /api/links/:id`
 Permanently delete a bookmark and its associated vector embeddings.
 - **Response**: `{ "success": true, "id": string }`

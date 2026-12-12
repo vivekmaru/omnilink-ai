@@ -18,7 +18,7 @@ import { LinkCard } from './components/LinkCard';
 import { LinkListView } from './components/LinkListView';
 import { AddLinkModal } from './components/AddLinkModal';
 import { ToastContainer, ToastMessage } from './components/Toast';
-import { ApiService } from './services/api';
+import { ApiAuthenticationError, ApiHttpError, ApiService, isLocalDraft } from './services/api';
 import { useRoute } from './hooks/useRoute';
 import { clearFeedFilter, defaultLibraryFilters, hasLibraryFilters, matchesLinkFilters } from './utils/libraryFilters';
 import { linkPath, settingsPath, SettingsSection } from './utils/route';
@@ -46,6 +46,10 @@ import {
 } from './types';
 import { parseShareTargetParams } from './utils/url';
 
+interface PendingDeletion {
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
 export default function App() {
   // Theme state - default to dark mode for the developer aesthetic with seamless toggle
   const [darkMode, setDarkMode] = useState<boolean>(() => {
@@ -66,7 +70,17 @@ export default function App() {
 
   // Toasts & Safe Undo Management
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
-  const pendingDeletionsRef = useRef<Map<string, { timer: ReturnType<typeof setTimeout>; link: LinkItem }>>(new Map());
+  const pendingDeletionsRef = useRef(new Map<string, PendingDeletion>());
+
+  useLayoutEffect(() => {
+    const pendingDeletions = pendingDeletionsRef.current;
+    return () => {
+      for (const { timer } of pendingDeletions.values()) {
+        if (timer !== null) clearTimeout(timer);
+      }
+      pendingDeletions.clear();
+    };
+  }, []);
 
   const addToast = (
     type: 'success' | 'info' | 'error' | 'ai',
@@ -76,7 +90,7 @@ export default function App() {
     const id = Math.random().toString(36).substring(2, 9);
     setToasts((prev) => {
       // Prevent stacking identical toast messages
-      const filtered = prev.filter((t) => t.message !== message);
+      const filtered = prev.filter((t) => t.message !== message || t.action?.label === 'Undo');
       const nextList = [
         ...filtered,
         {
@@ -87,13 +101,14 @@ export default function App() {
           action: options?.action,
         },
       ];
-      // Cap at 3 toasts
-      return nextList.slice(-3);
+      // Keep Undo available for each pending deletion until its timer starts.
+      return nextList.filter((t, index) => t.action?.label === 'Undo' || index >= nextList.length - 3);
     });
+    return id;
   };
-  const removeToast = (id: string) => {
+  const removeToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
-  };
+  }, []);
 
   // View & Filters
   const [currentView, setCurrentView] = useState<ViewMode>('grid');
@@ -427,7 +442,11 @@ export default function App() {
     try {
       const result = await ApiService.fetchAllLinks({ fresh });
       if (!isCurrent()) return false;
-      setLinks(result.links.filter((link) => !pendingDeletionsRef.current.has(link.id)));
+      const visibleLinks = result.links.filter((link) => !pendingDeletionsRef.current.has(link.id));
+      setLinks(visibleLinks);
+      if (fresh && !result.isOffline) {
+        setSelectedLink((previous) => previous ? visibleLinks.find((link) => link.id === previous.id) ?? null : null);
+      }
       setSyncStatus(result.isOffline ? 'offline' : 'synced');
       return !result.isOffline;
     } catch (e) {
@@ -538,68 +557,100 @@ export default function App() {
   const libraryFiltered = hasLibraryFilters(filters);
 
   // Event Handlers for Link Management
+  const refreshStats = (generation: number) => {
+    void ApiService.fetchStats().then((fetchedStats) => {
+      if (generation === ApiService.getWorkspaceGeneration()) setStats(fetchedStats);
+    }).catch(() => {});
+  };
+
   const handleLinkAdded = (newLink: LinkItem) => {
     setLinks((prev) => [newLink, ...prev]);
-    if (newLink.id.startsWith('local-')) {
+    if (isLocalDraft(newLink)) {
       setSyncStatus('offline');
       addToast('info', 'Saved locally only; it will not sync automatically. Save again when connected.');
       return;
     }
     addToast('success', 'Link saved');
-    ApiService.fetchStats().then(setStats).catch(() => {});
+    refreshStats(ApiService.getWorkspaceGeneration());
   };
 
   const handleLinkUpdated = (updated: LinkItem) => {
     setLinks((prev) => prev.map((l) => (l.id === updated.id ? updated : l)));
-    if (selectedLink?.id === updated.id) {
-      setSelectedLink(updated);
-    }
-    ApiService.fetchStats().then(setStats).catch(() => {});
+    setSelectedLink((prev) => prev?.id === updated.id ? updated : prev);
+    if (!isLocalDraft(updated)) refreshStats(ApiService.getWorkspaceGeneration());
   };
 
-  const handleToggleFavorite = async (id: string, current: boolean) => {
-    const nextFav = !current;
-    // Optimistic state update (instant UI transition)
-    setLinks((prev) => prev.map((l) => (l.id === id ? { ...l, isFavorite: nextFav } : l)));
-    if (selectedLink?.id === id) {
-      setSelectedLink((prev) => (prev ? { ...prev, isFavorite: nextFav } : null));
+  const reportBookmarkWriteError = (error: unknown, message: string, generation: number) => {
+    if (error instanceof ApiAuthenticationError || (error instanceof ApiHttpError && error.status !== 404)) {
+      addToast('error', message);
+      return;
     }
+    addToast('error', error instanceof ApiHttpError && error.status === 404
+      ? 'Bookmark not found on the server.'
+      : 'Bookmark change unconfirmed.', {
+      duration: 8000,
+      action: {
+        label: 'Reload library',
+        onClick: async () => {
+          if (generation !== ApiService.getWorkspaceGeneration()) return;
+          const refreshed = await loadData(true);
+          if (!refreshed && generation === ApiService.getWorkspaceGeneration()) {
+            addToast('error', 'Couldn’t reload the library.');
+          }
+        },
+      },
+    });
+  };
+
+  const waitForBookmark = (id: string) => {
+    if (!ApiService.isWritingBookmark(id)) return false;
+    addToast('info', 'This bookmark is still saving. Try again in a moment.');
+    return true;
+  };
+
+  const updateBookmark = async (
+    id: string,
+    updates: Partial<LinkItem>,
+    previousValues: Partial<LinkItem>,
+    failureMessage: string,
+  ) => {
+    if (waitForBookmark(id)) return;
+    const generation = ApiService.getWorkspaceGeneration();
+    const apply = (values: Partial<LinkItem>) => {
+      setLinks((prev) => prev.map((link) => link.id === id ? { ...link, ...values } : link));
+      setSelectedLink((prev) => prev?.id === id ? { ...prev, ...values } : prev);
+    };
+    apply(updates);
     try {
-      const updated = await ApiService.updateLink(id, { isFavorite: nextFav });
+      const updated = await ApiService.updateLink(id, updates);
+      if (generation !== ApiService.getWorkspaceGeneration()) return;
       handleLinkUpdated(updated);
+      if (isLocalDraft(updated)) addToast('info', 'Changes saved on this device.');
     } catch (e) {
-      // Revert on error
-      setLinks((prev) => prev.map((l) => (l.id === id ? { ...l, isFavorite: current } : l)));
-      if (selectedLink?.id === id) {
-        setSelectedLink((prev) => (prev ? { ...prev, isFavorite: current } : null));
-      }
-      addToast('error', 'Failed to update star');
+      if (generation !== ApiService.getWorkspaceGeneration()) return;
+      apply(previousValues);
+      if (links.some((link) => link.id === id && isLocalDraft(link))) addToast('error', failureMessage);
+      else reportBookmarkWriteError(e, failureMessage, generation);
     }
   };
 
-  const handleToggleArchive = async (id: string, current: boolean) => {
-    const nextArchived = !current;
-    // Optimistic state update (instant UI transition)
-    setLinks((prev) => prev.map((l) => (l.id === id ? { ...l, isArchived: nextArchived } : l)));
-    if (selectedLink?.id === id) {
-      setSelectedLink((prev) => (prev ? { ...prev, isArchived: nextArchived } : null));
-    }
-    try {
-      const updated = await ApiService.updateLink(id, { isArchived: nextArchived });
-      handleLinkUpdated(updated);
-    } catch (e) {
-      // Revert on error
-      setLinks((prev) => prev.map((l) => (l.id === id ? { ...l, isArchived: current } : l)));
-      if (selectedLink?.id === id) {
-        setSelectedLink((prev) => (prev ? { ...prev, isArchived: current } : null));
-      }
-      addToast('error', 'Failed to archive link');
-    }
-  };
+  const handleToggleFavorite = (id: string, current: boolean) =>
+    updateBookmark(id, { isFavorite: !current }, { isFavorite: current }, 'Couldn’t update the star.');
+
+  const handleToggleArchive = (id: string, current: boolean) =>
+    updateBookmark(id, { isArchived: !current }, { isArchived: current }, 'Couldn’t change the archive status.');
 
   const handleDelete = (id: string) => {
     const linkToDelete = links.find((l) => l.id === id);
-    if (!linkToDelete) return;
+    const pendingDeletions = pendingDeletionsRef.current;
+    if (!linkToDelete || pendingDeletions.has(id) || waitForBookmark(id)) return;
+    const generation = ApiService.getWorkspaceGeneration();
+    const localDraft = isLocalDraft(linkToDelete);
+    const pending: PendingDeletion = { timer: null };
+    const isCurrent = () => generation === ApiService.getWorkspaceGeneration() && pendingDeletions.get(id) === pending;
+    const restore = () => {
+      setLinks((prev) => prev.some((link) => link.id === id) ? prev : [linkToDelete, ...prev]);
+    };
 
     // Optimistically remove from state
     setLinks((prev) => prev.filter((l) => l.id !== id));
@@ -611,64 +662,58 @@ export default function App() {
     }
 
     // Hold deletion in buffer for 6 seconds before persisting to backend
-    const timer = setTimeout(async () => {
-      try {
-        await ApiService.deleteLink(id);
-        pendingDeletionsRef.current.delete(id);
-        ApiService.fetchStats().then(setStats).catch(() => {});
-      } catch (e) {
-        console.error('Failed to permanently delete link:', e);
-      }
-    }, 6000);
-
-    pendingDeletionsRef.current.set(id, { timer, link: linkToDelete });
-
-    addToast('info', 'Link deleted', {
+    const toastId = addToast('info', `Deleting ${linkToDelete.title || 'link'} in 6 seconds`, {
       duration: 6000,
       action: {
         label: 'Undo',
         onClick: () => {
-          const pending = pendingDeletionsRef.current.get(id);
-          if (pending) {
-            clearTimeout(pending.timer);
-            pendingDeletionsRef.current.delete(id);
-            setLinks((prev) => [pending.link, ...prev]);
-            addToast('success', 'Link restored');
-          }
+          if (!isCurrent() || pending.timer === null) return;
+          clearTimeout(pending.timer);
+          pendingDeletions.delete(id);
+          restore();
+          addToast('info', 'Deletion canceled');
         },
       },
     });
+    pending.timer = setTimeout(async () => {
+      pending.timer = null;
+      removeToast(toastId);
+      if (!isCurrent()) {
+        if (pendingDeletions.get(id) === pending) pendingDeletions.delete(id);
+        return;
+      }
+      try {
+        if (!await ApiService.deleteLink(id)) throw new Error('Delete was not confirmed.');
+        if (!isCurrent()) return;
+        addToast('success', localDraft ? 'Draft deleted from this device' : 'Link deleted');
+        if (!localDraft) refreshStats(generation);
+      } catch (e) {
+        if (!isCurrent()) return;
+        restore();
+        if (localDraft) addToast('error', 'Couldn’t delete the draft from this device.');
+        else reportBookmarkWriteError(e, 'Couldn’t delete the link.', generation);
+      } finally {
+        if (pendingDeletions.get(id) === pending) pendingDeletions.delete(id);
+      }
+    }, 6000);
+    pendingDeletions.set(id, pending);
   };
 
-  const handleUpdateStatus = async (id: string, newStatus: ReadStatus) => {
-    const originalLink = links.find((l) => l.id === id);
-    const prevStatus = originalLink?.readStatus;
-    // Optimistic state update (instant UI transition in Kanban/grid)
-    setLinks((prev) => prev.map((l) => (l.id === id ? { ...l, readStatus: newStatus } : l)));
-    if (selectedLink?.id === id) {
-      setSelectedLink((prev) => (prev ? { ...prev, readStatus: newStatus } : null));
-    }
-    try {
-      const updated = await ApiService.updateLink(id, { readStatus: newStatus });
-      handleLinkUpdated(updated);
-    } catch (e) {
-      if (prevStatus) {
-        setLinks((prev) => prev.map((l) => (l.id === id ? { ...l, readStatus: prevStatus } : l)));
-        if (selectedLink?.id === id) {
-          setSelectedLink((prev) => (prev ? { ...prev, readStatus: prevStatus } : null));
-        }
-      }
-      addToast('error', 'Failed to update reading status');
-    }
+  const handleUpdateStatus = (id: string, newStatus: ReadStatus) => {
+    const original = links.find((link) => link.id === id);
+    if (!original || original.readStatus === newStatus) return;
+    return updateBookmark(id, { readStatus: newStatus }, { readStatus: original.readStatus }, 'Couldn’t update the reading status.');
   };
 
   const handleReExtractAI = async (id: string) => {
     const link = links.find((l) => l.id === id);
     if (!link) return;
+    const generation = ApiService.getWorkspaceGeneration();
     setSyncStatus('syncing');
     addToast('ai', 'Re-reading the page…');
     try {
       const extraction = await ApiService.extractAI(link.url, link.title, link.notes, link.id);
+      if (generation !== ApiService.getWorkspaceGeneration()) return;
       const tldr = extraction.summary?.tldr || extraction.tldr || link.summary?.tldr || 'Saved in repository';
       const keyTakeaways = extraction.summary?.keyTakeaways || extraction.summary?.takeaways || extraction.keyTakeaways || link.summary?.keyTakeaways || [];
       const codeSnippets = extraction.summary?.codeSnippets || extraction.codeSnippets || link.summary?.codeSnippets || [];
@@ -698,13 +743,15 @@ export default function App() {
           estimatedReadTimeMinutes: extraction.readingTimeMinutes || link.readingTimeMinutes,
         },
       });
+      if (generation !== ApiService.getWorkspaceGeneration()) return;
       handleLinkUpdated(updated);
-      setSyncStatus('synced');
-      addToast('ai', 'Summary and tags updated');
+      setSyncStatus(isLocalDraft(updated) ? 'offline' : 'synced');
+      addToast('ai', isLocalDraft(updated) ? 'Summary and tags saved on this device.' : 'Summary and tags updated');
     } catch (e) {
+      if (generation !== ApiService.getWorkspaceGeneration()) return;
       console.error('AI Re-extraction notice:', e);
-      setSyncStatus('synced');
-      addToast('info', "Couldn't refresh the summary");
+      setSyncStatus('error');
+      addToast('error', 'Couldn’t refresh the summary.');
     }
   };
 
@@ -712,7 +759,14 @@ export default function App() {
     const generation = ApiService.getWorkspaceGeneration();
     const succeeded = await ApiService.batchAction(ids, action, value).catch(() => false);
     if (generation !== ApiService.getWorkspaceGeneration()) return false;
-    if (!succeeded) addToast('error', 'Could not apply the batch action.');
+    if (!succeeded) {
+      // The server portion of a mixed batch may already have committed.
+      const refreshed = await loadData(true);
+      if (generation !== ApiService.getWorkspaceGeneration()) return false;
+      addToast('error', refreshed
+        ? 'Couldn’t confirm every change. The library has been refreshed.'
+        : 'Couldn’t confirm every change. Reload to check the library.');
+    }
     return succeeded;
   };
 
@@ -908,6 +962,7 @@ export default function App() {
                   link={pageLink}
                   onBack={() => goBack()}
                   onUpdateLink={handleLinkUpdated}
+                  onReloadLibrary={() => loadData(true)}
                   onOpenExportModal={(link) => {
                     setExportSingleLink(link);
                     setExportModalOpen(true);

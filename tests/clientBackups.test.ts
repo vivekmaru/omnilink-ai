@@ -90,7 +90,7 @@ describe('workspace backup client', () => {
     let finish!: (res: Response) => void;
     vi.stubGlobal('fetch', vi.fn()
       .mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }))
-      .mockResolvedValueOnce(Response.json({ success: true })));
+      .mockResolvedValueOnce(Response.json({ success: true, id: active.id })));
     const pending = ApiService.fetchAllLinks({ fresh: true });
     await ApiService.deleteLink(active.id);
     finish(response([active], '"stale"'));
@@ -187,8 +187,132 @@ describe('workspace backup client', () => {
     expect(new Headers(fetchMock.mock.calls[2][1]?.headers).get('if-none-match')).toBeNull();
   });
 
+  const changes = [
+    ['edit', () => ApiService.updateLink(active.id, { notes: 'New note' })],
+    ['merge', () => ApiService.mergeLink(active.id, { notes: 'New note', mode: 'smart_merge' })],
+    ['delete', () => ApiService.deleteLink(active.id)],
+  ] as const;
+
+  describe.each(changes)('%s a server bookmark', (_action, change) => {
+    it.each([403, 404, 409, 429, 500])('surfaces HTTP %i and leaves the snapshot intact', async status => {
+      ApiService.setLocalCache([active]);
+      mockFetch(Response.json({ error: 'Rejected' }, { status }));
+      await expect(change()).rejects.toMatchObject({ status });
+      expect(ApiService.getLocalCache()).toEqual([active]);
+    });
+
+    it.each([true, false])('does not store an unconfirmed write when online=%s', async onLine => {
+      ApiService.setLocalCache([active]);
+      vi.stubGlobal('navigator', { onLine });
+      vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Disconnected')));
+      await expect(change()).rejects.toThrow();
+      expect(ApiService.getLocalCache()).toEqual([active]);
+    });
+
+    it('rejects an unrelated success response', async () => {
+      ApiService.setLocalCache([active]);
+      mockFetch(Response.json({ link: archived, success: true, id: archived.id }));
+      await expect(change()).rejects.toThrow();
+      expect(ApiService.getLocalCache()).toEqual([active]);
+    });
+  });
+
+  it('rejects incomplete confirmation even with a matching bookmark ID', async () => {
+    ApiService.setLocalCache([active]);
+    mockFetch(Response.json({ link: { id: active.id, url: active.url, tags: [] } }), Response.json({ success: true }));
+    await expect(ApiService.updateLink(active.id, { notes: 'Incomplete' })).rejects.toThrow('confirm');
+    await expect(ApiService.deleteLink(active.id)).rejects.toThrow('confirm');
+    expect(ApiService.getLocalCache()).toEqual([active]);
+  });
+
+  it('prevents overlapping writes to one bookmark and releases it on rejection', async () => {
+    let finish!: (response: Response) => void;
+    const request = vi.fn().mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(Response.json({ link: active }));
+    vi.stubGlobal('fetch', request);
+    const save = ApiService.updateLink(active.id, { isFavorite: true });
+    await expect(ApiService.updateLink(active.id, { isFavorite: false })).rejects.toThrow('in progress');
+    await expect(ApiService.deleteLink(active.id)).rejects.toThrow('in progress');
+    expect(request).toHaveBeenCalledOnce();
+    finish(new Response(null, { status: 500 }));
+    await expect(save).rejects.toMatchObject({ status: 500 });
+    expect(ApiService.isWritingBookmark(active.id)).toBe(false);
+    await expect(ApiService.updateLink(active.id, { isFavorite: false })).resolves.toEqual(active);
+    expect(ApiService.getLocalCache()).toEqual([active]);
+  });
+
+  it('sends edits and deletes for a legacy draft restored on the server', async () => {
+    const restored = { ...active, id: 'local-123', summary: {
+      tldr: 'Saved locally while the server is unreachable. This item is not synchronized automatically.',
+    } };
+    const calls = mockFetch(response([restored], '"restored"'), Response.json({ link: { ...restored, notes: 'Edit' } }),
+      Response.json({ success: true, id: restored.id }));
+    await ApiService.fetchAllLinks();
+    await ApiService.updateLink(restored.id, { notes: 'Edit' });
+    await ApiService.deleteLink(restored.id);
+    expect(calls.mock.calls.map(([, init]) => init?.method)).toEqual([undefined, 'PUT', 'DELETE']);
+  });
+
+  it('does not fall back to an obsolete active-only snapshot after a confirmed write', async () => {
+    ApiService.setLocalCache([active]);
+    const edited = { ...active, notes: 'New server value' };
+    mockFetch(response([active], '"old"'), Response.json({ link: edited }));
+    await ApiService.fetchAllLinks();
+    vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new Error('Storage full'); });
+    await expect(ApiService.updateLink(active.id, { notes: edited.notes })).resolves.toEqual(edited);
+    expect(ApiService.getLocalCache()).toEqual([]);
+  });
+
+  it('preserves drafts without stale server rows when a confirmed edit exceeds storage', async () => {
+    const draft = { ...active, id: 'local-123', localDraft: true };
+    const edited = { ...active, notes: 'x'.repeat(2000) };
+    mockFetch(response([active], '"start"'), Response.json({ link: edited }));
+    await ApiService.fetchAllLinks();
+    ApiService.setLocalCache([draft, active]);
+    const write = localStorage.setItem.bind(localStorage);
+    vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+      if (value.length > 1500) throw new Error('Storage full');
+      write(key, value);
+    });
+    await expect(ApiService.updateLink(active.id, { notes: edited.notes })).resolves.toEqual(edited);
+    expect(ApiService.getLocalCache()).toEqual([draft]);
+  });
+
+  it('uses the server smart merge mode and keeps confirmed changes for offline reading', async () => {
+    const edited = { ...active, notes: 'Edited' };
+    const merged = { ...edited, tags: ['news'] };
+    const request = mockFetch(response([active], '"before"'), Response.json({ link: edited }),
+      Response.json({ link: merged }), Response.json({ success: true, id: active.id }));
+    await ApiService.fetchAllLinks();
+    await ApiService.updateLink(active.id, { notes: 'Edited' });
+    expect(ApiService.getLocalCache()).toEqual([edited]);
+    expect(JSON.parse(localStorage.getItem(snapshotKey)!).etag).toBeUndefined();
+    await ApiService.mergeLink(active.id, { tags: ['news'], mode: 'smart_merge' });
+    expect(JSON.parse(String(request.mock.calls[2][1]?.body)).mode).toBe('smart');
+    expect(ApiService.getLocalCache()).toEqual([merged]);
+    await ApiService.deleteLink(active.id);
+    expect(ApiService.getLocalCache()).toEqual([]);
+  });
+
+  it('edits, merges and deletes only device drafts locally and reports storage failures', async () => {
+    const draft = { ...active, localDraft: true, id: 'local-1' };
+    const request = mockFetch(response([active], '"server"'));
+    await ApiService.fetchAllLinks();
+    ApiService.setLocalCache([active, draft]);
+    await ApiService.updateLink(draft.id, { notes: 'Device note' });
+    await ApiService.mergeLink(draft.id, { tags: ['local'] });
+    expect(ApiService.getLocalCache()[1]).toMatchObject({ notes: 'Device note', tags: ['local'] });
+    const full = vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new Error('Full'); });
+    await expect(ApiService.updateLink(draft.id, { notes: 'Unsaved' })).rejects.toThrow();
+    expect(ApiService.getLocalCache()[1].notes).toBe('Device note');
+    full.mockRestore();
+    await ApiService.deleteLink(draft.id);
+    expect(ApiService.getLocalCache()).toEqual([active]);
+    expect(request).toHaveBeenCalledOnce();
+  });
+
   it('addresses imported bookmark IDs as a single path segment', async () => {
-    const fetchMock = mockFetch(Response.json({ success: true }));
+    const fetchMock = mockFetch(Response.json({ success: true, id: 'old/id?x#fragment' }));
     expect(await ApiService.deleteLink('old/id?x#fragment')).toBe(true);
     expect(fetchMock.mock.calls[0][0]).toBe('/api/links/old%2Fid%3Fx%23fragment');
   });

@@ -82,6 +82,12 @@ Open [http://127.0.0.1:4000](http://127.0.0.1:4000) in your browser.
 
 ---
 
+## Editing and deleting bookmarks
+
+If a save fails, the article editor keeps your edits for retry. If the connection drops during a save, choose **Reload library** to check the server copy. The editor retains unsaved fields. You have six seconds to undo a deletion before the browser sends it to the server. A rejected deletion puts the bookmark back in the list.
+
+Device-only drafts stay in this browser and do not sync automatically. Save them to the server before clearing browser storage or switching accounts. Server backups exclude these drafts.
+
 ## Back up and restore bookmarks
 
 Open **Settings → Backup** while connected to your server. Both the JSON and encrypted downloads include active and archived bookmarks, notes and saved reader snapshots. You need the passphrase to decrypt an encrypted file. Restore merges by exact URL and leaves existing entries intact. A status message shows additions, skips and the new total. The server accepts up to 50 MiB of decoded JSON per restore request.

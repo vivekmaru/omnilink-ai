@@ -53,9 +53,14 @@ interface RepositorySnapshot {
 
 // Old offline saves used this text before an explicit draft marker existed.
 const offlineSummary = 'Saved locally while the server is unreachable. This item is not synchronized automatically.';
-function isLocalDraft(link: LinkItem): boolean {
+export function isLocalDraft(link: LinkItem): boolean {
   return link?.id?.startsWith('local-') &&
-    (('localDraft' in link && link.localDraft === true) || link.summary?.tldr === offlineSummary);
+    ('localDraft' in link ? link.localDraft === true : link.summary?.tldr === offlineSummary);
+}
+
+// A restored server row can have a legacy offline ID and summary.
+function markServerBookmark(link: LinkItem): void {
+  if (isLocalDraft(link)) Object.assign(link, { localDraft: false });
 }
 
 export interface ImportLinksResult {
@@ -105,6 +110,24 @@ export class ApiService {
   private static workspaceGeneration = 0;
   private static repositoryRequest = 0;
   private static libraryRevision = 0;
+  private static readonly pendingWrites = new Set<string>();
+
+  static isWritingBookmark(id: string): boolean {
+    return this.pendingWrites.has(`${this.workspaceGeneration}:${id}`);
+  }
+
+  private static async withWrite<T>(ids: string[], perform: () => Promise<T>): Promise<T> {
+    const keys = ids.map(id => `${this.workspaceGeneration}:${id}`);
+    if (keys.some(key => this.pendingWrites.has(key))) {
+      throw new Error('A change is already in progress for this bookmark. Try again when it finishes.');
+    }
+    keys.forEach(key => this.pendingWrites.add(key));
+    try {
+      return await perform();
+    } finally {
+      keys.forEach(key => this.pendingWrites.delete(key));
+    }
+  }
 
   /**
    * Select the authenticated workspace before rendering repository UI. All
@@ -219,14 +242,16 @@ export class ApiService {
     try {
       const raw = localStorage.getItem(key);
       const snapshot = raw ? JSON.parse(raw) : null;
-      return Array.isArray(snapshot?.links) && snapshot.total === snapshot.links.length ? snapshot : null;
+      if (!Array.isArray(snapshot?.links) || snapshot.total !== snapshot.links.length) return null;
+      if (snapshot.etag) snapshot.links.forEach(markServerBookmark);
+      return snapshot;
     } catch {
       return null;
     }
   }
 
-  private static writeRepository(key: string | null, snapshot: RepositorySnapshot): void {
-    if (!key) return;
+  private static writeRepository(key: string | null, snapshot: RepositorySnapshot): boolean {
+    if (!key) return false;
     try {
       // Store the validator and its payload together so a storage failure cannot
       // attach a current ETag to an older payload.
@@ -234,14 +259,28 @@ export class ApiService {
     } catch {
       // Keep searchable metadata if full reader snapshots exceed browser quota.
       // Never associate this reduced copy with a complete response validator.
-      this.removeCacheKey(key);
       const links = snapshot.links.map(({ readerSnapshot, ...metadata }) => metadata);
       try {
         localStorage.setItem(key, JSON.stringify({ links, total: links.length }));
       } catch {
+        // Drop server rows before sacrificing the only copy of a device draft.
+        const drafts = snapshot.links.filter(isLocalDraft);
+        if (drafts.length) {
+          try {
+            localStorage.setItem(key, JSON.stringify({ links: drafts, total: drafts.length }));
+            return true;
+          } catch {
+            // setItem is atomic. Keep previously saved drafts if storage is full.
+            console.warn('Browser storage cannot hold the device drafts.');
+            return false;
+          }
+        }
+        if (!this.readRepository(key)?.links.some(isLocalDraft)) this.removeCacheKey(key);
         console.warn('Browser storage cannot hold the workspace listing.');
+        return false;
       }
     }
+    return true;
   }
 
   private static removeCacheKey(key: string | null): void {
@@ -258,22 +297,28 @@ export class ApiService {
   }
 
   private static writeOfflineLinks(keys: WorkspaceCacheKeys, links: LinkItem[]): void {
+    const saved = this.storeChangedLinks(keys, links);
+    if (!saved) throw new Error('Could not save this draft on this device. Check browser storage and try again.');
     this.libraryRevision += 1;
     this.repositoryRequest += 1;
-    if (this.readRepository(keys.repository)) {
-      this.writeRepository(keys.repository, { links, total: links.length });
-    } else {
-      this.removeCacheKey(keys.linksEtag);
-      this.writeLinksToKey(keys.links, links);
-    }
   }
 
-  private static writeLinksToKey(key: string | null, links: LinkItem[]): void {
-    if (!key) return;
+  private static storeChangedLinks(keys: WorkspaceCacheKeys, links: LinkItem[]): boolean {
+    if (this.readRepository(keys.repository)) {
+      return this.writeRepository(keys.repository, { links, total: links.length });
+    }
+    this.removeCacheKey(keys.linksEtag);
+    return this.writeLinksToKey(keys.links, links);
+  }
+
+  private static writeLinksToKey(key: string | null, links: LinkItem[]): boolean {
+    if (!key) return false;
     try {
       localStorage.setItem(key, JSON.stringify(links));
+      return true;
     } catch (e) {
       console.warn('LocalStorage save failed:', e);
+      return false;
     }
   }
 
@@ -430,6 +475,7 @@ export class ApiService {
       // A feed sync refreshes the server list. Keep unsent drafts on this
       // device, outside verified exports and any server ETag.
       if (cacheResult) {
+        links.forEach(markServerBookmark);
         const current = this.readRepository(cacheKeys.repository);
         const previous = current?.links ?? this.readLinksFromKey(cacheKeys.links);
         const drafts = previous.filter(isLocalDraft);
@@ -511,6 +557,7 @@ export class ApiService {
 
       // Update local offline cache
       if (isDefaultFetch) {
+        data.links.forEach(markServerBookmark);
         this.writeLinksToKey(cacheKeys.links, data.links);
       }
       return { links: data.links, total: data.total };
@@ -587,7 +634,10 @@ export class ApiService {
       }
       const data = await res.json();
       this.assertWorkspace(cacheGeneration);
-      this.libraryRevision += 1;
+      if (!data?.link?.id || typeof data.link.url !== 'string') {
+        throw new ApiHttpError(res.status, 'The server did not confirm the new bookmark.');
+      }
+      this.recordConfirmedWrite(data.link.id, data.link);
       return data.link;
     } catch (err) {
       if (cacheGeneration !== this.workspaceGeneration) throw err;
@@ -621,33 +671,63 @@ export class ApiService {
     }
   }
 
-  // Update existing link
-  static async updateLink(id: string, updates: Partial<LinkItem>): Promise<LinkItem> {
-    const cacheKeys = this.currentCacheKeys();
-    const cacheGeneration = this.workspaceGeneration;
-    try {
-      const res = await this.request(`/api/links/${encodeURIComponent(id)}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updates),
-      });
-      if (!res.ok) throw new Error('Update failed');
-      const data = await res.json();
-      this.assertWorkspace(cacheGeneration);
-      this.libraryRevision += 1;
-      return data.link;
-    } catch (err) {
-      if (cacheGeneration !== this.workspaceGeneration) throw err;
-      if (this.isAuthenticationError(err)) throw err;
-      const cache = this.readOfflineLinks(cacheKeys);
-      const idx = cache.findIndex(l => l.id === id);
-      if (idx !== -1) {
-        cache[idx] = { ...cache[idx], ...updates, updatedAt: new Date().toISOString() };
-        this.writeOfflineLinks(cacheKeys, cache);
-        return cache[idx];
-      }
-      throw err;
+  private static findDraft(id: string): LinkItem | undefined {
+    if (!id.startsWith('local-')) return undefined;
+    return this.getLocalCache().find(link => link.id === id && isLocalDraft(link));
+  }
+
+  private static saveDraft(draft: LinkItem, updates: Partial<LinkItem>): LinkItem {
+    const changed = { ...draft, ...updates, id: draft.id, localDraft: true, updatedAt: new Date().toISOString() };
+    this.writeOfflineLinks(this.currentCacheKeys(), this.getLocalCache().map(link => link.id === draft.id ? changed : link));
+    return changed;
+  }
+
+  private static recordConfirmedWrite(id: string, updated?: LinkItem): void {
+    this.libraryRevision += 1;
+    const keys = this.currentCacheKeys();
+    const cached = this.readOfflineLinks(keys);
+    const index = cached.findIndex(link => link.id === id);
+    if (index === -1 && !updated) return;
+    if (index === -1 && updated) cached.unshift(updated);
+    else if (updated) cached[index] = updated;
+    else cached.splice(index, 1);
+    // The server has committed. Failure to refresh the optional browser copy
+    // must not cause a second submission of the same write.
+    if (!this.storeChangedLinks(keys, cached)) {
+      // An older active-only cache must not resurrect the pre-edit server row.
+      const legacy = this.readLinksFromKey(keys.links);
+      this.removeCacheKey(keys.linksEtag);
+      if (!legacy.some(isLocalDraft)) this.removeCacheKey(keys.links);
+      else this.writeLinksToKey(keys.links, legacy.filter(isLocalDraft));
     }
+  }
+
+  private static async writeBookmark(id: string, method: 'PUT' | 'POST', body: object): Promise<LinkItem> {
+    const generation = this.workspaceGeneration;
+    const path = method === 'PUT' ? '/api/links/' : '/api/links/merge/';
+    const res = await this.request(path + encodeURIComponent(id), {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => null);
+    this.assertWorkspace(generation);
+    if (!res.ok) throw new ApiHttpError(res.status, data?.error || `Could not save bookmark (HTTP ${res.status}).`);
+    const link = data?.link;
+    if (link?.id !== id || typeof link.url !== 'string' || typeof link.title !== 'string' ||
+        typeof link.category !== 'string' || !Array.isArray(link.tags) || typeof link.summary?.tldr !== 'string' ||
+        typeof link.isFavorite !== 'boolean' || typeof link.isArchived !== 'boolean' ||
+        !['unread', 'reading', 'read'].includes(link.readStatus)) {
+      throw new Error('The server did not confirm the bookmark change. Reload to verify it.');
+    }
+    markServerBookmark(link);
+    this.recordConfirmedWrite(id, link);
+    return link;
+  }
+
+  static async updateLink(id: string, updates: Partial<LinkItem>): Promise<LinkItem> {
+    const draft = this.findDraft(id);
+    return draft ? this.saveDraft(draft, updates) : this.withWrite([id], () => this.writeBookmark(id, 'PUT', updates));
   }
 
   // Check duplicate link in background (offline cache + server validation)
@@ -695,97 +775,56 @@ export class ApiService {
       autoAiExtract?: boolean;
     }
   ): Promise<LinkItem> {
-    const cacheKeys = this.currentCacheKeys();
-    const cacheGeneration = this.workspaceGeneration;
-    try {
-      const res = await this.request(`/api/links/merge/${encodeURIComponent(id)}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.error || 'Failed to merge link');
-      }
-      const data = await res.json();
-      this.assertWorkspace(cacheGeneration);
-      this.libraryRevision += 1;
-      return data.link;
-    } catch (err) {
-      if (cacheGeneration !== this.workspaceGeneration) throw err;
-      if (this.isAuthenticationError(err)) throw err;
-      // Offline fallback: perform local merge
-      const cache = this.readOfflineLinks(cacheKeys);
-      const idx = cache.findIndex((l) => l.id === id);
-      if (idx !== -1) {
-        const existing = cache[idx];
-        let mergedTitle = payload.title || existing.title;
-        let mergedCategory = payload.category || existing.category;
-        let mergedTags = payload.tags
-          ? Array.from(new Set([...existing.tags, ...payload.tags]))
-          : existing.tags;
-        let mergedNotes = existing.notes || '';
-
-        if (payload.mode === 'overwrite') {
-          if (payload.title) mergedTitle = payload.title;
-          if (payload.category) mergedCategory = payload.category;
-          if (payload.tags) mergedTags = payload.tags;
-          if (payload.notes !== undefined) mergedNotes = payload.notes;
-        } else if (payload.notes && payload.notes.trim()) {
-          const dateStr = new Date().toLocaleDateString('en-US', {
-            month: 'short',
-            day: 'numeric',
-            year: 'numeric',
-          });
-          mergedNotes = mergedNotes
-            ? `${mergedNotes}\n\n[Merged Update • ${dateStr}]:\n${payload.notes.trim()}`
-            : payload.notes.trim();
-        }
-
-        const mergedItem: LinkItem = {
-          ...existing,
-          title: mergedTitle,
-          category: mergedCategory,
-          tags: mergedTags,
-          notes: mergedNotes,
-          updatedAt: new Date().toISOString(),
-        };
-
-        cache[idx] = mergedItem;
-        this.writeOfflineLinks(cacheKeys, cache);
-        return mergedItem;
-      }
-      throw err;
+    const draft = this.findDraft(id);
+    if (!draft) {
+      return this.withWrite([id], () => this.writeBookmark(id, 'POST', {
+        ...payload,
+        mode: payload.mode === 'overwrite' ? 'overwrite' : 'smart',
+      }));
     }
+
+    const overwrite = payload.mode === 'overwrite';
+    const tags = overwrite ? payload.tags ?? draft.tags : [...new Set([...draft.tags, ...(payload.tags ?? [])])];
+    let notes = draft.notes || '';
+    if (overwrite) {
+      notes = payload.notes ?? notes;
+    } else if (payload.notes?.trim() && !notes.includes(payload.notes.trim())) {
+      const date = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+      notes = notes ? `${notes}\n\n[Merged Update • ${date}]:\n${payload.notes.trim()}` : payload.notes.trim();
+    }
+    return this.saveDraft(draft, {
+      title: payload.title || draft.title,
+      category: payload.category || draft.category,
+      tags,
+      notes,
+    });
   }
 
-  // Delete link
   static async deleteLink(id: string): Promise<boolean> {
-    const cacheKeys = this.currentCacheKeys();
-    const cacheGeneration = this.workspaceGeneration;
-    if (id.startsWith('local-')) {
-      const cache = this.readOfflineLinks(cacheKeys);
-      if (cache.some(link => link.id === id && isLocalDraft(link))) {
-        this.writeOfflineLinks(cacheKeys, cache.filter(link => link.id !== id));
-        return true;
-      }
+    if (this.findDraft(id)) {
+      this.writeOfflineLinks(this.currentCacheKeys(), this.getLocalCache().filter(link => link.id !== id));
+      return true;
     }
-    try {
+    return this.withWrite([id], async () => {
+      const generation = this.workspaceGeneration;
       const res = await this.request(`/api/links/${encodeURIComponent(id)}`, { method: 'DELETE' });
-      if (!res.ok) throw new Error('Delete failed');
-      this.libraryRevision += 1;
+      const data = await res.json().catch(() => null);
+      this.assertWorkspace(generation);
+      if (!res.ok) throw new ApiHttpError(res.status, data?.error || `Could not delete bookmark (HTTP ${res.status}).`);
+      if (data?.success !== true || data.id !== id) {
+        throw new Error('The server did not confirm the deletion. Reload to verify it.');
+      }
+      this.recordConfirmedWrite(id);
       return true;
-    } catch (err) {
-      if (cacheGeneration !== this.workspaceGeneration) throw err;
-      if (this.isAuthenticationError(err)) throw err;
-      const cache = this.readOfflineLinks(cacheKeys).filter(l => l.id !== id);
-      this.writeOfflineLinks(cacheKeys, cache);
-      return true;
-    }
+    });
   }
 
   // Batch operations
-  static async batchAction(ids: string[], action: string, value?: any): Promise<boolean> {
+  static async batchAction(ids: string[], action: string, value?: unknown): Promise<boolean> {
+    return this.withWrite(ids, () => this.applyBatch(ids, action, value));
+  }
+
+  private static async applyBatch(ids: string[], action: string, value: unknown): Promise<boolean> {
     try {
       const keys = this.currentCacheKeys();
       const selected = new Set(ids);
