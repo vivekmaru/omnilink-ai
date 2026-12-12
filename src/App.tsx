@@ -18,7 +18,7 @@ import { LinkCard } from './components/LinkCard';
 import { LinkListView } from './components/LinkListView';
 import { AddLinkModal } from './components/AddLinkModal';
 import { ToastContainer, ToastMessage } from './components/Toast';
-import { ApiAuthenticationError, ApiHttpError, ApiService, isLocalDraft, sameBookmarkVersion } from './services/api';
+import { ApiAuthenticationError, ApiHttpError, ApiService, attachReader, isLocalDraft } from './services/api';
 import { useRoute } from './hooks/useRoute';
 import { clearFeedFilter, defaultLibraryFilters, hasLibraryFilters, matchesLinkFilters } from './utils/libraryFilters';
 import { linkPath, settingsPath, SettingsSection } from './utils/route';
@@ -39,7 +39,6 @@ import {
   FilterState,
   LinkItem,
   PlatformType,
-  ReaderSnapshot,
   ReadStatus,
   RssFeed,
   SystemStats,
@@ -581,12 +580,8 @@ export default function App() {
     if (!isLocalDraft(updated)) refreshStats(ApiService.getWorkspaceGeneration());
   };
 
-  const handleReaderLoaded = useCallback((source: LinkItem, snapshot: ReaderSnapshot, updatedAt = source.updatedAt, readerVersion = source.readerVersion) => {
-    // Reader requests can finish after a refresh or an edit. Only attach the
-    // body to its original bookmark, preserving the current metadata.
-    const attach = (item: LinkItem) => sameBookmarkVersion(item, source)
-      ? { ...item, updatedAt, readerSnapshot: snapshot, readerVersion }
-      : item;
+  const handleReaderLoaded = useCallback((source: LinkItem, confirmed: LinkItem) => {
+    const attach = (item: LinkItem) => attachReader(item, source, confirmed);
     setLinks(items => items.map(attach));
     setSelectedLink(item => item && attach(item));
   }, []);

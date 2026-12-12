@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ApiHttpError, ApiService } from '../src/services/api';
+import { ApiHttpError, ApiService, attachReader } from '../src/services/api';
 import type { LinkItem } from '../src/types';
 
 const active: LinkItem = {
@@ -140,11 +140,11 @@ describe('workspace backup client', () => {
   });
 
   it('stores a confirmed capture with the new version and invalidates the old listing validator', async () => {
-    const captured = { ...active, readerVersion: 'new-copy', updatedAt: '2026-03-01T00:00:00Z', readerSnapshot: article };
+    const captured = { ...active, category: 'Server category', readerVersion: 'new-copy', updatedAt: '2026-03-01T00:00:00Z', readerSnapshot: article };
     const requests = mockFetch(response([active], '"cards"'), Response.json({ link: captured, snapshot: article }),
       response([{ ...captured, readerSnapshot: undefined }], '"new"'));
     await ApiService.fetchAllLinks({ view: 'library' });
-    expect(await ApiService.captureReaderSnapshot(active)).toEqual(captured);
+    expect(await ApiService.captureReaderSnapshot(active)).toEqual({ link: captured, needsReload: false });
     expect(ApiService.getLocalCache()).toEqual([captured]);
     expect((await ApiService.fetchAllLinks({ view: 'library' })).links[0].readerSnapshot).toEqual(article);
     expect(new Headers(requests.mock.calls[2][1]?.headers).has('if-none-match')).toBe(false);
@@ -156,6 +156,48 @@ describe('workspace backup client', () => {
     mockFetch(Response.json({ link: captured }));
     await ApiService.captureReaderSnapshot(active);
     expect(ApiService.getLocalCache()).toEqual([captured]);
+  });
+
+  it.each(['2026-02-01T00:00:00Z', '2026-02-02T00:00:00Z'])('attaches the confirmed capture while preserving edits at %s', async updatedAt => {
+    const confirmed = { ...active, readerVersion: 'r1', updatedAt: '2026-02-01T00:00:00Z' };
+    const current = { ...confirmed, updatedAt, category: 'Changed during capture' };
+    const saved = { ...confirmed, readerSnapshot: article };
+    const expected = { ...current, readerSnapshot: article };
+    ApiService.setLocalCache([current]);
+    mockFetch(Response.json({ link: saved }));
+    const result = await ApiService.captureReaderSnapshot(active);
+    expect(result.needsReload).toBe(false);
+    expect(attachReader(current, active, result.link)).toEqual(expected);
+    expect(ApiService.getLocalCache()).toEqual([expected]);
+  });
+
+  it('only attaches a capture to a conflicting listing after the server confirms the version', async () => {
+    const mid = { ...active, updatedAt: '2026-02-01T00:00:00Z' };
+    const confirmed = { ...active, readerVersion: 'r1', updatedAt: '2026-02-02T00:00:00Z' };
+    const saved = { ...confirmed, readerSnapshot: article };
+    ApiService.setLocalCache([mid]);
+    mockFetch(Response.json({ link: saved }), response([confirmed], '"confirmed"'));
+    const { link: result, needsReload } = await ApiService.captureReaderSnapshot(active);
+    expect(needsReload).toBe(true);
+    expect(attachReader(mid, active, result)).toBe(mid);
+    const [fresh] = (await ApiService.fetchAllLinks({ fresh: true, view: 'library' })).links;
+    ApiService.cacheReader(result, article);
+    expect(attachReader(fresh, result, result)).toEqual(saved);
+    expect(ApiService.getLocalCache()).toEqual([saved]);
+  });
+
+  it('never resurrects a deletion or replaces a newer copy with a late capture', async () => {
+    const captured = { ...active, readerVersion: 'r1', readerSnapshot: article };
+    const replacement = { ...captured, readerVersion: 'r2', readerSnapshot: { ...article, contentMarkdown: 'Newer' } };
+    mockFetch(Response.json({ link: captured }), Response.json({ link: captured }));
+    ApiService.setLocalCache([replacement]);
+    const result = await ApiService.captureReaderSnapshot(active);
+    expect(result.needsReload).toBe(true);
+    expect(attachReader(replacement, active, result.link)).toBe(replacement);
+    expect(ApiService.getLocalCache()).toEqual([replacement]);
+    ApiService.setLocalCache([]);
+    await ApiService.captureReaderSnapshot(active);
+    expect(ApiService.getLocalCache()).toEqual([]);
   });
 
   it('discards a replaced article even when the restore preserved the ID, URL and timestamps', async () => {
@@ -181,7 +223,7 @@ describe('workspace backup client', () => {
       if (value.includes('oversized')) throw new Error('Quota exceeded');
       set(key, value);
     });
-    expect((await ApiService.captureReaderSnapshot(legacy)).readerSnapshot).toEqual(captured.readerSnapshot);
+    expect((await ApiService.captureReaderSnapshot(legacy)).link.readerSnapshot).toEqual(captured.readerSnapshot);
     expect(ApiService.getLocalCache()).toEqual([saved, { ...legacy, localDraft: false, readerVersion: 'second' }]);
   });
 
