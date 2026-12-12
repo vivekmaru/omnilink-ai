@@ -11,8 +11,8 @@ import {
   ArrowLeft,
   RotateCw,
 } from 'lucide-react';
-import { LinkItem, ReadStatus, ReaderSnapshot } from '../types';
-import { ApiAuthenticationError, ApiHttpError, ApiService, isLocalDraft } from '../services/api';
+import { LinkItem, ReadStatus } from '../types';
+import { ApiAuthenticationError, ApiHttpError, ApiService, canAttachReader, isLocalDraft } from '../services/api';
 import { analyzeAndSuggestTags } from '../services/autoTagging';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
@@ -20,7 +20,7 @@ interface LinkArticlePageProps {
   link: LinkItem;
   onBack: () => void;
   onUpdateLink: (updated: LinkItem) => void;
-  onReaderLoaded: (source: LinkItem, snapshot: ReaderSnapshot, updatedAt?: string, readerVersion?: string) => void;
+  onReaderLoaded: (source: LinkItem, confirmed: LinkItem) => void;
   onReloadLibrary: () => Promise<boolean>;
   onOpenExportModal?: (link: LinkItem) => void;
 }
@@ -64,7 +64,7 @@ export const LinkArticlePage: React.FC<LinkArticlePageProps> = ({
   const [copiedSnippetIdx, setCopiedSnippetIdx] = useState<number | null>(null);
 
   const [readerCapturing, setReaderCapturing] = useState(false);
-  const [readerCaptureFailed, setReaderCaptureFailed] = useState(false);
+  const [captureError, setCaptureError] = useState<'capture' | 'reload' | null>(null);
   const [readerFailure, setReaderFailure] = useState<{ version: string; reload: boolean } | null>(null);
   const [readerLoadAttempt, setReaderLoadAttempt] = useState(0);
   const [copiedReaderMd, setCopiedReaderMd] = useState(false);
@@ -100,7 +100,7 @@ export const LinkArticlePage: React.FC<LinkArticlePageProps> = ({
     const isCurrent = () => !controller.signal.aborted && workspaceGeneration === ApiService.getWorkspaceGeneration();
     void ApiService.fetchSavedReader(source, controller.signal).then(
       snapshot => {
-        if (isCurrent()) onReaderLoaded(source, snapshot);
+        if (isCurrent()) onReaderLoaded(source, { ...source, readerSnapshot: snapshot });
       },
       error => {
         const reload = error instanceof ApiHttpError && (error.status === 404 || error.status === 409);
@@ -152,14 +152,27 @@ export const LinkArticlePage: React.FC<LinkArticlePageProps> = ({
 
   const handleCaptureReaderSnapshot = async () => {
     setReaderCapturing(true);
-    setReaderCaptureFailed(false);
+    setCaptureError(null);
     try {
-      const updated = await ApiService.captureReaderSnapshot(link);
+      const { link: updated, needsReload } = await ApiService.captureReaderSnapshot(link);
       if (workspaceGeneration !== ApiService.getWorkspaceGeneration()) return;
-      if (updated.readerSnapshot) onReaderLoaded(link, updated.readerSnapshot, updated.updatedAt, updated.readerVersion);
-      else setReaderCaptureFailed(true);
+      const current = previousLink.current;
+      if (needsReload || !canAttachReader(current, link, updated)) {
+        // The listing changed during extraction. Revalidate before attaching
+        // the body, even when the bookmark still has the same URL.
+        const refreshed = await onReloadLibrary();
+        if (workspaceGeneration !== ApiService.getWorkspaceGeneration()) return;
+        if (!refreshed) {
+          setCaptureError('reload');
+          return;
+        }
+        if (updated.readerSnapshot) ApiService.cacheReader(updated, updated.readerSnapshot);
+        onReaderLoaded(updated, updated);
+      } else {
+        onReaderLoaded(link, updated);
+      }
     } catch {
-      if (workspaceGeneration === ApiService.getWorkspaceGeneration()) setReaderCaptureFailed(true);
+      if (workspaceGeneration === ApiService.getWorkspaceGeneration()) setCaptureError('capture');
     } finally {
       setReaderCapturing(false);
     }
@@ -244,15 +257,17 @@ export const LinkArticlePage: React.FC<LinkArticlePageProps> = ({
     }
   };
 
-  const handleReloadAfterSaveError = async () => {
+  const handleReloadLibrary = async () => {
     const generation = ApiService.getWorkspaceGeneration();
     setIsReloading(true);
     setReloadFailed(false);
     try {
       const refreshed = await onReloadLibrary();
       if (generation !== ApiService.getWorkspaceGeneration()) return;
-      if (refreshed) setSaveError(null);
-      else setReloadFailed(true);
+      if (refreshed) {
+        setSaveError(null);
+        setCaptureError(error => error === 'reload' ? null : error);
+      } else setReloadFailed(true);
     } finally {
       setIsReloading(false);
     }
@@ -377,7 +392,7 @@ export const LinkArticlePage: React.FC<LinkArticlePageProps> = ({
                   )}
                 </div>
               </>
-            ) : shouldLoadReader ? (
+            ) : captureError === 'reload' ? null : shouldLoadReader ? (
               <div className={readerNoticeClass}>
                 <BookOpen className="w-6 h-6 mx-auto text-slate-400" aria-hidden="true" />
                 {readerFailure?.version === readerVersion ? (
@@ -423,7 +438,15 @@ export const LinkArticlePage: React.FC<LinkArticlePageProps> = ({
                 )}
               </div>
             )}
-            {readerCaptureFailed && (
+            {captureError === 'reload' && (
+              <p role="alert" className="text-sm text-slate-600 dark:text-slate-300">
+                Article saved. Reload the library to see the latest copy.
+                <button type="button" disabled={isReloading} className="ml-2 text-accent hover:underline" onClick={handleReloadLibrary}>
+                  Reload library
+                </button>
+              </p>
+            )}
+            {captureError === 'capture' && (
               <p role="alert" className="text-sm text-slate-600 dark:text-slate-300">
                 {link.readerSnapshot ? 'Couldn’t refresh the saved article.' : 'Couldn’t save the article text.'}
               </p>
@@ -607,7 +630,7 @@ export const LinkArticlePage: React.FC<LinkArticlePageProps> = ({
                   {saveError === 'unconfirmed' && (
                     <button
                       type="button"
-                      onClick={handleReloadAfterSaveError}
+                      onClick={handleReloadLibrary}
                       disabled={isReloading}
                       className="text-accent hover:underline disabled:opacity-40 cursor-pointer"
                     >

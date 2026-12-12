@@ -53,8 +53,25 @@ interface RepositorySnapshot {
   view?: 'library';
 }
 
-export function sameBookmarkVersion(a: LinkItem, b: LinkItem): boolean {
+function sameBookmarkVersion(a: LinkItem, b: LinkItem): boolean {
   return a.id === b.id && a.url === b.url && a.updatedAt === b.updatedAt && a.readerVersion === b.readerVersion;
+}
+
+function sameReaderVersion(a: LinkItem, b: LinkItem): boolean {
+  return a.id === b.id && a.url === b.url && !!a.readerVersion && a.readerVersion === b.readerVersion &&
+    (a.readerVersion !== 'legacy' || a.updatedAt === b.updatedAt);
+}
+
+export function canAttachReader(current: LinkItem, source: LinkItem, confirmed: LinkItem): boolean {
+  return !isLocalDraft(current) && (sameBookmarkVersion(current, source) || sameReaderVersion(current, confirmed));
+}
+
+// A concurrent listing may already show the version returned by capture.
+// Only the reader fields come from the response. Keep current edits intact.
+export function attachReader(current: LinkItem, source: LinkItem, confirmed: LinkItem): LinkItem {
+  if (!canAttachReader(current, source, confirmed)) return current;
+  const updatedAt = sameReaderVersion(current, confirmed) ? current.updatedAt : confirmed.updatedAt;
+  return { ...current, updatedAt, readerVersion: confirmed.readerVersion, readerSnapshot: confirmed.readerSnapshot };
 }
 
 // Old offline saves used this text before an explicit draft marker existed.
@@ -1261,12 +1278,12 @@ export class ApiService {
     return data.snapshot;
   }
 
-  private static cacheReader(link: LinkItem, snapshot: ReaderSnapshot): void {
+  static cacheReader(link: LinkItem, snapshot: ReaderSnapshot): void {
     const keys = this.currentCacheKeys();
     const cached = this.readRepository(keys.repository);
     const key = cached ? keys.repository : keys.links;
     const links = cached?.links ?? this.readLinksFromKey(keys.links);
-    const item = links.find(entry => sameBookmarkVersion(entry, link));
+    const item = links.find(entry => sameReaderVersion(entry, link));
     if (key && item?.readerVersion && !isLocalDraft(item)) {
       item.readerSnapshot = snapshot;
       try {
@@ -1290,7 +1307,7 @@ export class ApiService {
   }
 
   // Force capture fresh offline reader snapshot
-  static async captureReaderSnapshot(link: LinkItem): Promise<LinkItem> {
+  static async captureReaderSnapshot(link: LinkItem): Promise<{ link: LinkItem; needsReload: boolean }> {
     return this.withWrite([link.id], async () => {
       const generation = this.workspaceGeneration;
       const res = await this.request(`/api/links/${encodeURIComponent(link.id)}/reader/snapshot`, { method: 'POST' });
@@ -1301,12 +1318,23 @@ export class ApiService {
           typeof updated.readerSnapshot?.contentMarkdown !== 'string') {
         throw new Error('The server did not confirm the saved article.');
       }
+      updated.readerVersion ??= 'legacy';
       markServerBookmark(updated);
-      const { readerSnapshot, ...metadata } = updated;
-      metadata.readerVersion ??= 'legacy';
-      this.recordConfirmedWrite(link.id, metadata);
-      this.cacheReader(metadata, readerSnapshot);
-      return updated;
+      const current = this.getLocalCache().find(item => item.id === link.id);
+      // A listing can reach the cache before React renders it.
+      const needsReload = !!current && !canAttachReader(current, link, updated);
+      if (current && !needsReload) {
+        const { readerSnapshot, ...metadata } = sameReaderVersion(current, updated)
+          ? attachReader(current, link, updated)
+          : updated;
+        this.recordConfirmedWrite(link.id, metadata);
+        this.cacheReader(metadata, readerSnapshot);
+      } else {
+        // A replacement or deletion supersedes this response. Never put the
+        // previous bookmark back into the cache.
+        this.libraryRevision += 1;
+      }
+      return { link: updated, needsReload };
     });
   }
   // Service tokens (multi-user mode, workspace owner sessions only)
