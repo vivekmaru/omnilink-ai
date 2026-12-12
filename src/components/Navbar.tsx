@@ -1,15 +1,5 @@
-import React, { useEffect, useRef } from 'react';
-import {
-  Search,
-  Sparkles,
-  Plus,
-  Menu,
-  X,
-  LayoutGrid,
-  List,
-  Keyboard,
-} from 'lucide-react';
-import { ViewMode } from '../types';
+import React, { useRef } from 'react';
+import { Search, Plus, Menu, X, MessageCircleQuestion } from 'lucide-react';
 
 interface HeaderProps {
   searchQuery: string;
@@ -17,162 +7,75 @@ interface HeaderProps {
   onOpenAddModal: () => void;
   onOpenAskRepo: () => void;
   onToggleMobileSidebar: () => void;
-  onOpenShortcutsHelp?: () => void;
-  currentView: ViewMode;
-  onViewChange: (mode: ViewMode) => void;
+  sidebarOpen: boolean;
 }
 
 export const Navbar: React.FC<HeaderProps> = ({
-  searchQuery,
-  onSearchChange,
-  onOpenAddModal,
-  onOpenAskRepo,
-  onToggleMobileSidebar,
-  onOpenShortcutsHelp,
-  currentView,
-  onViewChange,
+  searchQuery, onSearchChange, onOpenAddModal, onOpenAskRepo, onToggleMobileSidebar, sidebarOpen,
 }) => {
-  const searchInputRef = useRef<HTMLInputElement>(null);
-
-  // Global Keyboard Shortcuts: ⌘K or / for search, ⌘J for Ask AI, N for Add Link, ? or ⌘/ for Help
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      const isInput =
-        document.activeElement?.tagName === 'INPUT' ||
-        document.activeElement?.tagName === 'TEXTAREA';
-
-      if ((e.key === '/' || ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k')) && !isInput) {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
-        e.preventDefault();
-        onOpenAskRepo();
-      } else if (
-        (e.key === '?' && !isInput) ||
-        ((e.metaKey || e.ctrlKey) && e.key === '/')
-      ) {
-        e.preventDefault();
-        onOpenShortcutsHelp?.();
-      } else if (e.key.toLowerCase() === 'n' && !isInput && !e.metaKey && !e.ctrlKey) {
-        e.preventDefault();
-        onOpenAddModal();
-      } else if (e.key === 'Escape') {
-        if (document.activeElement === searchInputRef.current) {
-          onSearchChange('');
-          searchInputRef.current?.blur();
-        }
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onOpenAskRepo, onOpenAddModal, onOpenShortcutsHelp, onSearchChange]);
+  const search = useRef<HTMLInputElement>(null);
 
   return (
-    <header
-      className="sticky top-0 z-30 px-3 sm:px-8 py-2.5 sm:py-3 flex items-center justify-between gap-2 sm:gap-4 border-b backdrop-blur-md transition-colors"
-      style={{
-        backgroundColor: 'var(--bg)',
-        borderColor: 'var(--card-border)',
-      }}
-    >
-      {/* Left: Mobile Toggle & Dominant Editorial Search Field */}
-      <div className="flex items-center gap-1.5 sm:gap-3 flex-1 min-w-0 max-w-xl">
-        <button
-          onClick={onToggleMobileSidebar}
-          className="md:hidden p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-black/5 dark:hover:bg-white/5 transition-colors shrink-0"
-          aria-label="Toggle navigation menu"
-        >
-          <Menu className="w-4 h-4" />
-        </button>
-
-        <div className="relative flex-1 min-w-0 search-container">
-          <Search className="w-3.5 sm:w-4 h-3.5 sm:h-4 absolute left-1 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
-          <input
-            id="navbar-search-input"
-            ref={searchInputRef}
-            type="text"
-            value={searchQuery}
-            onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Search links"
-            className="w-full pl-6 sm:pl-7 pr-8 sm:pr-16 py-1 bg-transparent border-b border-transparent focus:border-accent text-sm sm:text-[15px] text-slate-900 dark:text-ink placeholder:text-slate-400/80 dark:placeholder:text-slate-500 outline-none transition-all"
-          />
-
-          <div className="absolute right-1 top-1/2 -translate-y-1/2 flex items-center gap-1">
-            {searchQuery ? (
-              <button
-                onClick={() => {
-                  onSearchChange('');
-                  searchInputRef.current?.focus();
-                }}
-                className="p-1 rounded text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors"
-                title="Clear search (Esc)"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            ) : (
-              <span className="hidden sm:inline-flex items-center text-xs text-slate-400 dark:text-slate-500 bg-black/5 dark:bg-white/10 px-1.5 py-0.5 rounded border border-black/5 dark:border-white/5">
-                ⌘K
-              </span>
-            )}
-          </div>
-        </div>
+    <header className="flex shrink-0 items-center gap-1 sm:gap-3 p-2 sm:px-6 sm:py-4 xl:px-8 border-b border-[var(--card-border)]">
+      <button
+        onClick={onToggleMobileSidebar}
+        className="md:hidden grid size-10 place-items-center rounded-lg hover:bg-raised-hover shrink-0"
+        aria-label="Toggle navigation menu"
+        aria-expanded={sidebarOpen}
+        aria-controls="main-sidebar"
+      >
+        <Menu className="size-5" />
+      </button>
+      <div className="flex flex-1 min-w-0 max-w-xl mr-auto items-center rounded-lg bg-surface border border-[var(--input-border)] focus-within:border-accent focus-within:ring-1 focus-within:ring-accent">
+        <Search className="shrink-0 size-4 ml-3 text-[var(--ink-muted)]" />
+        <input
+          id="navbar-search-input"
+          ref={search}
+          type="text"
+          value={searchQuery}
+          onChange={(e) => onSearchChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key !== 'Escape' || e.nativeEvent.isComposing) return;
+            e.stopPropagation();
+            if (searchQuery) onSearchChange('');
+            else e.currentTarget.blur();
+          }}
+          placeholder="Search links"
+          aria-label="Search links"
+          className="flex-1 min-w-0 h-10 px-2 text-base sm:text-sm placeholder:text-[var(--ink-muted)] outline-none"
+        />
+        {searchQuery ? (
+          <button
+            onClick={() => { onSearchChange(''); search.current?.focus(); }}
+            className="grid place-items-center size-9 text-[var(--ink-muted)] hover:text-ink"
+            title="Clear search (Esc)"
+          >
+            <X className="size-4" />
+          </button>
+        ) : (
+          <kbd className="hidden lg:block text-xs px-2 py-0.5 mr-2 text-[var(--ink-muted)] rounded border border-[var(--input-border)]">/</kbd>
+        )}
       </div>
-
-      {/* Middle: Integrated Canonical View Switcher */}
-      <div className="hidden lg:flex items-center p-0.5 rounded-lg bg-black/5 dark:bg-white/5 border border-black/5 dark:border-white/5">
-        <button
-          onClick={() => onViewChange('grid')}
-          title="Grid (1)"
-          className={`px-3 py-1.5 rounded-md text-xs font-medium flex items-center gap-1.5 transition-all ${
-            currentView === 'grid'
-              ? 'bg-white dark:bg-surface text-slate-900 dark:text-ink shadow-xs font-semibold'
-              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-          }`}
-        >
-          <LayoutGrid className="w-3.5 h-3.5" />
-          <span>Grid</span>
-        </button>
-        <button
-          onClick={() => onViewChange('list')}
-          title="List (2)"
-          className={`px-3 py-1.5 rounded-md text-xs font-medium flex items-center gap-1.5 transition-all ${
-            currentView === 'list'
-              ? 'bg-white dark:bg-surface text-slate-900 dark:text-ink shadow-xs font-semibold'
-              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-          }`}
-        >
-          <List className="w-3.5 h-3.5" />
-          <span>List</span>
-        </button>
-      </div>
-
-      {/* Right: Distilled Tools Menu & Primary Actions */}
-      <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
-        {/* Ask AI */}
-        <button
-          id="btn-ask-repo-ai"
-          onClick={onOpenAskRepo}
-          className="flex items-center gap-1.5 px-2.5 py-1.5 sm:px-3.5 sm:py-1.5 rounded-md text-xs font-medium transition-colors bg-transparent hover:bg-black/5 dark:hover:bg-white/5 text-slate-800 dark:text-slate-200 border border-black/10 dark:border-white/10 shrink-0"
-          title="Ask a question about your links (⌘J)"
-        >
-          <Sparkles className="w-3.5 h-3.5 text-accent" />
-          <span className="font-medium whitespace-nowrap">Ask AI</span>
-          <span className="hidden sm:inline-flex text-xs text-slate-400 dark:text-slate-500">
-            ⌘J
-          </span>
-        </button>
-
-        {/* Add link */}
-        <button
-          id="btn-add-new-link"
-          onClick={onOpenAddModal}
-          className="flex items-center gap-1.5 px-3 py-1.5 sm:px-4 sm:py-1.5 rounded-md text-xs font-semibold transition-all bg-accent hover:bg-accent-hover text-on-accent shrink-0"
-          title="Add link (N)"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          <span className="whitespace-nowrap">Add link</span>
-        </button>
-      </div>
+      <button
+        id="btn-ask-repo-ai"
+        onClick={onOpenAskRepo}
+        className="flex items-center justify-center gap-2 h-10 min-w-10 sm:px-3 rounded-lg text-sm font-medium hover:bg-raised-hover"
+        title="Ask a question about your links"
+        aria-label="Ask AI"
+      >
+        <MessageCircleQuestion className="size-5 sm:size-4" />
+        <span className="hidden sm:inline">Ask AI</span>
+      </button>
+      <button
+        id="btn-add-new-link"
+        onClick={onOpenAddModal}
+        className="flex items-center justify-center gap-1.5 h-10 min-w-10 min-[380px]:px-3 sm:px-4 rounded-lg text-sm font-semibold bg-accent hover:bg-accent-hover text-on-accent"
+        title="Add link (N)"
+        aria-label="Add link"
+      >
+        <Plus className="size-5 sm:size-4" />
+        <span className="hidden min-[380px]:inline">Add link</span>
+      </button>
     </header>
   );
 };
