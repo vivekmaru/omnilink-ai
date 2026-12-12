@@ -1,24 +1,6 @@
-import React, { useState } from 'react';
-import {
-  ExternalLink,
-  Star,
-  Clock,
-  Github,
-  MessageSquare,
-  Instagram,
-  Youtube,
-  Twitter,
-  FileText,
-  Copy,
-  Check,
-  Code2,
-  Quote,
-  Sparkles,
-  CheckCircle2,
-  Circle,
-  Rss,
-} from 'lucide-react';
-import { LinkItem, PlatformType } from '../types';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Check, Copy, ExternalLink, Star } from 'lucide-react';
+import type { LinkItem } from '../types';
 
 interface LinkListViewProps {
   links: LinkItem[];
@@ -30,6 +12,40 @@ interface LinkListViewProps {
   onToggleFavorite: (id: string, current: boolean) => void;
 }
 
+const action = 'inline-flex size-9 items-center justify-center rounded-md hover:bg-raised hover:text-accent focus-visible:outline-accent';
+const checkbox = 'size-4 cursor-pointer accent-accent focus-visible:outline-accent';
+const statusLabels = { read: 'Read', reading: 'Reading', unread: 'Unread' };
+
+// Keep clipboard feedback local so copying a URL doesn't redraw the entire list.
+function CopyLink({ url, title }: { url: string; title: string }) {
+  const [result, setResult] = useState<'copied' | 'failed' | null>(null);
+  useEffect(() => {
+    if (!result) return;
+    const timeout = window.setTimeout(() => setResult(null), 2000);
+    return () => window.clearTimeout(timeout);
+  }, [result]);
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(url);
+      setResult('copied');
+    } catch {
+      setResult('failed');
+    }
+  }
+
+  return (
+    <button type="button" onClick={copy} className={action} title="Copy link" aria-label={`Copy link for ${title}`}>
+      {result === 'copied' ? <Check className="size-4 text-accent" /> : <Copy className="size-4" />}
+      {result && (
+        <span role="status" className={result === 'copied' ? 'sr-only' : 'absolute right-full z-10 rounded-md bg-ink px-2 py-1 whitespace-nowrap text-surface'}>
+          {result === 'copied' ? 'Link copied' : 'Couldn’t copy link'}
+        </span>
+      )}
+    </button>
+  );
+}
+
 export const LinkListView: React.FC<LinkListViewProps> = ({
   links,
   selectedIds,
@@ -39,212 +55,111 @@ export const LinkListView: React.FC<LinkListViewProps> = ({
   onOpenDetail,
   onToggleFavorite,
 }) => {
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-
-  const handleCopy = (e: React.MouseEvent, id: string, url: string) => {
-    e.stopPropagation();
-    navigator.clipboard.writeText(url);
-    setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 1500);
-  };
-
-  const getPlatformIcon = (platform: PlatformType) => {
-    switch (platform) {
-      case 'github':
-        return <Github className="w-3.5 h-3.5 text-slate-400" />;
-      case 'reddit_post':
-      case 'reddit_comment':
-        return <MessageSquare className="w-3.5 h-3.5 text-amber-500" />;
-      case 'instagram_short':
-        return <Instagram className="w-3.5 h-3.5 text-rose-500" />;
-      case 'youtube':
-        return <Youtube className="w-3.5 h-3.5 text-red-500" />;
-      case 'twitter_x':
-        return <Twitter className="w-3.5 h-3.5 text-sky-500" />;
-      case 'paper':
-        return <FileText className="w-3.5 h-3.5 text-emerald-500" />;
-      default:
-        return <FileText className="w-3.5 h-3.5 text-accent" />;
-    }
-  };
-
-  const isAllSelected = links.length > 0 && selectedIds.length === links.length;
+  const selected = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const allSelected = links.length > 0 && selected.size === links.length;
 
   return (
-    <div
-      className="border rounded-2xl overflow-hidden shadow-2xs"
-      style={{
-        backgroundColor: 'var(--card-bg)',
-        borderColor: 'var(--card-border)',
-      }}
-    >
-      <div className="overflow-x-auto">
-        <table className="w-full text-left text-xs">
-          <thead className="bg-black/[0.02] dark:bg-white/[0.02] border-b border-slate-200 dark:border-white/10 font-semibold text-xs text-slate-500 dark:text-slate-400">
-            <tr>
-              <th className="p-3.5 w-10 text-center">
+    <div className="@container rounded-xl border border-(--card-border) bg-surface text-xs text-(--ink-muted)">
+      {/* Explicit roles preserve table semantics when rows use CSS Grid for layout. */}
+      <table role="table" aria-label="Bookmarks" className="bookmark-list w-full text-left">
+        <thead role="rowgroup" className="border-b border-(--card-border) [&_th]:font-medium">
+          <tr role="row">
+            <th role="columnheader" scope="col">
+              <label className="flex h-10 cursor-pointer items-center justify-center">
                 <input
                   type="checkbox"
-                  checked={isAllSelected}
-                  onChange={() => (isAllSelected ? onClearSelection() : onSelectAll())}
-                  className="rounded border-slate-300 dark:border-white/20 text-accent focus:ring-0 cursor-pointer accent-accent"
+                  aria-label="Select all bookmarks"
+                  className={checkbox}
+                  checked={allSelected}
+                  ref={(node) => {
+                    if (node) node.indeterminate = selected.size > 0 && !allSelected;
+                  }}
+                  onChange={allSelected ? onClearSelection : onSelectAll}
                 />
-              </th>
-              <th className="p-3.5 w-8"></th>
-              <th className="p-3.5">Title & Summary</th>
-              <th className="p-3.5 w-32">Category</th>
-              <th className="p-3.5 w-36">Tags</th>
-              <th className="p-3.5 w-28">Status</th>
-              <th className="p-3.5 w-24 text-right">Actions</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-100 dark:divide-white/[0.04]">
-            {links.map((link) => {
-              const isSelected = selectedIds.includes(link.id);
-              return (
-                <tr
-                  key={link.id}
-                  onClick={() => onOpenDetail(link)}
-                  className={`group hover:bg-slate-50 dark:hover:bg-white/[0.03] cursor-pointer transition-colors ${
-                    isSelected ? 'bg-accent/10' : ''
-                  }`}
-                >
-                  <td className="p-3.5 text-center" onClick={(e) => e.stopPropagation()}>
+              </label>
+            </th>
+            <th role="columnheader" scope="col" aria-label="Starred" />
+            <th role="columnheader" scope="col" className="pl-1 @xl:pl-3">Title</th>
+            <th role="columnheader" scope="col" className="hidden @3xl:table-cell">Category</th>
+            <th role="columnheader" scope="col" className="hidden @5xl:table-cell">Tags</th>
+            <th role="columnheader" scope="col" className="hidden @xl:table-cell">Status</th>
+            <th role="columnheader" scope="col" className="@md:pr-3 @md:text-right">
+              <span className="sr-only @md:not-sr-only">Actions</span>
+            </th>
+          </tr>
+        </thead>
+        <tbody role="rowgroup" className="divide-y divide-(--card-border)">
+          {links.map((link) => {
+            const isSelected = selected.has(link.id);
+            const title = link.title || link.url;
+            const status = statusLabels[link.readStatus] ?? 'Unread';
+            const summary = link.summary?.tldr || link.aiSummary?.tldr || link.description || link.url;
+            const tags = link.tags?.join(', ');
+            return (
+              <tr
+                role="row"
+                key={link.id}
+                onClick={() => onOpenDetail(link)}
+                className={isSelected ? 'cursor-pointer bg-accent/10' : 'cursor-pointer hover:bg-accent/5'}
+              >
+                <td role="cell" onClick={(event) => event.stopPropagation()}>
+                  <label className="flex h-10 cursor-pointer items-center justify-center">
                     <input
                       type="checkbox"
+                      aria-label={`Select ${title}`}
                       checked={isSelected}
                       onChange={() => onToggleSelectId(link.id)}
-                      className="rounded border-slate-300 dark:border-white/20 text-accent focus:ring-0 cursor-pointer accent-accent"
+                      className={checkbox}
                     />
-                  </td>
-
-                  <td className="p-3.5 text-center" onClick={(e) => e.stopPropagation()}>
-                    <button
-                      onClick={() => onToggleFavorite(link.id, !!link.isFavorite)}
-                      className="text-slate-400 hover:text-amber-500 dark:text-slate-500 dark:hover:text-amber-400 transition-colors"
-                    >
-                      <Star
-                        className={`w-3.5 h-3.5 ${
-                          link.isFavorite ? 'fill-amber-400 text-amber-400' : ''
-                        }`}
-                      />
-                    </button>
-                  </td>
-
-                  <td className="p-3.5 max-w-md">
-                    <div className="flex items-start gap-2.5">
-                      <div className="mt-0.5 shrink-0">{getPlatformIcon(link.platform)}</div>
-                      <div className="space-y-1 min-w-0">
-                        <div className="text-base font-semibold text-slate-900 dark:text-slate-100 group-hover:text-accent transition-colors truncate">
-                          {link.title || link.url}
-                        </div>
-                        <div className="text-xs text-slate-600 dark:text-slate-300 line-clamp-1">
-                          {link.summary?.tldr || link.aiSummary?.tldr || link.description || 'Saved link'}
-                        </div>
-
-                        {/* Mini Insight Pills */}
-                        <div className="flex items-center gap-1.5 pt-0.5">
-                          {(link.isRssFeedItem || link.feedTitle) && (
-                            <span className="inline-flex items-center gap-1 text-xs text-slate-600 dark:text-slate-400 bg-black/5 dark:bg-white/5 border border-black/5 dark:border-white/5 px-1.5 py-0.2 rounded font-medium">
-                              <Rss className="w-2.5 h-2.5 text-slate-400" /> {link.feedTitle || 'RSS'}
-                            </span>
-                          )}
-                          {((link.summary?.codeSnippets && link.summary.codeSnippets.length > 0) ||
-                            (link.aiSummary?.codeSnippets && link.aiSummary.codeSnippets.length > 0)) && (
-                            <span className="inline-flex items-center gap-1 text-xs text-slate-600 dark:text-slate-400 bg-black/5 dark:bg-white/5 border border-black/5 dark:border-white/5 px-1.5 py-0.2 rounded font-medium">
-                              <Code2 className="w-2.5 h-2.5 text-slate-400" /> code
-                            </span>
-                          )}
-                          {(link.summary?.quotes?.[0] || link.summary?.quote || link.aiSummary?.quote) && (
-                            <span className="inline-flex items-center gap-1 text-xs text-slate-600 dark:text-slate-400 bg-black/5 dark:bg-white/5 border border-black/5 dark:border-white/5 px-1.5 py-0.2 rounded font-medium">
-                              <Quote className="w-2.5 h-2.5 text-slate-400" /> quote
-                            </span>
-                          )}
-                          {((link.summary?.keyTakeaways && link.summary.keyTakeaways.length > 0) ||
-                            (link.aiSummary?.takeaways && link.aiSummary.takeaways.length > 0)) && (
-                            <span className="inline-flex items-center gap-1 text-xs text-accent-hover dark:text-accent bg-accent/10 border border-accent/20 px-1.5 py-0.2 rounded font-semibold">
-                              <Sparkles className="w-2.5 h-2.5" /> insights
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  </td>
-
-                  <td className="p-3.5">
-                    {link.category ? (
-                      <span className="text-xs px-2 py-0.5 rounded-md bg-slate-100 dark:bg-white/5 text-slate-700 dark:text-slate-300 font-medium">
-                        {link.category}
-                      </span>
-                    ) : (
-                      <span className="text-slate-400 text-xs">—</span>
-                    )}
-                  </td>
-
-                  <td className="p-3.5">
-                    <div className="flex flex-wrap gap-1">
-                      {link.tags?.slice(0, 2).map((t) => (
-                        <span
-                          key={t}
-                          className="text-xs px-1.5 py-0.2 rounded bg-slate-100 dark:bg-white/[0.04] text-slate-600 dark:text-slate-300 font-medium"
-                        >
-                          #{t}
-                        </span>
-                      ))}
-                      {link.tags && link.tags.length > 2 && (
-                        <span className="text-xs text-slate-400">
-                          +{link.tags.length - 2}
-                        </span>
-                      )}
-                    </div>
-                  </td>
-
-                  <td className="p-3.5">
-                    {link.readStatus === 'read' ? (
-                      <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2 py-0.5 rounded-md">
-                        <CheckCircle2 className="w-2.5 h-2.5" /> Read
-                      </span>
-                    ) : link.readStatus === 'reading' ? (
-                      <span className="inline-flex items-center gap-1 text-xs font-medium text-accent-hover dark:text-accent bg-accent/10 border border-accent/20 px-2 py-0.5 rounded-md">
-                        <span className="w-1.5 h-1.5 rounded-full bg-accent" /> Reading
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 bg-black/5 dark:bg-white/5 border border-black/5 dark:border-white/5 px-2 py-0.5 rounded-md">
-                        <span className="w-1.5 h-1.5 rounded-full bg-amber-500/80" /> Unread
-                      </span>
-                    )}
-                  </td>
-
-                  <td className="p-3.5 text-right" onClick={(e) => e.stopPropagation()}>
-                    <div className="flex items-center justify-end gap-1">
-                      <button
-                        onClick={(e) => handleCopy(e, link.id, link.url)}
-                        className="p-1.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
-                        title="Copy Link URL"
-                      >
-                        {copiedId === link.id ? (
-                          <Check className="w-3.5 h-3.5 text-emerald-500" />
-                        ) : (
-                          <Copy className="w-3.5 h-3.5" />
-                        )}
-                      </button>
-                      <a
-                        href={link.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="p-1.5 rounded-md text-slate-400 hover:text-accent hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
-                        title="Open Link"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                      </a>
-                    </div>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
+                  </label>
+                </td>
+                <td role="cell" onClick={(event) => event.stopPropagation()}>
+                  <button
+                    type="button"
+                    className={action}
+                    aria-label={`Star ${title}`}
+                    aria-pressed={!!link.isFavorite}
+                    title={link.isFavorite ? 'Remove star' : 'Star'}
+                    onClick={() => onToggleFavorite(link.id, !!link.isFavorite)}
+                  >
+                    <Star className={link.isFavorite ? 'size-4 fill-current text-amber-600 dark:text-amber-400' : 'size-4'} />
+                  </button>
+                </td>
+                <td role="cell" className="py-3 pr-1 pl-1 @xl:pr-6 @xl:pl-3">
+                  <button
+                    type="button"
+                    title={title}
+                    className="line-clamp-2 min-h-6 w-full text-left text-sm font-semibold wrap-anywhere text-ink hover:text-accent focus-visible:outline-accent @xl:line-clamp-1 @xl:text-[15px]"
+                  >
+                    {title}
+                  </button>
+                  <p className="mt-0.5 truncate @xl:text-[13px]">
+                    <span className="@xl:hidden">{status} · </span>
+                    {link.feedTitle && `${link.feedTitle} · `}
+                    {summary}
+                  </p>
+                </td>
+                <td role="cell" className="hidden truncate pr-4 @3xl:table-cell" title={link.category}>
+                  {link.category || '—'}
+                </td>
+                <td role="cell" className="hidden truncate pr-4 @5xl:table-cell" title={tags}>
+                  {tags || '—'}
+                </td>
+                <td role="cell" className="hidden font-medium @xl:table-cell">
+                  <span className={link.readStatus === 'reading' ? 'text-accent' : undefined}>{status}</span>
+                </td>
+                <td role="cell" className="relative @md:pr-2" onClick={(event) => event.stopPropagation()}>
+                  <CopyLink url={link.url} title={title} />
+                  <a href={link.url} target="_blank" rel="noopener noreferrer" className={action}
+                    aria-label={`Open ${title} in a new tab`} title="Open in a new tab">
+                    <ExternalLink className="size-4" />
+                  </a>
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
     </div>
   );
 };

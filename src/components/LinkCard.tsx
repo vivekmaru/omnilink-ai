@@ -1,22 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
-import {
-  ExternalLink,
-  Star,
-  Github,
-  MessageSquare,
-  Instagram,
-  Youtube,
-  Twitter,
-  FileText,
-  Copy,
-  Check,
-  MoreHorizontal,
-  CheckSquare,
-  Trash2,
-  Archive,
-  RotateCw,
-} from 'lucide-react';
-import { LinkItem, PlatformType } from '../types';
+import React, { useLayoutEffect, useRef, useState } from 'react';
+import { ExternalLink, Star, FileText, Copy, Check, CheckSquare, Trash2, Archive, RotateCw } from 'lucide-react';
+import type { LinkItem, PlatformType } from '../types';
 
 interface LinkCardProps {
   link: LinkItem;
@@ -30,304 +14,224 @@ interface LinkCardProps {
   onExportMarkdown?: (link: LinkItem) => void;
 }
 
-export const LinkCard: React.FC<LinkCardProps> = ({
-  link,
-  isSelected = false,
-  onToggleSelect,
-  onSelect,
-  onToggleFavorite,
-  onToggleArchive,
-  onDelete,
-  onReExtractAI,
-  onExportMarkdown,
-}) => {
-  const [copied, setCopied] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
+const sources: Partial<Record<PlatformType, string>> = {
+  github: 'GitHub', reddit_post: 'Reddit', reddit_comment: 'Reddit', instagram_short: 'Instagram',
+  youtube: 'YouTube', twitter_x: 'X / Twitter', paper: 'Paper',
+};
+
+function sourceName(link: LinkItem) {
+  const label = link.feedTitle || sources[link.platform];
+  if (label) return label;
+  try {
+    return new URL(link.url).hostname.replace(/^www[.]/, '') || 'Article';
+  } catch {
+    return 'Article';
+  }
+}
+
+// Keep menu state, listeners and icons out of the thousands of closed cards.
+function CardMenu({
+  link, isSelected, onToggleSelect, onToggleFavorite, onToggleArchive, onDelete,
+  onReExtractAI, onExportMarkdown, setMenuOpen,
+}: LinkCardProps & { setMenuOpen: (open: boolean) => void }) {
   const menuRef = useRef<HTMLDivElement>(null);
+  const [copyLabel, setCopyLabel] = useState('Copy link');
 
-  useEffect(() => {
-    if (!menuOpen) return;
-    const close = (e: MouseEvent) => {
-      if (!menuRef.current?.contains(e.target as Node)) setMenuOpen(false);
+  useLayoutEffect(() => {
+    const menu = menuRef.current!;
+    const trigger = menu.previousElementSibling as HTMLButtonElement;
+    const bounds = trigger.getBoundingClientRect();
+    const pane = menu.closest('.bookmark-grid')?.parentElement?.getBoundingClientRect();
+    const above = bounds.top - (pane?.top ?? 0) - 8;
+    const below = (pane?.bottom ?? window.innerHeight) - bounds.bottom - 8;
+    const flip = below < menu.scrollHeight && above > below;
+    menu.style.maxHeight = Math.max(0, flip ? above : below) + 'px';
+    menu.style.top = (trigger.offsetTop + (flip ? -menu.offsetHeight : trigger.offsetHeight)) + 'px';
+    menu.querySelector<HTMLElement>('[role="menuitem"]')?.focus({ preventScroll: true });
+
+    const outside = (event: Event) => {
+      const target = event.target as Node;
+      if (!menu.contains(target) && !trigger.contains(target)) setMenuOpen(false);
     };
-    document.addEventListener('mousedown', close);
-    return () => document.removeEventListener('mousedown', close);
-  }, [menuOpen]);
+    document.addEventListener('mousedown', outside);
+    document.addEventListener('focusin', outside);
+    return () => {
+      document.removeEventListener('mousedown', outside);
+      document.removeEventListener('focusin', outside);
+    };
+  }, [setMenuOpen]);
 
-  const handleCopy = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    navigator.clipboard.writeText(link.url);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
-  };
-
-  const handleStar = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    onToggleFavorite(link.id, !!link.isFavorite);
-  };
-
-  const handleArchive = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    onToggleArchive(link.id, !!link.isArchived);
+  function close() {
+    (menuRef.current?.previousElementSibling as HTMLElement | null)?.focus({ preventScroll: true });
     setMenuOpen(false);
-  };
+  }
 
-  const handleDelete = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    onDelete(link.id);
-    setMenuOpen(false);
-  };
+  function run(action: () => void) {
+    close();
+    action();
+  }
 
-  const handleReExtract = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (onReExtractAI) {
-      onReExtractAI(link.id);
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(link.url);
+      setCopyLabel('Copied');
+    } catch {
+      setCopyLabel('Copy failed. Retry');
     }
-    setMenuOpen(false);
-  };
+  }
 
-  // Platform metadata with disciplined neutral tones
-  const getPlatformMeta = (platform: PlatformType) => {
-    switch (platform) {
-      case 'github':
-        return {
-          name: 'GitHub',
-          icon: <Github className="w-3 h-3 text-slate-500 dark:text-slate-400" />,
-        };
-      case 'reddit_post':
-      case 'reddit_comment':
-        return {
-          name: 'Reddit',
-          icon: <MessageSquare className="w-3 h-3 text-slate-500 dark:text-slate-400" />,
-        };
-      case 'instagram_short':
-        return {
-          name: 'Instagram',
-          icon: <Instagram className="w-3 h-3 text-slate-500 dark:text-slate-400" />,
-        };
-      case 'youtube':
-        return {
-          name: 'YouTube',
-          icon: <Youtube className="w-3 h-3 text-slate-500 dark:text-slate-400" />,
-        };
-      case 'twitter_x':
-        return {
-          name: 'X / Twitter',
-          icon: <Twitter className="w-3 h-3 text-slate-500 dark:text-slate-400" />,
-        };
-      case 'paper':
-        return {
-          name: 'Paper',
-          icon: <FileText className="w-3 h-3 text-slate-500 dark:text-slate-400" />,
-        };
-      default:
-        return {
-          name: 'Article',
-          icon: <FileText className="w-3 h-3 text-slate-500 dark:text-slate-400" />,
-        };
+  function navigate(event: React.KeyboardEvent<HTMLDivElement>) {
+    const items: HTMLElement[] = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+    const index = items.indexOf(document.activeElement as HTMLElement);
+    switch (event.key) {
+      case 'Escape': close(); break;
+      case 'ArrowDown': items[(index + 1) % items.length].focus(); break;
+      case 'ArrowUp': items[(index + items.length - 1) % items.length].focus(); break;
+      case 'Home': items[0].focus(); break;
+      case 'End': items[items.length - 1].focus(); break;
+      default: return;
     }
-  };
-
-  const platformMeta = getPlatformMeta(link.platform);
-
-  // Unread is the default, so it gets no marker; only progress is spelled out
-  const statusLabel =
-    link.readStatus === 'read' ? 'Read' : link.readStatus === 'reading' ? 'Reading' : null;
+    event.preventDefault();
+    event.stopPropagation();
+  }
 
   const menuItemClass =
-    'w-full px-3 py-1.5 flex items-center gap-2 text-slate-700 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/5 transition-colors';
+    'w-full px-3 py-2 flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/5 focus-visible:bg-black/5 dark:focus-visible:bg-white/5';
 
   return (
     <div
-      id={`link-card-${link.id}`}
-      // Shift-click selects cards; stop the browser from also selecting the text between them
-      onMouseDown={(e) => {
-        if (e.shiftKey) e.preventDefault();
-      }}
-      onClick={(e) => {
-        if (e.shiftKey || e.metaKey || e.ctrlKey) {
-          e.preventDefault();
-          onToggleSelect(link.id);
-          return;
-        }
-        onSelect(link);
-      }}
-      className={`group relative flex flex-col p-4 rounded-lg border transition-colors duration-150 cursor-pointer ${
-        isSelected
-          ? 'border-accent/50 bg-accent/[0.06]'
-          : 'border-black/[0.08] dark:border-white/[0.08] hover:border-black/[0.16] dark:hover:border-white/[0.16] hover:bg-black/[0.015] dark:hover:bg-white/[0.02]'
-      } ${menuOpen ? 'z-30' : ''} animate-card-entrance ${link.isArchived ? 'opacity-60' : ''}`}
+      ref={menuRef}
+      role="menu"
+      aria-label={link.title || link.url}
+      className="absolute right-2 w-48 overflow-y-auto py-1 rounded-xl bg-surface border border-black/10 dark:border-white/10 shadow-xl text-sm cursor-default"
+      onKeyDown={navigate}
+      onClick={(e) => e.stopPropagation()}
     >
-      <div className="space-y-1.5">
-        {/* Title on the left, star and menu in a fixed spot on the right */}
-        <div className="flex items-start justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0 flex-1">
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onToggleSelect(link.id);
-              }}
-              className={`bookmark-toggle relative -ml-0.5 mr-1 w-4 h-4 shrink-0 rounded border items-center justify-center transition-colors cursor-pointer after:absolute after:size-6 ${
-                isSelected
-                  ? 'bg-accent border-accent text-on-accent'
-                  : 'border-slate-300 dark:border-white/30 bg-black/5 dark:bg-white/5'
-              }`}
-              title={isSelected ? 'Deselect' : 'Select'}
-              aria-label={isSelected ? 'Deselect' : 'Select'}
-            >
-              {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
-            </button>
-
-            <h3
-              className={`min-w-0 text-[0.95rem] font-semibold leading-snug line-clamp-2 [overflow-wrap:anywhere] ${
-                link.readStatus === 'read'
-                  ? 'text-slate-500 dark:text-slate-400'
-                  : 'text-slate-900 dark:text-ink'
-              }`}
-            >
-              {link.title || link.url}
-            </h3>
-          </div>
-
-          <div className="flex items-center gap-0.5 shrink-0" onClick={(e) => e.stopPropagation()}>
-            {link.isFavorite && (
-              <button
-                type="button"
-                onClick={handleStar}
-                className="p-1.5 rounded-lg text-amber-400 hover:bg-black/5 dark:hover:bg-white/5 transition-colors"
-                title="Remove star"
-                aria-label="Remove star"
-              >
-                <Star className="w-3.5 h-3.5 fill-current" />
-              </button>
-            )}
-
-            <div className="relative" ref={menuRef}>
-              <button
-                type="button"
-                onClick={() => setMenuOpen(!menuOpen)}
-                className={`p-1.5 rounded-lg transition-colors hover:bg-black/5 dark:hover:bg-white/5 ${
-                  menuOpen
-                    ? 'text-slate-700 dark:text-slate-200 bg-black/5 dark:bg-white/5'
-                    : 'text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
-                }`}
-                title="Actions"
-                aria-label="Actions"
-                aria-haspopup="menu"
-                aria-expanded={menuOpen}
-              >
-                <MoreHorizontal className="w-4 h-4" />
-              </button>
-
-              {menuOpen && (
-                <div
-                  role="menu"
-                  className="absolute right-0 top-8 z-20 w-48 py-1.5 rounded-xl bg-white dark:bg-surface border border-slate-200 dark:border-white/10 shadow-xl text-xs"
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  <a
-                    role="menuitem"
-                    href={link.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={() => setMenuOpen(false)}
-                    className={menuItemClass}
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                    <span>Open original</span>
-                  </a>
-                  <button type="button" role="menuitem" onClick={handleCopy} className={menuItemClass}>
-                    {copied ? (
-                      <Check className="w-3.5 h-3.5 text-emerald-500" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" />
-                    )}
-                    <span>{copied ? 'Copied' : 'Copy link'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={(e) => {
-                      handleStar(e);
-                      setMenuOpen(false);
-                    }}
-                    className={menuItemClass}
-                  >
-                    <Star className="w-3.5 h-3.5" />
-                    <span>{link.isFavorite ? 'Remove star' : 'Star'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={(e) => {
-                      setMenuOpen(false);
-                      onToggleSelect(link.id);
-                    }}
-                    className={menuItemClass}
-                  >
-                    <CheckSquare className="w-3.5 h-3.5" />
-                    <span>{isSelected ? 'Deselect' : 'Select'}</span>
-                  </button>
-                  <div className="my-1 border-t border-slate-100 dark:border-white/5" />
-                  <button type="button" role="menuitem" onClick={handleArchive} className={menuItemClass}>
-                    <Archive className="w-3.5 h-3.5" />
-                    <span>{link.isArchived ? 'Unarchive' : 'Archive'}</span>
-                  </button>
-                  {onExportMarkdown && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setMenuOpen(false);
-                        onExportMarkdown(link);
-                      }}
-                      className={menuItemClass}
-                    >
-                      <FileText className="w-3.5 h-3.5" />
-                      <span>Export Markdown</span>
-                    </button>
-                  )}
-                  {onReExtractAI && (
-                    <button type="button" role="menuitem" onClick={handleReExtract} className={menuItemClass}>
-                      <RotateCw className="w-3.5 h-3.5" />
-                      <span>Re-extract AI</span>
-                    </button>
-                  )}
-                  <div className="my-1 border-t border-slate-100 dark:border-white/5" />
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={handleDelete}
-                    className="w-full px-3 py-1.5 flex items-center gap-2 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/20 transition-colors"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>Delete</span>
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-
-        <p className="text-sm leading-relaxed text-slate-600 dark:text-slate-400 line-clamp-2">
-          {link.summary?.tldr || link.aiSummary?.tldr || link.description || 'No description available.'}
-        </p>
-
-        {/* Source, read time and progress in one quiet line */}
-        <p className="flex items-center gap-1.5 pt-0.5 text-xs text-slate-500 dark:text-slate-400 min-w-0">
-          <span className="truncate">{link.feedTitle || platformMeta.name}</span>
-          {link.aiSummary?.estimatedReadTimeMinutes && (
-            <span className="shrink-0">· {link.aiSummary.estimatedReadTimeMinutes} min read</span>
-          )}
-          {statusLabel && (
-            <span className={`shrink-0 ${link.readStatus === 'reading' ? 'text-accent' : ''}`}>
-              · {statusLabel}
-            </span>
-          )}
-        </p>
-      </div>
+      <a
+        role="menuitem"
+        href={link.url}
+        target="_blank"
+        rel="noopener noreferrer"
+        onClick={() => close()}
+        className={menuItemClass}
+      >
+        <ExternalLink className="w-3.5 h-3.5" />
+        <span>Open original</span>
+      </a>
+      <button type="button" role="menuitem" onClick={copy} className={menuItemClass}>
+        {copyLabel === 'Copied' ? (
+          <Check className="w-3.5 h-3.5 text-emerald-500" />
+        ) : (
+          <Copy className="w-3.5 h-3.5" />
+        )}
+        <span aria-live="polite">{copyLabel}</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        onClick={() => run(() => onToggleFavorite(link.id, !!link.isFavorite))}
+        className={menuItemClass}
+      >
+        <Star className="w-3.5 h-3.5" />
+        <span>{link.isFavorite ? 'Remove star' : 'Star'}</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        onClick={() => run(() => onToggleSelect(link.id))}
+        className={menuItemClass}
+      >
+        <CheckSquare className="w-3.5 h-3.5" />
+        <span>{isSelected ? 'Deselect' : 'Select'}</span>
+      </button>
+      <div className="my-1 border-t border-slate-100 dark:border-white/5" />
+      <button type="button" role="menuitem" onClick={() => run(() => onToggleArchive(link.id, !!link.isArchived))} className={menuItemClass}>
+        <Archive className="w-3.5 h-3.5" />
+        <span>{link.isArchived ? 'Unarchive' : 'Archive'}</span>
+      </button>
+      {onExportMarkdown && (
+        <button
+          type="button"
+          role="menuitem"
+          onClick={() => run(() => onExportMarkdown(link))}
+          className={menuItemClass}
+        >
+          <FileText className="w-3.5 h-3.5" />
+          <span>Export Markdown</span>
+        </button>
+      )}
+      {onReExtractAI && (
+        <button type="button" role="menuitem" onClick={() => run(() => onReExtractAI(link.id))} className={menuItemClass}>
+          <RotateCw className="w-3.5 h-3.5" />
+          <span>Re-extract AI</span>
+        </button>
+      )}
+      <div className="my-1 border-t border-slate-100 dark:border-white/5" />
+      <button
+        type="button"
+        role="menuitem"
+        onClick={() => run(() => onDelete(link.id))}
+        className="w-full px-3 py-1.5 flex items-center gap-2 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/20 transition-colors"
+      >
+        <Trash2 className="w-3.5 h-3.5" />
+        <span>Delete</span>
+      </button>
     </div>
   );
-};
+}
+
+export function LinkCard(props: LinkCardProps) {
+  const { link, isSelected, onSelect, onToggleSelect, onToggleFavorite } = props;
+  const [menuOpen, setMenuOpen] = useState(false);
+  const summary = link.summary?.tldr || link.aiSummary?.tldr || link.description;
+  const minutes = link.aiSummary?.estimatedReadTimeMinutes || link.readerSnapshot?.readingTimeMinutes;
+  const status = link.readStatus === 'read' ? 'Read' : link.readStatus === 'reading' ? 'Reading' : '';
+  const metadata = [sourceName(link), minutes && minutes > 0 && `${minutes} min read`, status].filter(Boolean).join('  ·  ');
+
+  return (
+    <article
+      id={`link-card-${link.id}`}
+      onMouseDown={(e) => { if (e.shiftKey) e.preventDefault(); }}
+      onClick={(e) => {
+        if (e.shiftKey || e.metaKey || e.ctrlKey) onToggleSelect(link.id);
+        else onSelect(link);
+      }}
+      className={`bookmark-card animate-card-entrance ${isSelected ? 'is-selected' : ''} ${menuOpen ? 'z-30' : ''}`}
+    >
+      <button
+        type="button"
+        onClick={(e) => { e.stopPropagation(); onToggleSelect(link.id); }}
+        className="bookmark-toggle"
+        aria-label={isSelected ? 'Deselect' : 'Select'}
+      >
+        {isSelected && <Check className="size-3 stroke-[3]" />}
+      </button>
+      <h3 className="flex-1 min-w-0 font-semibold leading-snug">
+        <button type="button" className="text-left line-clamp-2 [overflow-wrap:anywhere]">{link.title || link.url}</button>
+      </h3>
+      {link.isFavorite && (
+        <button
+          type="button"
+          onClick={(e) => { e.stopPropagation(); onToggleFavorite(link.id, true); }}
+          className="bookmark-icon text-amber-700 dark:text-amber-400"
+          aria-label="Remove star"
+          title="Remove star"
+        >
+          <Star className="size-4 fill-current" />
+        </button>
+      )}
+      <button
+        type="button"
+        onClick={(e) => { e.stopPropagation(); setMenuOpen(!menuOpen); }}
+        className="bookmark-icon bookmark-actions"
+        title="Actions"
+        aria-label="Actions"
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
+      />
+      {menuOpen && <CardMenu {...props} setMenuOpen={setMenuOpen} />}
+      {summary && <p className="w-full line-clamp-2 [overflow-wrap:anywhere] text-sm leading-relaxed">{summary}</p>}
+      <footer className="w-full truncate text-xs tabular-nums" title={metadata}>{metadata}</footer>
+    </article>
+  );
+}

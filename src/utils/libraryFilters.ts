@@ -36,3 +36,12 @@ export function matchesLinkFilters(link: LinkItem, filters: FilterState): boolea
     (!filters.onlyFavorites || link.isFavorite)
   );
 }
+
+// Keep the same reference when every selection is visible so unrelated
+// updates and sorting don't invalidate the memoized grid.
+export function visibleSelection(ids: string[], results: Pick<LinkItem, 'id'>[]): string[] {
+  if (!ids.length) return ids;
+  const visible = new Set(results.map(({ id }) => id));
+  const remaining = ids.filter((id) => visible.has(id));
+  return remaining.length === ids.length ? ids : remaining;
+}

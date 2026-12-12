@@ -21,7 +21,7 @@ import { ToastContainer, ToastMessage } from './components/Toast';
 import { ApiAuthenticationError, ApiHttpError, ApiService, attachReader, isLocalDraft } from './services/api';
 import { useRoute } from './hooks/useRoute';
 import { rememberLibraryScroll, restoreLibraryScroll, type LibraryScroll } from './utils/libraryScroll';
-import { clearFeedFilter, defaultLibraryFilters, hasLibraryFilters, matchesLinkFilters } from './utils/libraryFilters';
+import { clearFeedFilter, defaultLibraryFilters, hasLibraryFilters, matchesLinkFilters, visibleSelection } from './utils/libraryFilters';
 import { linkPath, settingsPath, SettingsSection } from './utils/route';
 import { canManageServiceTokens, useSession } from './components/AuthGate';
 
@@ -120,8 +120,7 @@ export default function App() {
   const [selectedFeedTitle, setSelectedFeedTitle] = useState('');
 
   // Selection for Batch Actions
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const [selection, setSelectedIds] = useState<string[]>([]);
 
   // Modals state
   const [addModalOpen, setAddModalOpen] = useState(false);
@@ -147,6 +146,7 @@ export default function App() {
   const rssRequestRef = useRef(0);
 
   const handleLibraryNavigation = useCallback((updates: Partial<FilterState>) => {
+    setCurrentView((view) => view === 'cluster' ? 'grid' : view);
     setFilters((previous) => ({
       ...previous,
       ...(previous.feedId ? clearFeedFilter : {}),
@@ -158,14 +158,83 @@ export default function App() {
   const handleViewChange = useCallback((view: ViewMode) => {
     setCurrentView(view);
     if (view === 'cluster') {
-      setFilters((previous) => previous.feedId
-        ? { ...previous, ...clearFeedFilter }
-        : previous);
+      setSelectedIds([]);
+      setFilters((previous) => ({ ...previous, ...defaultLibraryFilters }));
     }
-  }, []);
+    if (route.name !== 'home') navigate('/');
+  }, [navigate, route.name]);
+
+  // A mobile drawer must stop blocking keyboard navigation after a resize.
+  useEffect(() => {
+    if (!mobileSidebarOpen) return;
+    const desktop = window.matchMedia('(min-width: 48rem)');
+    const close = () => setMobileSidebarOpen(false);
+    desktop.addEventListener('change', close);
+    document.querySelector<HTMLElement>('#main-sidebar button')?.focus();
+    return () => desktop.removeEventListener('change', close);
+  }, [mobileSidebarOpen]);
 
   // Pre-fill state for Add Link Modal (e.g. from URL params or Mobile Share)
   const [prefillData, setPrefillData] = useState<{ url?: string; title?: string; notes?: string }>({});
+
+  // Filter & Sort Pipeline
+  const filteredLinks = useMemo(() => {
+    const q = filters.searchQuery.trim().toLowerCase();
+    return links
+      .filter((link) => {
+        if (!matchesLinkFilters(link, filters)) return false;
+
+        // Search Query (covers title, URL, author, notes, tags, tldr, takeaways, code)
+        if (q) {
+          const matchTitle = link.title?.toLowerCase().includes(q);
+          const matchUrl = link.url?.toLowerCase().includes(q);
+          const matchAuthor = link.author?.toLowerCase().includes(q);
+          const matchNotes = link.notes?.toLowerCase().includes(q);
+          const matchTags = link.tags?.some((t) => t.toLowerCase().includes(q));
+          const matchTldr = link.aiSummary?.tldr?.toLowerCase().includes(q) || link.summary?.tldr?.toLowerCase().includes(q);
+          const matchTakeaways = (link.aiSummary?.takeaways || link.summary?.keyTakeaways)?.some((k) => k.toLowerCase().includes(q));
+          const matchCode = (link.aiSummary?.codeSnippets || link.summary?.codeSnippets)?.some((c) => c.toLowerCase().includes(q));
+
+          if (
+            !matchTitle &&
+            !matchUrl &&
+            !matchAuthor &&
+            !matchNotes &&
+            !matchTags &&
+            !matchTldr &&
+            !matchTakeaways &&
+            !matchCode
+          ) {
+            return false;
+          }
+        }
+
+        return true;
+      })
+      .sort((a, b) => {
+        switch (filters.sortBy) {
+          case 'oldest':
+            return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+          case 'aiScore':
+            return (b.aiScore || 0) - (a.aiScore || 0);
+          case 'readingTime':
+            return (
+              (a.aiSummary?.estimatedReadTimeMinutes || a.readingTimeMinutes || 0) -
+              (b.aiSummary?.estimatedReadTimeMinutes || b.readingTimeMinutes || 0)
+            );
+          case 'title':
+            return (a.title || '').localeCompare(b.title || '');
+          case 'newest':
+          default:
+            return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+        }
+      });
+  }, [links, filters]);
+  const selectedIds = useMemo(() => visibleSelection(selection, filteredLinks), [selection, filteredLinks]);
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  useLayoutEffect(() => {
+    if (selection !== selectedIds) setSelectedIds(selectedIds);
+  }, [selection, selectedIds]);
 
   // Global Keyboard Shortcuts Dispatcher
   useEffect(() => {
@@ -173,7 +242,16 @@ export default function App() {
     let lastKeyTime = 0;
 
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || addModalOpen) return;
+      if (mobileSidebarOpen) {
+        if (e.key === 'Escape') {
+          setMobileSidebarOpen(false);
+          requestAnimationFrame(() => document.querySelector<HTMLElement>('[aria-controls="main-sidebar"]')?.focus());
+        }
+        return;
+      }
       const isInput =
+        document.activeElement?.tagName === 'SELECT' ||
         document.activeElement?.tagName === 'INPUT' ||
         document.activeElement?.tagName === 'TEXTAREA' ||
         (document.activeElement as HTMLElement)?.isContentEditable;
@@ -197,12 +275,13 @@ export default function App() {
           setExportSingleLink(null);
           return;
         }
-        if (addModalOpen) {
-          setAddModalOpen(false);
-          return;
-        }
         if (askRepoModalOpen) {
           setAskRepoModalOpen(false);
+          return;
+        }
+        if (document.querySelector('[role="menu"], [role="dialog"], dialog[open]')) return;
+        if (route.name === 'home' && selectedIds.length && !isInput) {
+          setSelectedIds([]);
           return;
         }
         // Leave the article or Settings page last, and never while typing (unsaved notes).
@@ -210,6 +289,27 @@ export default function App() {
           goBack();
           return;
         }
+      }
+
+      if (isInput || analyticsModalOpen || shortcutsModalOpen || rssModalOpen || exportModalOpen ||
+          askRepoModalOpen || document.querySelector('[role="menu"], [role="dialog"], dialog[open]')) return;
+
+      const command = e.metaKey || e.ctrlKey;
+      if ((e.key === '/' && !command && !e.altKey) || (command && e.key.toLowerCase() === 'k')) {
+        e.preventDefault();
+        document.getElementById('navbar-search-input')?.focus();
+        return;
+      }
+      if (command && e.key.toLowerCase() === 'j') {
+        e.preventDefault();
+        setAskRepoModalOpen(true);
+        return;
+      }
+      if (!command && !e.altKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        setPrefillData({});
+        setAddModalOpen(true);
+        return;
       }
 
       // Help Dialog: '?' or 'Cmd/Ctrl + /'
@@ -224,7 +324,7 @@ export default function App() {
 
       // List View: Cmd/Ctrl + A selects all rows
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'a') {
-        if (currentView === 'list' && !isInput) {
+        if (route.name === 'home' && currentView === 'list') {
           e.preventDefault();
           if (selectedIds.length === filteredLinks.length && filteredLinks.length > 0) {
             setSelectedIds([]);
@@ -236,7 +336,7 @@ export default function App() {
       }
 
       // Analytics: Cmd/Ctrl + Shift + A (or Cmd/Ctrl + A when not in List view)
-      if ((e.metaKey || e.ctrlKey) && ((e.shiftKey && e.key.toLowerCase() === 'a') || (!e.shiftKey && e.key.toLowerCase() === 'a' && currentView !== 'list'))) {
+      if ((e.metaKey || e.ctrlKey) && ((e.shiftKey && e.key.toLowerCase() === 'a') || (!e.shiftKey && e.key.toLowerCase() === 'a' && route.name === 'home' && currentView !== 'list'))) {
         e.preventDefault();
         setAnalyticsModalOpen(true);
         return;
@@ -376,10 +476,10 @@ export default function App() {
     askRepoModalOpen,
     analyticsModalOpen,
     currentView,
-    filters,
+    mobileSidebarOpen,
     handleLibraryNavigation,
     handleViewChange,
-    links,
+    filteredLinks,
     selectedIds,
   ]);
 
@@ -409,7 +509,6 @@ export default function App() {
           notes: shareData.notes || '',
         });
         setAddModalOpen(true);
-        addToast('ai', `Saved from your phone: ${shareData.url.slice(0, 35)}…`);
         window.history.replaceState({}, document.title, window.location.pathname);
       }
     }
@@ -478,6 +577,7 @@ export default function App() {
   };
 
   const handleFilterChange = (updates: Partial<FilterState>) => {
+    if (currentView === 'cluster') setCurrentView('grid');
     setFilters((prev) => ({ ...prev, ...updates }));
   };
 
@@ -503,59 +603,7 @@ export default function App() {
     [links]
   );
 
-  // Filter & Sort Pipeline
-  const filteredLinks = useMemo(() => {
-    return links
-      .filter((link) => {
-        if (!matchesLinkFilters(link, filters)) return false;
-
-        // Search Query (covers title, URL, author, notes, tags, tldr, takeaways, code)
-        if (filters.searchQuery.trim()) {
-          const q = filters.searchQuery.toLowerCase();
-          const matchTitle = link.title?.toLowerCase().includes(q);
-          const matchUrl = link.url?.toLowerCase().includes(q);
-          const matchAuthor = link.author?.toLowerCase().includes(q);
-          const matchNotes = link.notes?.toLowerCase().includes(q);
-          const matchTags = link.tags?.some((t) => t.toLowerCase().includes(q));
-          const matchTldr = link.aiSummary?.tldr?.toLowerCase().includes(q) || link.summary?.tldr?.toLowerCase().includes(q);
-          const matchTakeaways = (link.aiSummary?.takeaways || link.summary?.keyTakeaways)?.some((k) => k.toLowerCase().includes(q));
-          const matchCode = (link.aiSummary?.codeSnippets || link.summary?.codeSnippets)?.some((c) => c.toLowerCase().includes(q));
-
-          if (
-            !matchTitle &&
-            !matchUrl &&
-            !matchAuthor &&
-            !matchNotes &&
-            !matchTags &&
-            !matchTldr &&
-            !matchTakeaways &&
-            !matchCode
-          ) {
-            return false;
-          }
-        }
-
-        return true;
-      })
-      .sort((a, b) => {
-        switch (filters.sortBy) {
-          case 'oldest':
-            return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
-          case 'aiScore':
-            return (b.aiScore || 0) - (a.aiScore || 0);
-          case 'readingTime':
-            return (
-              (a.aiSummary?.estimatedReadTimeMinutes || a.readingTimeMinutes || 0) -
-              (b.aiSummary?.estimatedReadTimeMinutes || b.readingTimeMinutes || 0)
-            );
-          case 'title':
-            return (a.title || '').localeCompare(b.title || '');
-          case 'newest':
-          default:
-            return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
-        }
-      });
-  }, [links, filters]);
+  const unavailable = !links.length && (syncStatus === 'offline' || syncStatus === 'error');
   const libraryFiltered = hasLibraryFilters(filters);
 
   // Event Handlers for Link Management
@@ -566,10 +614,10 @@ export default function App() {
   };
 
   const handleLinkAdded = (newLink: LinkItem) => {
-    setLinks((prev) => [newLink, ...prev]);
+    setLinks((prev) => prev.some((item) => item.id === newLink.id) ? prev : [newLink, ...prev]);
     if (isLocalDraft(newLink)) {
       setSyncStatus('offline');
-      addToast('info', 'Saved locally only; it will not sync automatically. Save again when connected.');
+      addToast('info', 'Saved on this device. Save again when connected to sync.');
       return;
     }
     addToast('success', 'Link saved');
@@ -791,7 +839,7 @@ export default function App() {
       started = true;
       if (generation !== ApiService.getWorkspaceGeneration()) return;
       if (!await runBatchAction(batchIds, 'delete')) return;
-      setLinks((prev) => prev.filter((link) => !batchIds.includes(link.id)));
+      setLinks((prev) => prev.filter((link) => !selectedIdSet.has(link.id)));
       addToast('success', `Deleted ${label}`);
       ApiService.fetchStats().then(setStats).catch(() => {});
     }, 6000);
@@ -814,7 +862,7 @@ export default function App() {
     const batchIds = [...selectedIds];
     if (!await runBatchAction(batchIds, 'markRead')) return;
     setLinks((prev) =>
-      prev.map((l) => (batchIds.includes(l.id) ? { ...l, readStatus: 'read' } : l))
+      prev.map((l) => (selectedIdSet.has(l.id) ? { ...l, readStatus: 'read' } : l))
     );
     addToast('success', `Marked ${batchIds.length} ${batchIds.length === 1 ? 'link' : 'links'} as read`);
     setSelectedIds([]);
@@ -826,7 +874,7 @@ export default function App() {
     const batchIds = [...selectedIds];
     if (!await runBatchAction(batchIds, 'markUnread')) return;
     setLinks((prev) =>
-      prev.map((l) => (batchIds.includes(l.id) ? { ...l, readStatus: 'unread' } : l))
+      prev.map((l) => (selectedIdSet.has(l.id) ? { ...l, readStatus: 'unread' } : l))
     );
     addToast('success', `Marked ${batchIds.length} ${batchIds.length === 1 ? 'link' : 'links'} as unread`);
     setSelectedIds([]);
@@ -838,7 +886,7 @@ export default function App() {
     const batchIds = [...selectedIds];
     if (!await runBatchAction(batchIds, 'setCategory', newCategory)) return;
     setLinks((prev) =>
-      prev.map((l) => (batchIds.includes(l.id) ? { ...l, category: newCategory } : l))
+      prev.map((l) => (selectedIdSet.has(l.id) ? { ...l, category: newCategory } : l))
     );
     addToast('success', `Moved ${batchIds.length} ${batchIds.length === 1 ? 'link' : 'links'} to ${newCategory}`);
     setSelectedIds([]);
@@ -881,7 +929,7 @@ export default function App() {
 
   return (
     <div
-      className="flex h-screen w-screen overflow-hidden font-sans transition-colors duration-150"
+      className="flex h-dvh w-full overflow-hidden font-sans transition-colors duration-150"
       style={{
         backgroundColor: 'var(--bg)',
         color: 'var(--ink)',
@@ -924,7 +972,7 @@ export default function App() {
       />
 
       {/* Main Content Pane */}
-      <div className="flex-1 flex flex-col h-screen overflow-hidden">
+      <div inert={mobileSidebarOpen} className="flex-1 flex flex-col min-w-0 overflow-hidden">
         {/* Cohesive Header Toolbar with Search and Action Buttons */}
         <Navbar
           searchQuery={filters.searchQuery}
@@ -937,10 +985,8 @@ export default function App() {
             setAddModalOpen(true);
           }}
           onOpenAskRepo={() => setAskRepoModalOpen(true)}
-          onOpenShortcutsHelp={() => setShortcutsModalOpen(true)}
-          onToggleMobileSidebar={() => setMobileSidebarOpen(!mobileSidebarOpen)}
-          currentView={currentView}
-          onViewChange={handleViewChange}
+          onToggleMobileSidebar={() => setMobileSidebarOpen(true)}
+          sidebarOpen={mobileSidebarOpen}
         />
 
         {route.name === 'settings' ? (
@@ -997,15 +1043,20 @@ export default function App() {
         ) : (
           <>
           {/* Detailed Filters & Sorters */}
-          {currentView !== 'cluster' && (
+          {currentView === 'cluster' ? (
+            <button className="self-start mx-4 sm:mx-8 mt-4 py-1 text-sm text-accent hover:underline" onClick={() => handleViewChange('grid')}>
+              ← Back to all links
+            </button>
+          ) : (
             <FilterBar
+              currentView={currentView}
+              onViewChange={handleViewChange}
               filters={filters}
               onFilterChange={handleFilterChange}
               feedTitle={rssFeeds.find((feed) => feed.id === filters.feedId)?.title ?? selectedFeedTitle}
               availableCategories={availableCategories}
               availableTags={availableTags}
               activeCount={filteredLinks.length}
-              totalCount={links.length}
             />
           )}
 
@@ -1103,72 +1154,47 @@ export default function App() {
           )}
 
           {/* Scrollable Main Content */}
-          <div ref={mainScrollRef} className="flex-1 overflow-y-auto p-3.5 sm:p-8">
+          <div ref={mainScrollRef} className="flex-1 overflow-y-auto px-3 py-1 pb-5 sm:px-6 xl:px-8">
             {loading ? (
               <div className="p-16 text-center space-y-3">
                 <div className="w-8 h-8 border-2 border-accent border-t-transparent rounded-full animate-spin mx-auto" />
                 <div className="text-xs text-slate-500 dark:text-slate-400">
-                  Loading OmniLink Repository...
+                  Loading your links…
                 </div>
               </div>
             ) : filteredLinks.length === 0 && currentView !== 'cluster' ? (
-              <div
-                className="p-8 sm:p-12 text-center border border-black/10 dark:border-white/10 rounded-2xl space-y-5 max-w-lg mx-auto shadow-sm mt-4 sm:mt-8 animate-card-entrance"
-                style={{ backgroundColor: 'var(--card-bg)' }}
-              >
-                <div className="w-14 h-14 rounded-2xl bg-accent/10 flex items-center justify-center mx-auto text-accent">
-                  <Search className="w-6 h-6" />
-                </div>
-                <div className="space-y-1.5">
-                  <h3 className="font-semibold text-xl text-slate-900 dark:text-slate-100">
-                    {libraryFiltered
-                      ? 'No Matching Links'
-                      : 'Your Repository is Ready'}
-                  </h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto leading-relaxed">
-                    {libraryFiltered
-                      ? 'No links match your active filters or query. Try resetting filters or adjusting terms.'
-                      : 'Extract web articles, GitHub repositories, Reddit threads, or YouTube videos with Gemini AI.'}
-                  </p>
-                </div>
-
-                <div className="flex items-center justify-center gap-3 pt-2">
-                  {libraryFiltered ? (
-                    <button
-                      onClick={() => handleFilterChange(defaultLibraryFilters)}
-                      className="px-4 py-2 bg-black/5 dark:bg-white/10 hover:bg-black/10 dark:hover:bg-white/15 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-200 transition-colors"
-                    >
-                      Clear filters
-                    </button>
+              <section className="mx-auto max-w-md px-4 py-12 sm:py-20 text-center">
+                {libraryFiltered && !unavailable
+                  ? <Search className="mx-auto size-6 text-accent" />
+                  : <Bookmark className="mx-auto size-6 text-accent" />}
+                <h2 className="mt-4 text-xl font-semibold">
+                  {unavailable ? 'Couldn’t load your links' : libraryFiltered ? 'No matching links' : 'Save a link for later'}
+                </h2>
+                <p className="mt-2 text-sm text-[var(--ink-muted)] leading-relaxed">
+                  {unavailable ? 'Check your connection and try again.'
+                    : libraryFiltered ? 'Try a different search or clear your filters to see all links.'
+                    : 'Paste a URL to start your reading list, or restore links from an OmniLink backup.'}
+                </p>
+                <div className="mt-5 flex flex-wrap justify-center gap-3 text-sm font-medium">
+                  {unavailable ? (
+                    <button className="rounded-lg bg-accent text-on-accent px-4 py-2" onClick={() => void loadData(true)}>Try again</button>
+                  ) : libraryFiltered ? (
+                    <button className="rounded-lg bg-accent text-on-accent px-4 py-2" onClick={() => handleFilterChange(defaultLibraryFilters)}>Clear filters</button>
                   ) : (
                     <>
                       <button
-                        onClick={() => {
-                          setPrefillData({});
-                          setAddModalOpen(true);
-                        }}
-                        className="flex items-center gap-1.5 px-4 py-2 bg-accent hover:bg-accent-hover text-on-accent text-xs font-semibold rounded-xl shadow-xs transition-all active:scale-95"
+                        className="flex items-center gap-1.5 rounded-lg bg-accent text-on-accent px-4 py-2"
+                        onClick={() => { setPrefillData({}); setAddModalOpen(true); }}
                       >
-                        <Plus className="w-3.5 h-3.5" />
-                        <span>Add link</span>
+                        <Plus className="size-4" /> Add link
                       </button>
-                      <button
-                        onClick={() => {
-                          setPrefillData({
-                            url: 'https://github.com/google/gemini-api',
-                            title: 'Google Gemini API Official Repository',
-                            notes: 'Official SDKs and examples for Gemini multimodal models',
-                          });
-                          setAddModalOpen(true);
-                        }}
-                        className="px-3 py-2 bg-black/5 dark:bg-white/5 hover:bg-black/10 dark:hover:bg-white/10 border border-black/5 dark:border-white/5 rounded-xl text-xs text-slate-700 dark:text-slate-300 transition-colors"
-                      >
-                        + Sample GitHub Repo
+                      <button className="rounded-lg px-3 py-2 hover:bg-raised-hover" onClick={() => openSettings('backup')}>
+                        Restore backup
                       </button>
                     </>
                   )}
                 </div>
-              </div>
+              </section>
             ) : (
               <>
                 {/* View 1: 3-Column Card Grid */}
@@ -1207,8 +1233,6 @@ export default function App() {
                     onClearSelection={() => setSelectedIds([])}
                     onOpenDetail={handleOpenDetail}
                     onToggleFavorite={handleToggleFavorite}
-                    onToggleArchive={handleToggleArchive}
-                    onDelete={handleDelete}
                   />
                 )}
 
@@ -1261,8 +1285,8 @@ export default function App() {
       </div>
 
       {/* Lazy Loaded Modals */}
-      <AddLinkModal
-        isOpen={addModalOpen}
+      {addModalOpen && <AddLinkModal
+        isOpen
         onClose={() => setAddModalOpen(false)}
         onLinkAdded={handleLinkAdded}
         onLinkUpdated={handleLinkUpdated}
@@ -1271,7 +1295,7 @@ export default function App() {
         initialUrl={prefillData.url}
         initialTitle={prefillData.title}
         initialNotes={prefillData.notes}
-      />
+      />}
 
       <React.Suspense fallback={null}>
         {askRepoModalOpen && (
@@ -1360,7 +1384,7 @@ export default function App() {
               }));
               setSelectedFeedTitle(feedTitle);
               setSelectedIds([]);
-              if (currentView === 'cluster') handleViewChange('grid');
+              if (currentView === 'cluster') setCurrentView('grid');
               savedLibraryScroll.current = { top: 0 };
               if (mainScrollRef.current) mainScrollRef.current.scrollTop = 0;
               if (route.name !== 'home') navigate('/');

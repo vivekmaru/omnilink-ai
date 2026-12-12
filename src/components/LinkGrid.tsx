@@ -36,7 +36,7 @@ export function LinkGrid(props: GridProps) {
 
   return (
     <div
-      className="bookmark-grid relative grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 sm:gap-4"
+      className="bookmark-grid relative grid grid-cols-1 min-[940px]:grid-cols-2 xl:grid-cols-3 gap-3 sm:gap-4"
       data-selecting={selectedIds.size > 0}
     >
       {cards}

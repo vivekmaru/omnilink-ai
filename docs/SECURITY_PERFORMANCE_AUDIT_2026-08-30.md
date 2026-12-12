@@ -5,7 +5,7 @@
 
 ## Engineering roadmap
 
-Updated 13 December 2026 against `4d3d238` and the grid selection branch. The August findings below describe the original system. Use [the current architecture](../ARCHITECTURE.md) for implemented behavior and the [product requirements](../PRD.md) for intended features.
+Updated 13 December 2026 against `72d57fc` and the library UI changes. The August findings below describe the original system. Use [the current architecture](../ARCHITECTURE.md) for implemented behavior and the [product requirements](../PRD.md) for intended features.
 
 OmniLink helps developers and researchers capture, read and retrieve links across the web app, extension, mobile and MCP clients. Preserving the library and isolating each workspace take priority over new retrieval features. Small work fits one component, medium work crosses components, and large work needs a migration or coordinated rollout.
 
@@ -91,10 +91,43 @@ Five paired trials compared the production build with `4d3d238` in headless Chro
 
 Keeping one hidden button per card increased the initial DOM from 117,316 to 124,816 elements. Median grid time from response completion to the second animation frame was 525 ms before and 460 ms after in this run. At 390, 1024 and 1440 pixels wide, Chromium also verified pointer targets, keyboard toggling, starring, filtered selection and return to the previous row.
 
+### Browser memory and library usability
+
+The grid keeps every matching bookmark in the document for browser Find. It uses fewer elements per card and mounts menu controls, icons and listeners only when a menu opens. The existing offscreen layout optimization and scroll restoration still apply.
+
+These are medians from three fresh headless Chromium contexts per production build on the same machine at 1440 × 900. The local fixture had 10,000 synthetic links, every fourth archived, every fifth starred and a mix of short and wrapping text. After the listing settled, each context ran `HeapProfiler.collectGarbage`, counted all document elements and read `Runtime.getHeapUsage`. Heap figures measure separate Chromium counters. Total process memory and physical phone performance remain unmeasured.
+
+| Measure | Before at `72d57fc` | After | Reduction |
+| --- | ---: | ---: | ---: |
+| Active bookmarks in the document | 7,500 | 7,500 | 0% |
+| Document elements | 124,816 | 57,314 | 54.1% |
+| JavaScript heap used, bytes | 45,002,280 | 22,802,092 | 49.3% |
+| Chromium embedder heap used, bytes | 84,409,528 | 46,077,448 | 45.4% |
+
+List view also keeps every bookmark mounted. A shared column layout lets Chromium skip layout of offscreen rows. The row minimum height includes its divider to prevent cumulative scroll drift. Using the same fixture, each run switched to List, waited for 7,500 rows and allowed 500 ms before garbage collection.
+
+| List measure | Before at `72d57fc` | After | Reduction |
+| --- | ---: | ---: | ---: |
+| Document elements | 292,829 | 195,328 | 33.3% |
+| JavaScript heap used, bytes | 92,572,180 | 72,015,584 | 22.2% |
+| Chromium embedder heap used, bytes | 471,810,080 | 145,479,128 | 69.2% |
+
+The following checks use disposable local data. For the scrolling checks, the fixture contains 1,000 links with 750 active cards.
+
+| Scenario | Action | Expected result |
+| --- | --- | --- |
+| Selection across filters | Select A, search for only B, switch to List, then clear search | Both checkboxes are clear. A stays deselected and batch actions cannot affect it. |
+| Narrow library | Open Topic clusters at 390 px, search for a saved title, then switch to List | Matching bookmarks appear. The layout switch remains reachable. |
+| Keyboard and scrolling | Scroll or jump down the grid, open Actions, press Escape, open a title and go back | Focus returns to Actions on Escape. The previous row returns within two pixels at 390, 1024 and 1440 px with short and mixed titles. |
+| List accessibility | Find the final title, select it, clear it, copy the URL, open with Enter and return | The title stays searchable. The selection header reflects the visible rows. Back restores the last row at 320, 390, 768, 1024 and 1440 px. |
+| Capture | At 320 × 480, open Add link and enter a duplicate URL. In bulk mode paste one saved URL and the same new URL twice | Save and Cancel stay visible. Exact matches offer merge or replace. Only one new bookmark is submitted. |
+| Recovery | Return HTTP 503 on the first listing with no cached data, restore the endpoint, then retry | A retry prompt leads to the library. An empty successful listing instead offers Add link and Restore backup. |
+
 ### Open work in priority order
 
 | Priority | Evidence and effect | Approach and dependency | Acceptance | Effort |
 | --- | --- | --- | --- | --- |
+| P1 | Large lists still mount one row per bookmark. Grid measurements cover desktop Chromium with simulated viewport widths. | Measure List alongside Grid on a lower-memory phone. Profile opening a bookmark, keyboard filtering and switching layouts before changing rendering strategy. | Record peak memory, interaction timings and scroll recovery with 750 and 7,500 active links. Check Find and keyboard access to the final title. | M |
 | P1 | A fresh offline launch cannot verify the session in `AuthGate`. The service worker caches public assets only. | Design read-only local access to previously saved snapshots while preserving a live identity check for hosted workspaces. Requires local-mode identification. | Open a cached article offline after restart on a trusted local device. A signed-out hosted user cannot open a cached library. | M |
 | P1 | Browser imports accept up to 50 MiB of decoded JSON. Larger libraries can exceed the limit. | Support staged, bounded imports with an explicit final commit. Depends on transactional restore and representative snapshot sizes. | Round trip a larger encrypted library. Interrupt before final commit and verify the original library is intact. | L |
 | P1 | Phase 1 and 2 still need deployed identity and outbound-network acceptance. | Use a staging identity provider and controlled networking fixtures under the [release checklist](PHASE_2_OUTBOUND_NETWORKING.md). | Verify two workspaces, revocation, denied destinations, bounded replies and redacted diagnostics. | M |

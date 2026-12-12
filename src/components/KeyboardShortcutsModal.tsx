@@ -78,7 +78,7 @@ const SHORTCUTS_DATA: ShortcutItem[] = [
     category: 'actions',
     title: 'Add link',
     description: 'Save a new link',
-    keys: [['N'], ['⌘', 'N']],
+    keys: [['N']],
     actionId: 'open-add-link',
   },
   {
