@@ -160,6 +160,18 @@ try {
   assert.ok(activeTag && allTag);
   assert.notEqual(activeTag, allTag);
   const conditional = (tag) => ({ headers: { 'If-None-Match': tag } });
+  const stats = await source.request('/api/stats', 200);
+  assert.deepEqual(stats.body, {
+    totalLinks: 2, unreadCount: 1, favoritesCount: 1, archivedCount: 1,
+    platformCounts: { article: 2 }, platformBreakdown: { article: 2 },
+    categoriesBreakdown: { 'Library smoke test': 2 },
+    topCategories: [{ category: 'Library smoke test', count: 2 }],
+    topTags: [{ tag: 'smoke', count: 2 }],
+  });
+  const statsTag = stats.headers.get('etag');
+  assert.ok(statsTag);
+  await source.request('/api/stats', 304, conditional(statsTag));
+  await source.request('/api/stats', 200, conditional(allTag));
   await source.request(activeRoute, 304, conditional(activeTag));
   await source.request(allRoute, 304, conditional(allTag));
   await source.request(activeRoute, 200, conditional(allTag));
@@ -169,9 +181,15 @@ try {
 
   const target = await runServer(targetDir);
   assert.deepEqual((await target.request(allRoute, 200)).body, emptyLibrary);
+  const emptyStats = await target.request('/api/stats', 200);
+  assert.deepEqual(emptyStats.body, {
+    totalLinks: 0, unreadCount: 0, favoritesCount: 0, archivedCount: 0,
+    platformCounts: {}, platformBreakdown: {}, categoriesBreakdown: {}, topCategories: [], topTags: [],
+  });
   assert.deepEqual((await restore(target, 'replace', backup.body.links)).body,
     { success: true, count: 2, skipped: 0, total: 2 });
   assert.deepEqual((await target.request(allRoute, 200)).body, backup.body);
+  assert.deepEqual((await target.request('/api/stats', 200, conditional(emptyStats.headers.get('etag')))).body, stats.body);
 
   const extra = fixture('extra', false, '2026-01-03T00:00:00.000Z');
   await restore(target, 'replace', [extra, { ...active, readStatus: 'invalid' }], 400);

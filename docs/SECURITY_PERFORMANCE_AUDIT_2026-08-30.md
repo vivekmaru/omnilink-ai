@@ -25,6 +25,17 @@ Local validation on [PR #27](https://github.com/vivekmaru/omnilink-ai/pull/27) p
 
 The combined #26, #27 and #9 tree passed 236 tests plus typecheck, build and the compiled smoke test. The RSS branch on #27 passed 232 tests in 29 files and the same checks. These results use isolated data and synthetic requests.
 
+### Dashboard statistics on first load
+
+The web app requests `GET /api/stats` alongside the bookmark list. The dashboard previously loaded every saved article a second time. It now reads the six columns needed for counts and rankings in one workspace query. The full bookmark listing still includes saved articles.
+
+Local Node 26.5.1 comparison against `a7fedab`, using the same SQLite files with 4,000 characters of reader text per bookmark. Each case used three warm-ups followed by 21 sequential HTTP 200 requests on new loopback connections. Timings include reading and parsing the stats response. The serialized results matched byte for byte at both sizes.
+
+| Bookmarks | Previous median | New median | Previous p95 | New p95 | Response bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 9.14 ms | 3.24 ms | 9.60 ms | 4.54 ms | 1,285 |
+| 10,000 | 173.26 ms | 31.69 ms | 199.21 ms | 39.34 ms | 1,330 |
+
 ### Open work in priority order
 
 | Priority | Evidence and effect | Approach and dependency | Acceptance | Effort |

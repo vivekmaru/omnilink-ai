@@ -83,6 +83,17 @@ export interface OidcTransactionRecord {
   expiresAt: string;
 }
 
+function parseStatsTags(raw: string | null): string[] {
+  try {
+    if (!raw) return [];
+    const tags: unknown = JSON.parse(raw);
+    return Array.isArray(tags) ? tags.filter((tag): tag is string => typeof tag === 'string') : [];
+  } catch {
+    // Older imports can contain malformed JSON. The rest of the bookmark is usable.
+    return [];
+  }
+}
+
 export class OmniLinkDB {
   private db: Database.Database;
 
@@ -923,42 +934,48 @@ export class OmniLinkDB {
     return rows.map((r) => r.id);
   }
 
-  // System Stats aggregation
   getStats(workspaceId: string = LOCAL_WORKSPACE_ID): SystemStats {
-    const total = this.count(workspaceId);
-    const unread = (this.db.prepare("SELECT COUNT(*) as c FROM links WHERE workspace_id = ? AND read_status = 'unread'").get(workspaceId) as any).c;
-    const favorites = (this.db.prepare("SELECT COUNT(*) as c FROM links WHERE workspace_id = ? AND is_favorite = 1").get(workspaceId) as any).c;
-    const archived = (this.db.prepare("SELECT COUNT(*) as c FROM links WHERE workspace_id = ? AND is_archived = 1").get(workspaceId) as any).c;
-
-    const platformRows = this.db.prepare(`
-      SELECT platform, COUNT(*) as count FROM links WHERE workspace_id = ? GROUP BY platform
-    `).all(workspaceId) as Array<{ platform: string; count: number }>;
-    const platformCounts: Record<string, number> = {};
-    for (const r of platformRows) {
-      platformCounts[r.platform] = r.count;
-    }
-
-    const categoryRows = this.db.prepare(`
-      SELECT category, COUNT(*) as count FROM links WHERE workspace_id = ? GROUP BY category
-    `).all(workspaceId) as Array<{ category: string; count: number }>;
-    const categoriesBreakdown: Record<string, number> = {};
-    for (const r of categoryRows) {
-      categoriesBreakdown[r.category] = r.count;
-    }
-
-    const readStateCounts = {
-      unread,
-      reading: (this.db.prepare("SELECT COUNT(*) as c FROM links WHERE workspace_id = ? AND read_status = 'reading'").get(workspaceId) as any).c,
-      read: (this.db.prepare("SELECT COUNT(*) as c FROM links WHERE workspace_id = ? AND read_status = 'read'").get(workspaceId) as any).c,
+    type StatsRow = {
+      platform: string;
+      category: string;
+      tags: string | null;
+      read_status: string | null;
+      is_favorite: number;
+      is_archived: number;
     };
+    // Preserve the list's order for tied counts without reading article bodies.
+    const rows = this.db.prepare<[string], StatsRow>(`
+      SELECT platform, category, tags, read_status, is_favorite, is_archived
+      FROM links WHERE workspace_id = ? ORDER BY created_at DESC
+    `).iterate(workspaceId);
+
+    const platformCounts: Record<string, number> = Object.create(null);
+    const categoriesBreakdown: Record<string, number> = Object.create(null);
+    const tagCounts: Record<string, number> = Object.create(null);
+    let totalLinks = 0;
+    let unreadCount = 0;
+    let favoritesCount = 0;
+    let archivedCount = 0;
+    for (const row of rows) {
+      totalLinks++;
+      if (!row.read_status || row.read_status === 'unread') unreadCount++;
+      if (row.is_favorite) favoritesCount++;
+      if (row.is_archived) archivedCount++;
+      platformCounts[row.platform] = (platformCounts[row.platform] ?? 0) + 1;
+      categoriesBreakdown[row.category] = (categoriesBreakdown[row.category] ?? 0) + 1;
+      for (const tag of parseStatsTags(row.tags)) tagCounts[tag] = (tagCounts[tag] ?? 0) + 1;
+    }
 
     return {
-      totalLinks: total,
-      unreadCount: unread,
-      favoritesCount: favorites,
-      archivedCount: archived,
-      platformCounts,
-      categoriesBreakdown,
+      totalLinks, unreadCount, favoritesCount, archivedCount,
+      platformCounts, platformBreakdown: platformCounts, categoriesBreakdown,
+      topCategories: Object.entries(categoriesBreakdown)
+        .map(([category, count]) => ({ category, count }))
+        .sort((a, b) => b.count - a.count),
+      topTags: Object.entries(tagCounts)
+        .map(([tag, count]) => ({ tag, count }))
+        .sort((a, b) => b.count - a.count)
+        .slice(0, 15),
     };
   }
 
