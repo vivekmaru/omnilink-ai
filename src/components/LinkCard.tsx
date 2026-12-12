@@ -21,8 +21,7 @@ import { LinkItem, PlatformType } from '../types';
 interface LinkCardProps {
   link: LinkItem;
   isSelected?: boolean;
-  onToggleSelect?: (id: string, e: React.MouseEvent) => void;
-  selectionMode?: boolean;
+  onToggleSelect: (id: string) => void;
   onSelect: (link: LinkItem) => void;
   onToggleFavorite: (id: string, current: boolean) => void;
   onToggleArchive: (id: string, current: boolean) => void;
@@ -35,7 +34,6 @@ export const LinkCard: React.FC<LinkCardProps> = ({
   link,
   isSelected = false,
   onToggleSelect,
-  selectionMode = false,
   onSelect,
   onToggleFavorite,
   onToggleArchive,
@@ -135,7 +133,6 @@ export const LinkCard: React.FC<LinkCardProps> = ({
   // Unread is the default, so it gets no marker; only progress is spelled out
   const statusLabel =
     link.readStatus === 'read' ? 'Read' : link.readStatus === 'reading' ? 'Reading' : null;
-  const showCheckbox = !!onToggleSelect && (selectionMode || isSelected);
 
   const menuItemClass =
     'w-full px-3 py-1.5 flex items-center gap-2 text-slate-700 dark:text-slate-300 hover:bg-black/5 dark:hover:bg-white/5 transition-colors';
@@ -148,12 +145,10 @@ export const LinkCard: React.FC<LinkCardProps> = ({
         if (e.shiftKey) e.preventDefault();
       }}
       onClick={(e) => {
-        if (e.shiftKey || e.metaKey || e.ctrlKey || selectionMode) {
+        if (e.shiftKey || e.metaKey || e.ctrlKey) {
           e.preventDefault();
-          if (onToggleSelect) {
-            onToggleSelect(link.id, e);
-            return;
-          }
+          onToggleSelect(link.id);
+          return;
         }
         onSelect(link);
       }}
@@ -167,28 +162,22 @@ export const LinkCard: React.FC<LinkCardProps> = ({
         {/* Title on the left, star and menu in a fixed spot on the right */}
         <div className="flex items-start justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0 flex-1">
-            {showCheckbox && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onToggleSelect!(link.id, e);
-                }}
-                className="p-1 -ml-1.5 rounded-md cursor-pointer"
-                title={isSelected ? 'Deselect' : 'Select'}
-                aria-label={isSelected ? 'Deselect' : 'Select'}
-              >
-                <div
-                  className={`w-4 h-4 rounded border flex items-center justify-center transition-colors ${
-                    isSelected
-                      ? 'bg-accent border-accent text-on-accent'
-                      : 'border-slate-300 dark:border-white/30 bg-black/5 dark:bg-white/5'
-                  }`}
-                >
-                  {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
-                </div>
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleSelect(link.id);
+              }}
+              className={`bookmark-toggle relative -ml-0.5 mr-1 w-4 h-4 shrink-0 rounded border items-center justify-center transition-colors cursor-pointer after:absolute after:size-6 ${
+                isSelected
+                  ? 'bg-accent border-accent text-on-accent'
+                  : 'border-slate-300 dark:border-white/30 bg-black/5 dark:bg-white/5'
+              }`}
+              title={isSelected ? 'Deselect' : 'Select'}
+              aria-label={isSelected ? 'Deselect' : 'Select'}
+            >
+              {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
+            </button>
 
             <h3
               className={`min-w-0 text-[0.95rem] font-semibold leading-snug line-clamp-2 [overflow-wrap:anywhere] ${
@@ -268,20 +257,18 @@ export const LinkCard: React.FC<LinkCardProps> = ({
                     <Star className="w-3.5 h-3.5" />
                     <span>{link.isFavorite ? 'Remove star' : 'Star'}</span>
                   </button>
-                  {onToggleSelect && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={(e) => {
-                        setMenuOpen(false);
-                        onToggleSelect(link.id, e);
-                      }}
-                      className={menuItemClass}
-                    >
-                      <CheckSquare className="w-3.5 h-3.5" />
-                      <span>{isSelected ? 'Deselect' : 'Select'}</span>
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={(e) => {
+                      setMenuOpen(false);
+                      onToggleSelect(link.id);
+                    }}
+                    className={menuItemClass}
+                  >
+                    <CheckSquare className="w-3.5 h-3.5" />
+                    <span>{isSelected ? 'Deselect' : 'Select'}</span>
+                  </button>
                   <div className="my-1 border-t border-slate-100 dark:border-white/5" />
                   <button type="button" role="menuitem" onClick={handleArchive} className={menuItemClass}>
                     <Archive className="w-3.5 h-3.5" />
