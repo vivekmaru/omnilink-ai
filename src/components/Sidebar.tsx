@@ -174,6 +174,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     archived: boolean
   ) => {
     return (
+      !filters.feedId &&
       filters.readStatus === status &&
       filters.onlyFavorites === fav &&
       filters.includeArchived === archived &&

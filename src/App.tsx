@@ -20,6 +20,7 @@ import { AddLinkModal } from './components/AddLinkModal';
 import { ToastContainer, ToastMessage } from './components/Toast';
 import { ApiService } from './services/api';
 import { useRoute } from './hooks/useRoute';
+import { clearFeedFilter, defaultLibraryFilters, hasLibraryFilters, matchesLinkFilters } from './utils/libraryFilters';
 import { linkPath, settingsPath, SettingsSection } from './utils/route';
 import { canManageServiceTokens, useSession } from './components/AuthGate';
 
@@ -97,15 +98,10 @@ export default function App() {
   // View & Filters
   const [currentView, setCurrentView] = useState<ViewMode>('grid');
   const [filters, setFilters] = useState<FilterState>({
-    searchQuery: '',
-    platform: 'all',
-    category: 'all',
-    tag: 'all',
-    readStatus: 'all',
-    onlyFavorites: false,
-    includeArchived: false,
+    ...defaultLibraryFilters,
     sortBy: 'newest',
   });
+  const [selectedFeedTitle, setSelectedFeedTitle] = useState('');
 
   // Selection for Batch Actions
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -131,6 +127,25 @@ export default function App() {
   const mainScrollRef = useRef<HTMLDivElement>(null);
   const savedLibraryScroll = useRef(0);
   const [rssFeeds, setRssFeeds] = useState<RssFeed[]>([]);
+  const rssRequestRef = useRef(0);
+
+  const handleLibraryNavigation = useCallback((updates: Partial<FilterState>) => {
+    setFilters((previous) => ({
+      ...previous,
+      ...(previous.feedId ? clearFeedFilter : {}),
+      ...updates,
+    }));
+    if (route.name !== 'home') navigate('/');
+  }, [navigate, route.name]);
+
+  const handleViewChange = useCallback((view: ViewMode) => {
+    setCurrentView(view);
+    if (view === 'cluster') {
+      setFilters((previous) => previous.feedId
+        ? { ...previous, ...clearFeedFilter }
+        : previous);
+    }
+  }, []);
 
   // Pre-fill state for Add Link Modal (e.g. from URL params or Mobile Share)
   const [prefillData, setPrefillData] = useState<{ url?: string; title?: string; notes?: string }>({});
@@ -271,22 +286,22 @@ export default function App() {
         // View Mode Switchers: 1-4
         if (e.key === '1') {
           e.preventDefault();
-          setCurrentView('grid');
+          handleViewChange('grid');
           return;
         }
         if (e.key === '2') {
           e.preventDefault();
-          setCurrentView('list');
+          handleViewChange('list');
           return;
         }
         if (e.key === '3') {
           e.preventDefault();
-          setCurrentView('kanban');
+          handleViewChange('kanban');
           return;
         }
         if (e.key === '4') {
           e.preventDefault();
-          setCurrentView('cluster');
+          handleViewChange('cluster');
           return;
         }
 
@@ -296,22 +311,22 @@ export default function App() {
           const keyLower = e.key.toLowerCase();
           if (keyLower === 'a') {
             e.preventDefault();
-            setFilters((f) => ({ ...f, readStatus: 'all', onlyFavorites: false, includeArchived: false }));
+            handleLibraryNavigation({ readStatus: 'all', onlyFavorites: false, includeArchived: false });
           } else if (keyLower === 'u') {
             e.preventDefault();
-            setFilters((f) => ({ ...f, readStatus: 'unread', onlyFavorites: false, includeArchived: false }));
+            handleLibraryNavigation({ readStatus: 'unread', onlyFavorites: false, includeArchived: false });
           } else if (keyLower === 'r') {
             e.preventDefault();
-            setFilters((f) => ({ ...f, readStatus: 'reading', onlyFavorites: false, includeArchived: false }));
+            handleLibraryNavigation({ readStatus: 'reading', onlyFavorites: false, includeArchived: false });
           } else if (keyLower === 'd') {
             e.preventDefault();
-            setFilters((f) => ({ ...f, readStatus: 'read', onlyFavorites: false, includeArchived: false }));
+            handleLibraryNavigation({ readStatus: 'read', onlyFavorites: false, includeArchived: false });
           } else if (keyLower === 's') {
             e.preventDefault();
-            setFilters((f) => ({ ...f, readStatus: 'all', onlyFavorites: true, includeArchived: false }));
+            handleLibraryNavigation({ readStatus: 'all', onlyFavorites: true, includeArchived: false });
           } else if (keyLower === 'x') {
             e.preventDefault();
-            setFilters((f) => ({ ...f, readStatus: 'all', onlyFavorites: false, includeArchived: true }));
+            handleLibraryNavigation({ readStatus: 'all', onlyFavorites: false, includeArchived: true });
           }
           lastKey = '';
           return;
@@ -343,6 +358,12 @@ export default function App() {
     addModalOpen,
     askRepoModalOpen,
     analyticsModalOpen,
+    currentView,
+    filters,
+    handleLibraryNavigation,
+    handleViewChange,
+    links,
+    selectedIds,
   ]);
 
   // Sync dark mode class with HTML tag
@@ -378,15 +399,19 @@ export default function App() {
   }, []);
 
   const loadRssFeeds = async () => {
+    const generation = ApiService.getWorkspaceGeneration();
+    const requestId = ++rssRequestRef.current;
     try {
       const feeds = await ApiService.fetchRssFeeds();
-      setRssFeeds(feeds);
+      if (requestId === rssRequestRef.current && generation === ApiService.getWorkspaceGeneration()) {
+        setRssFeeds(feeds);
+      }
     } catch (e) {
       console.warn('Failed to load RSS feeds list:', e);
     }
   };
 
-  const loadData = async (fresh = false): Promise<boolean> => {
+  const loadData = async (fresh = false, rssUpdate = false): Promise<boolean> => {
     const generation = ApiService.getWorkspaceGeneration();
     const requestId = ++loadRequestRef.current;
     const isCurrent = () => requestId === loadRequestRef.current && generation === ApiService.getWorkspaceGeneration();
@@ -402,13 +427,14 @@ export default function App() {
     try {
       const result = await ApiService.fetchAllLinks({ fresh });
       if (!isCurrent()) return false;
-      setLinks(result.links);
+      setLinks(result.links.filter((link) => !pendingDeletionsRef.current.has(link.id)));
       setSyncStatus(result.isOffline ? 'offline' : 'synced');
       return !result.isOffline;
     } catch (e) {
       if (isCurrent()) {
         console.error('Failed to load links:', e);
         setSyncStatus('error');
+        if (rssUpdate) addToast('info', 'Could not refresh the library. Reload to see the latest RSS links.');
       }
       return false;
     } finally {
@@ -460,24 +486,7 @@ export default function App() {
   const filteredLinks = useMemo(() => {
     return links
       .filter((link) => {
-        // Archive filter
-        if (!filters.includeArchived && link.isArchived) return false;
-        if (filters.includeArchived && !link.isArchived) return false;
-
-        // Platform
-        if (filters.platform !== 'all' && link.platform !== filters.platform) return false;
-
-        // Category
-        if (filters.category !== 'all' && link.category !== filters.category) return false;
-
-        // Tag
-        if (filters.tag !== 'all' && !link.tags.includes(filters.tag)) return false;
-
-        // Read Status
-        if (filters.readStatus !== 'all' && link.readStatus !== filters.readStatus) return false;
-
-        // Favorites
-        if (filters.onlyFavorites && !link.isFavorite) return false;
+        if (!matchesLinkFilters(link, filters)) return false;
 
         // Search Query (covers title, URL, author, notes, tags, tldr, takeaways, code)
         if (filters.searchQuery.trim()) {
@@ -526,6 +535,7 @@ export default function App() {
         }
       });
   }, [links, filters]);
+  const libraryFiltered = hasLibraryFilters(filters);
 
   // Event Handlers for Link Management
   const handleLinkAdded = (newLink: LinkItem) => {
@@ -827,9 +837,9 @@ export default function App() {
       {/* Left Sidebar (256px / w-64) */}
       <Sidebar
         currentView={currentView}
-        onViewChange={setCurrentView}
+        onViewChange={handleViewChange}
         filters={filters}
-        onFilterChange={handleFilterChange}
+        onFilterChange={handleLibraryNavigation}
         stats={stats}
         totalLinksCount={links.length - archivedCount}
         unreadCount={unreadCount}
@@ -858,8 +868,8 @@ export default function App() {
         <Navbar
           searchQuery={filters.searchQuery}
           onSearchChange={(searchQuery) => {
-            handleFilterChange({ searchQuery });
-            if (route.name !== 'home') navigate('/');
+            if (route.name === 'home') handleFilterChange({ searchQuery });
+            else handleLibraryNavigation({ searchQuery });
           }}
           onOpenAddModal={() => {
             setPrefillData({});
@@ -869,7 +879,7 @@ export default function App() {
           onOpenShortcutsHelp={() => setShortcutsModalOpen(true)}
           onToggleMobileSidebar={() => setMobileSidebarOpen(!mobileSidebarOpen)}
           currentView={currentView}
-          onViewChange={setCurrentView}
+          onViewChange={handleViewChange}
         />
 
         {route.name === 'settings' ? (
@@ -913,7 +923,7 @@ export default function App() {
                 <p className="text-sm text-slate-600 dark:text-slate-300">This link isn't in your library.</p>
                 <button
                   type="button"
-                  onClick={() => navigate('/')}
+                  onClick={() => handleLibraryNavigation({})}
                   className="text-sm text-accent hover:underline cursor-pointer"
                 >
                   Back to all links
@@ -928,6 +938,7 @@ export default function App() {
             <FilterBar
               filters={filters}
               onFilterChange={handleFilterChange}
+              feedTitle={rssFeeds.find((feed) => feed.id === filters.feedId)?.title ?? selectedFeedTitle}
               availableCategories={availableCategories}
               availableTags={availableTags}
               activeCount={filteredLinks.length}
@@ -1047,31 +1058,21 @@ export default function App() {
                 </div>
                 <div className="space-y-1.5">
                   <h3 className="font-semibold text-xl text-slate-900 dark:text-slate-100">
-                    {filters.searchQuery || filters.platform !== 'all' || filters.category !== 'all' || filters.tag !== 'all'
+                    {libraryFiltered
                       ? 'No Matching Links'
                       : 'Your Repository is Ready'}
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm mx-auto leading-relaxed">
-                    {filters.searchQuery || filters.platform !== 'all' || filters.category !== 'all' || filters.tag !== 'all'
+                    {libraryFiltered
                       ? 'No links match your active filters or query. Try resetting filters or adjusting terms.'
                       : 'Extract web articles, GitHub repositories, Reddit threads, or YouTube videos with Gemini AI.'}
                   </p>
                 </div>
 
                 <div className="flex items-center justify-center gap-3 pt-2">
-                  {filters.searchQuery || filters.platform !== 'all' || filters.category !== 'all' || filters.tag !== 'all' ? (
+                  {libraryFiltered ? (
                     <button
-                      onClick={() =>
-                        handleFilterChange({
-                          searchQuery: '',
-                          platform: 'all',
-                          category: 'all',
-                          tag: 'all',
-                          readStatus: 'all',
-                          onlyFavorites: false,
-                          includeArchived: false,
-                        })
-                      }
+                      onClick={() => handleFilterChange(defaultLibraryFilters)}
                       className="px-4 py-2 bg-black/5 dark:bg-white/10 hover:bg-black/10 dark:hover:bg-white/15 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-200 transition-colors"
                     >
                       Clear filters
@@ -1248,9 +1249,7 @@ export default function App() {
           <KeyboardShortcutsModal
             isOpen={shortcutsModalOpen}
             onClose={() => setShortcutsModalOpen(false)}
-            onSelectView={(v) => {
-              setCurrentView(v);
-            }}
+            onSelectView={handleViewChange}
             onOpenAddModal={() => {
               setPrefillData({});
               setAddModalOpen(true);
@@ -1271,12 +1270,11 @@ export default function App() {
               el?.focus();
             }}
             onFilterStatus={(status, onlyFav, archived) => {
-              setFilters((f) => ({
-                ...f,
+              handleLibraryNavigation({
                 readStatus: status,
                 onlyFavorites: onlyFav ?? false,
                 includeArchived: archived ?? false,
-              }));
+              });
             }}
           />
         )}
@@ -1285,17 +1283,30 @@ export default function App() {
           <RssFeedsModal
             isOpen={rssModalOpen}
             onClose={() => setRssModalOpen(false)}
-            onFeedsUpdated={() => {
-              loadRssFeeds();
+            onFeedsUpdated={(update) => {
+              const removedFeedId = update?.removedFeedId;
+              if (removedFeedId) {
+                setFilters((previous) => previous.feedId === removedFeedId
+                  ? { ...previous, ...clearFeedFilter }
+                  : previous);
+              }
+              void loadRssFeeds();
+              if (update?.refreshLinks) void loadData(true, true);
             }}
             onToast={addToast}
             onFilterByFeed={(feedId, feedTitle) => {
               setFilters((f) => ({
                 ...f,
-                searchQuery: feedTitle,
+                ...defaultLibraryFilters,
+                feedId,
                 readStatus: 'unread',
-                includeArchived: false,
               }));
+              setSelectedFeedTitle(feedTitle);
+              setSelectedIds([]);
+              if (currentView === 'cluster') handleViewChange('grid');
+              savedLibraryScroll.current = 0;
+              if (mainScrollRef.current) mainScrollRef.current.scrollTop = 0;
+              if (route.name !== 'home') navigate('/');
             }}
           />
         )}
@@ -1306,18 +1317,10 @@ export default function App() {
             onClose={() => setAnalyticsModalOpen(false)}
             stats={stats}
             links={links}
-            onFilterByPlatform={(platform) => {
-              setFilters((f) => ({ ...f, platform }));
-            }}
-            onFilterByCategory={(category) => {
-              setFilters((f) => ({ ...f, category }));
-            }}
-            onFilterByTag={(tag) => {
-              setFilters((f) => ({ ...f, tag }));
-            }}
-            onFilterByStatus={(status) => {
-              setFilters((f) => ({ ...f, readStatus: status }));
-            }}
+            onFilterByPlatform={(platform) => handleLibraryNavigation({ platform })}
+            onFilterByCategory={(category) => handleLibraryNavigation({ category })}
+            onFilterByTag={(tag) => handleLibraryNavigation({ tag })}
+            onFilterByStatus={(status) => handleLibraryNavigation({ readStatus: status })}
           />
         )}
       </React.Suspense>
