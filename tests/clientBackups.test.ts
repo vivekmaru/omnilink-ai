@@ -56,6 +56,54 @@ describe('workspace backup client', () => {
     vi.unstubAllGlobals();
   });
 
+  it('retains offline drafts across feed refreshes without exporting them or reusing a server validator', async () => {
+    vi.stubGlobal('navigator', { onLine: false });
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Offline')));
+    const draft = await ApiService.createLink({ url: 'https://draft.invalid', notes: 'Keep these notes' });
+    expect(draft.id).toMatch(/^local-/);
+    vi.stubGlobal('navigator', { onLine: true });
+    const fetchMock = mockFetch(response([active], '"first"'), response([active], '"second"'), response([active], '"third"'));
+    expect((await ApiService.fetchAllLinks({ fresh: true })).links).toEqual([draft, active]);
+    expect((await ApiService.fetchAllLinks()).links).toEqual([draft, active]);
+    expect(new Headers(fetchMock.mock.calls[1][1]?.headers).has('if-none-match')).toBe(false);
+    expect((await ApiService.fetchAllLinks({ fresh: true, cacheResult: false })).links).toEqual([active]);
+    expect(ApiService.getLocalCache()).toEqual([draft, active]);
+    ApiService.setWorkspaceNamespace('workspace-b');
+    expect(ApiService.getLocalCache()).toEqual([]);
+  });
+
+  it('keeps drafts out of remote batches and preserves local changes on refresh', async () => {
+    const draft = { ...active, id: 'local-123', localDraft: true };
+    ApiService.setLocalCache([draft, archived]);
+    const requests = mockFetch(new Response(null, { status: 500 }), Response.json({ success: true }), response([], '"empty"'));
+    expect(await ApiService.batchAction([draft.id, archived.id], 'delete')).toBe(false);
+    expect(ApiService.getLocalCache()).toEqual([draft, archived]);
+    expect(await ApiService.batchAction([draft.id, archived.id], 'markRead')).toBe(true);
+    expect(requests.mock.calls[1][1]?.body).toBe(JSON.stringify({ ids: [archived.id], action: 'markRead' }));
+    expect(ApiService.getLocalCache()[0].readStatus).toBe('read');
+    expect(await ApiService.batchAction([draft.id], 'delete')).toBe(true);
+    expect(requests).toHaveBeenCalledTimes(2);
+    expect((await ApiService.fetchAllLinks({ fresh: true })).links).toEqual([]);
+  });
+
+  it('discards an in-flight list when a delete commits during an RSS refresh', async () => {
+    let finish!: (res: Response) => void;
+    vi.stubGlobal('fetch', vi.fn()
+      .mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(Response.json({ success: true })));
+    const pending = ApiService.fetchAllLinks({ fresh: true });
+    await ApiService.deleteLink(active.id);
+    finish(response([active], '"stale"'));
+    await expect(pending).rejects.toThrow('Library changed');
+    expect(ApiService.getLocalCache()).toEqual([]);
+  });
+
+  it('does not retain ordinary imported IDs that happen to start with local-', async () => {
+    ApiService.setLocalCache([{ ...active, id: 'local-123' }]);
+    mockFetch(response([], '"empty"'));
+    expect((await ApiService.fetchAllLinks({ fresh: true })).links).toEqual([]);
+  });
+
   it('stores an active and archived snapshot separately from the previous active-only cache', async () => {
     ApiService.setLocalCache([active]);
     localStorage.setItem('omnilink_etag_links_v1:workspace-a', '"active-only"');

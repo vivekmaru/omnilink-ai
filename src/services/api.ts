@@ -51,6 +51,13 @@ interface RepositorySnapshot {
   etag?: string;
 }
 
+// Old offline saves used this text before an explicit draft marker existed.
+const offlineSummary = 'Saved locally while the server is unreachable. This item is not synchronized automatically.';
+function isLocalDraft(link: LinkItem): boolean {
+  return link?.id?.startsWith('local-') &&
+    (('localDraft' in link && link.localDraft === true) || link.summary?.tldr === offlineSummary);
+}
+
 export interface ImportLinksResult {
   success: true;
   count: number;
@@ -97,6 +104,7 @@ export class ApiService {
   private static workspaceNamespace: string | null = null;
   private static workspaceGeneration = 0;
   private static repositoryRequest = 0;
+  private static libraryRevision = 0;
 
   /**
    * Select the authenticated workspace before rendering repository UI. All
@@ -250,6 +258,7 @@ export class ApiService {
   }
 
   private static writeOfflineLinks(keys: WorkspaceCacheKeys, links: LinkItem[]): void {
+    this.libraryRevision += 1;
     this.repositoryRequest += 1;
     if (this.readRepository(keys.repository)) {
       this.writeRepository(keys.repository, { links, total: links.length });
@@ -394,6 +403,7 @@ export class ApiService {
     const cacheKeys = this.currentCacheKeys();
     const generation = this.workspaceGeneration;
     const requestId = cacheResult ? ++this.repositoryRequest : null;
+    const revision = this.libraryRevision;
     const cached = fresh ? null : this.readRepository(cacheKeys.repository);
 
     try {
@@ -401,6 +411,7 @@ export class ApiService {
       const headers = cached?.etag ? { 'If-None-Match': cached.etag } : undefined;
       let res = await this.request(url, { headers, cache: 'no-store' });
       this.assertWorkspace(generation);
+      if (revision !== this.libraryRevision) throw new Error('Library changed during refresh.');
       if (res.status === 304) {
         const current = this.readRepository(cacheKeys.repository);
         if (cached?.etag && typeof cached.etag === 'string' && current?.etag === cached.etag) {
@@ -411,16 +422,34 @@ export class ApiService {
       if (!res.ok) throw new ApiHttpError(res.status, `Could not load the workspace links (HTTP ${res.status}).`);
       const data = await res.json();
       this.assertWorkspace(generation);
+      if (revision !== this.libraryRevision) throw new Error('Library changed during refresh.');
       if (!Array.isArray(data?.links) || data.total !== data.links.length) {
         throw new Error('The server returned an incomplete workspace link list.');
       }
-      const { links, total } = data;
+      const { links, total }: RepositorySnapshot = data;
+      // A feed sync refreshes the server list. Keep unsent drafts on this
+      // device, outside verified exports and any server ETag.
+      if (cacheResult) {
+        const current = this.readRepository(cacheKeys.repository);
+        const previous = current?.links ?? this.readLinksFromKey(cacheKeys.links);
+        const drafts = previous.filter(isLocalDraft);
+        if (drafts.length) {
+          const ids = new Set(links.map(link => link.id));
+          const retained = drafts.filter(draft => !ids.has(draft.id));
+          if (retained.length) {
+            const combined = [...retained, ...links];
+            const snapshot = { links: combined, total: combined.length };
+            if (requestId === this.repositoryRequest) this.writeRepository(cacheKeys.repository, snapshot);
+            return snapshot;
+          }
+        }
+      }
       if (requestId === this.repositoryRequest) {
         this.writeRepository(cacheKeys.repository, { links, total, etag: res.headers.get('etag') ?? undefined });
       }
       return { links, total };
     } catch (err) {
-      if (fresh || generation !== this.workspaceGeneration || this.isAuthenticationError(err)) throw err;
+      if (revision !== this.libraryRevision || fresh || generation !== this.workspaceGeneration || this.isAuthenticationError(err)) throw err;
       const links = this.readOfflineLinks(cacheKeys);
       return { links, total: links.length, isOffline: true };
     }
@@ -557,6 +586,8 @@ export class ApiService {
         throw new ApiHttpError(res.status, err.error || `Failed to add link (HTTP ${res.status})`);
       }
       const data = await res.json();
+      this.assertWorkspace(cacheGeneration);
+      this.libraryRevision += 1;
       return data.link;
     } catch (err) {
       if (cacheGeneration !== this.workspaceGeneration) throw err;
@@ -565,7 +596,8 @@ export class ApiService {
       // errors (including quota exhaustion) are actionable and must be shown.
       if (err instanceof Error && err.name !== 'TypeError' && this.isOnline()) throw err;
       // Offline fallback: create item locally
-      const localItem: LinkItem = {
+      const localItem: LinkItem & { localDraft: true } = {
+        localDraft: true,
         id: 'local-' + Date.now(),
         url: payload.url,
         title: payload.title || payload.url,
@@ -573,7 +605,7 @@ export class ApiService {
         category: payload.category || 'Dev & Tech',
         tags: payload.tags || ['offline-queued'],
         summary: {
-          tldr: 'Saved locally while the server is unreachable. This item is not synchronized automatically.',
+          tldr: offlineSummary,
           keyTakeaways: ['Offline bookmark; save again when the server is available'],
         },
         isFavorite: false,
@@ -601,6 +633,8 @@ export class ApiService {
       });
       if (!res.ok) throw new Error('Update failed');
       const data = await res.json();
+      this.assertWorkspace(cacheGeneration);
+      this.libraryRevision += 1;
       return data.link;
     } catch (err) {
       if (cacheGeneration !== this.workspaceGeneration) throw err;
@@ -674,6 +708,8 @@ export class ApiService {
         throw new Error(err.error || 'Failed to merge link');
       }
       const data = await res.json();
+      this.assertWorkspace(cacheGeneration);
+      this.libraryRevision += 1;
       return data.link;
     } catch (err) {
       if (cacheGeneration !== this.workspaceGeneration) throw err;
@@ -727,9 +763,17 @@ export class ApiService {
   static async deleteLink(id: string): Promise<boolean> {
     const cacheKeys = this.currentCacheKeys();
     const cacheGeneration = this.workspaceGeneration;
+    if (id.startsWith('local-')) {
+      const cache = this.readOfflineLinks(cacheKeys);
+      if (cache.some(link => link.id === id && isLocalDraft(link))) {
+        this.writeOfflineLinks(cacheKeys, cache.filter(link => link.id !== id));
+        return true;
+      }
+    }
     try {
       const res = await this.request(`/api/links/${encodeURIComponent(id)}`, { method: 'DELETE' });
       if (!res.ok) throw new Error('Delete failed');
+      this.libraryRevision += 1;
       return true;
     } catch (err) {
       if (cacheGeneration !== this.workspaceGeneration) throw err;
@@ -743,12 +787,36 @@ export class ApiService {
   // Batch operations
   static async batchAction(ids: string[], action: string, value?: any): Promise<boolean> {
     try {
-      const res = await this.request('/api/links/batch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ids, action, value }),
-      });
-      return res.ok;
+      const keys = this.currentCacheKeys();
+      const selected = new Set(ids);
+      const drafts = new Set(ids.some(id => id.startsWith('local-'))
+        ? this.readOfflineLinks(keys).filter(link => selected.has(link.id) && isLocalDraft(link)).map(link => link.id)
+        : []);
+      const remote = ids.filter(id => !drafts.has(id));
+      if (remote.length || !drafts.size) {
+        const res = await this.request('/api/links/batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ids: remote, action, value }),
+        });
+        if (!res.ok) return false;
+        this.libraryRevision += 1;
+      }
+      if (drafts.size) {
+        const updated = this.readOfflineLinks(keys).filter(link => {
+          if (!drafts.has(link.id) || !isLocalDraft(link)) return true;
+          if (action === 'delete') return false;
+          if (action === 'markRead' || action === 'markUnread') link.readStatus = action === 'markRead' ? 'read' : 'unread';
+          else if (action === 'archive' || action === 'unarchive') link.isArchived = action === 'archive';
+          else if (action === 'setCategory' && value) link.category = String(value);
+          else if (action === 'addTag' && value) link.tags = [...new Set([...link.tags, String(value).trim().toLowerCase()])];
+          else throw new Error('Unsupported draft action');
+          link.updatedAt = new Date().toISOString();
+          return true;
+        });
+        this.writeOfflineLinks(keys, updated);
+      }
+      return true;
     } catch (err) {
       if (this.isAuthenticationError(err)) throw err;
       return false;
