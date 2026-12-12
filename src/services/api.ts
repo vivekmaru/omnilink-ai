@@ -50,6 +50,11 @@ interface RepositorySnapshot {
   links: LinkItem[];
   total: number;
   etag?: string;
+  view?: 'library';
+}
+
+export function sameBookmarkVersion(a: LinkItem, b: LinkItem): boolean {
+  return a.id === b.id && a.url === b.url && a.updatedAt === b.updatedAt && a.readerVersion === b.readerVersion;
 }
 
 // Old offline saves used this text before an explicit draft marker existed.
@@ -260,7 +265,8 @@ export class ApiService {
     } catch {
       // Keep searchable metadata if full reader snapshots exceed browser quota.
       // Never associate this reduced copy with a complete response validator.
-      const links = snapshot.links.map(({ readerSnapshot, ...metadata }) => metadata);
+      const links = snapshot.links.map(({ readerSnapshot, ...metadata }) =>
+        readerSnapshot ? { ...metadata, readerVersion: metadata.readerVersion ?? 'legacy' } : metadata);
       try {
         localStorage.setItem(key, JSON.stringify({ links, total: links.length }));
       } catch {
@@ -444,23 +450,24 @@ export class ApiService {
   }
 
   static async fetchAllLinks(
-    { fresh = false, cacheResult = true }: { fresh?: boolean; cacheResult?: boolean } = {},
+    { fresh = false, cacheResult = true, view }: { fresh?: boolean; cacheResult?: boolean; view?: 'library' } = {},
   ): Promise<LinksResult> {
     const cacheKeys = this.currentCacheKeys();
     const generation = this.workspaceGeneration;
     const requestId = cacheResult ? ++this.repositoryRequest : null;
     const revision = this.libraryRevision;
-    const cached = fresh ? null : this.readRepository(cacheKeys.repository);
+    const stored = fresh ? null : this.readRepository(cacheKeys.repository);
+    const cached = stored?.view === view ? stored : null;
 
     try {
-      const url = '/api/links?isArchived=all';
+      const url = '/api/links?isArchived=all' + (view === 'library' ? '&view=library' : '');
       const headers = cached?.etag ? { 'If-None-Match': cached.etag } : undefined;
       let res = await this.request(url, { headers, cache: 'no-store' });
       this.assertWorkspace(generation);
       if (revision !== this.libraryRevision) throw new Error('Library changed during refresh.');
       if (res.status === 304) {
         const current = this.readRepository(cacheKeys.repository);
-        if (cached?.etag && typeof cached.etag === 'string' && current?.etag === cached.etag) {
+        if (cached?.etag && typeof cached.etag === 'string' && current?.etag === cached.etag && current.view === view) {
           return { links: current.links, total: current.total, notModified: true };
         }
         res = await this.request(url, { cache: 'no-store' });
@@ -479,6 +486,18 @@ export class ApiService {
         links.forEach(markServerBookmark);
         const current = this.readRepository(cacheKeys.repository);
         const previous = current?.links ?? this.readLinksFromKey(cacheKeys.links);
+        if (view === 'library') {
+          // Keep previously opened copies, including those cached by the old full listing.
+          const saved = new Map(previous.filter(item => item.readerSnapshot && !isLocalDraft(item)).map(item => [item.id, item]));
+          for (const link of links) {
+            const prior = saved.get(link.id);
+            if (link.readerVersion && !link.readerSnapshot && prior && prior.url === link.url &&
+                link.readerVersion === (prior.readerVersion ?? 'legacy') &&
+                (link.readerVersion !== 'legacy' || prior.updatedAt === link.updatedAt)) {
+              link.readerSnapshot = prior.readerSnapshot;
+            }
+          }
+        }
         const drafts = previous.filter(isLocalDraft);
         if (drafts.length) {
           const ids = new Set(links.map(link => link.id));
@@ -492,7 +511,7 @@ export class ApiService {
         }
       }
       if (requestId === this.repositoryRequest) {
-        this.writeRepository(cacheKeys.repository, { links, total, etag: res.headers.get('etag') ?? undefined });
+        this.writeRepository(cacheKeys.repository, { links, total, view, etag: res.headers.get('etag') ?? undefined });
       }
       return { links, total };
     } catch (err) {
@@ -1226,6 +1245,39 @@ export class ApiService {
 
   // --- Offline Reader Mode APIs ---
 
+  static async fetchSavedReader(link: LinkItem, signal: AbortSignal): Promise<ReaderSnapshot> {
+    const generation = this.workspaceGeneration;
+    const res = await this.request(`/api/links/${encodeURIComponent(link.id)}/saved-reader`, { signal, cache: 'no-store' });
+    if (!res.ok) throw new ApiHttpError(res.status, 'Could not load the saved article.');
+    const data = await res.json();
+    this.assertWorkspace(generation);
+    signal.throwIfAborted();
+    if (data?.id !== link.id || data.url !== link.url || data.readerVersion !== link.readerVersion ||
+        (link.readerVersion === 'legacy' && data.updatedAt !== link.updatedAt)) {
+      throw new ApiHttpError(409, 'The server did not return the requested saved article. Reload the library.');
+    }
+    if (typeof data.snapshot?.contentMarkdown !== 'string') throw new Error('Invalid saved article.');
+    this.cacheReader(link, data.snapshot);
+    return data.snapshot;
+  }
+
+  private static cacheReader(link: LinkItem, snapshot: ReaderSnapshot): void {
+    const keys = this.currentCacheKeys();
+    const cached = this.readRepository(keys.repository);
+    const key = cached ? keys.repository : keys.links;
+    const links = cached?.links ?? this.readLinksFromKey(keys.links);
+    const item = links.find(entry => sameBookmarkVersion(entry, link));
+    if (key && item?.readerVersion && !isLocalDraft(item)) {
+      item.readerSnapshot = snapshot;
+      try {
+        // This optional addition must never evict a prior copy or a device draft.
+        localStorage.setItem(key, JSON.stringify(cached ?? links));
+      } catch {
+        console.warn('Browser storage cannot hold this saved article.');
+      }
+    }
+  }
+
   // Get or extract offline reader mode article snapshot
   static async getReaderSnapshot(linkId: string): Promise<ReaderSnapshot> {
     const res = await this.request(`/api/links/${encodeURIComponent(linkId)}/reader`);
@@ -1238,16 +1290,24 @@ export class ApiService {
   }
 
   // Force capture fresh offline reader snapshot
-  static async captureReaderSnapshot(linkId: string): Promise<ReaderSnapshot> {
-    const res = await this.request(`/api/links/${encodeURIComponent(linkId)}/reader/snapshot`, {
-      method: 'POST',
+  static async captureReaderSnapshot(link: LinkItem): Promise<LinkItem> {
+    return this.withWrite([link.id], async () => {
+      const generation = this.workspaceGeneration;
+      const res = await this.request(`/api/links/${encodeURIComponent(link.id)}/reader/snapshot`, { method: 'POST' });
+      if (!res.ok) throw new ApiHttpError(res.status, 'Failed to capture snapshot');
+      const { link: updated } = await res.json();
+      this.assertWorkspace(generation);
+      if (updated?.id !== link.id || updated.url !== link.url || typeof updated.updatedAt !== 'string' ||
+          typeof updated.readerSnapshot?.contentMarkdown !== 'string') {
+        throw new Error('The server did not confirm the saved article.');
+      }
+      markServerBookmark(updated);
+      const { readerSnapshot, ...metadata } = updated;
+      metadata.readerVersion ??= 'legacy';
+      this.recordConfirmedWrite(link.id, metadata);
+      this.cacheReader(metadata, readerSnapshot);
+      return updated;
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || 'Failed to capture snapshot');
-    }
-    const data = await res.json();
-    return data.snapshot;
   }
   // Service tokens (multi-user mode, workspace owner sessions only)
   static async listServiceTokens(): Promise<ServiceToken[]> {

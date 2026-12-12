@@ -18,7 +18,7 @@ import { LinkCard } from './components/LinkCard';
 import { LinkListView } from './components/LinkListView';
 import { AddLinkModal } from './components/AddLinkModal';
 import { ToastContainer, ToastMessage } from './components/Toast';
-import { ApiAuthenticationError, ApiHttpError, ApiService, isLocalDraft } from './services/api';
+import { ApiAuthenticationError, ApiHttpError, ApiService, isLocalDraft, sameBookmarkVersion } from './services/api';
 import { useRoute } from './hooks/useRoute';
 import { clearFeedFilter, defaultLibraryFilters, hasLibraryFilters, matchesLinkFilters } from './utils/libraryFilters';
 import { linkPath, settingsPath, SettingsSection } from './utils/route';
@@ -39,6 +39,7 @@ import {
   FilterState,
   LinkItem,
   PlatformType,
+  ReaderSnapshot,
   ReadStatus,
   RssFeed,
   SystemStats,
@@ -440,7 +441,7 @@ export default function App() {
     }).catch((e) => console.warn('Failed to load workspace stats:', e));
 
     try {
-      const result = await ApiService.fetchAllLinks({ fresh });
+      const result = await ApiService.fetchAllLinks({ fresh, view: 'library' });
       if (!isCurrent()) return false;
       const visibleLinks = result.links.filter((link) => !pendingDeletionsRef.current.has(link.id));
       setLinks(visibleLinks);
@@ -579,6 +580,16 @@ export default function App() {
     setSelectedLink((prev) => prev?.id === updated.id ? updated : prev);
     if (!isLocalDraft(updated)) refreshStats(ApiService.getWorkspaceGeneration());
   };
+
+  const handleReaderLoaded = useCallback((source: LinkItem, snapshot: ReaderSnapshot, updatedAt = source.updatedAt, readerVersion = source.readerVersion) => {
+    // Reader requests can finish after a refresh or an edit. Only attach the
+    // body to its original bookmark, preserving the current metadata.
+    const attach = (item: LinkItem) => sameBookmarkVersion(item, source)
+      ? { ...item, updatedAt, readerSnapshot: snapshot, readerVersion }
+      : item;
+    setLinks(items => items.map(attach));
+    setSelectedLink(item => item && attach(item));
+  }, []);
 
   const reportBookmarkWriteError = (error: unknown, message: string, generation: number) => {
     if (error instanceof ApiAuthenticationError || (error instanceof ApiHttpError && error.status !== 404)) {
@@ -962,6 +973,7 @@ export default function App() {
                   link={pageLink}
                   onBack={() => goBack()}
                   onUpdateLink={handleLinkUpdated}
+                  onReaderLoaded={handleReaderLoaded}
                   onReloadLibrary={() => loadData(true)}
                   onOpenExportModal={(link) => {
                     setExportSingleLink(link);

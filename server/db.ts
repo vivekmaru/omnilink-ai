@@ -306,6 +306,7 @@ export class OmniLinkDB {
     this.db.transaction(() => {
       this.addColumnIfMissing('links', 'workspace_id TEXT NOT NULL DEFAULT \'local-default\'');
       this.addColumnIfMissing('links', 'reader_snapshot TEXT');
+      this.addColumnIfMissing('links', 'reader_version TEXT');
       // Existing holds use their original creation time until the first renewal.
       this.addColumnIfMissing('ai_usage', 'renewed_at TEXT');
       this.addColumnIfMissing('embeddings', 'workspace_id TEXT NOT NULL DEFAULT \'local-default\'');
@@ -361,14 +362,14 @@ export class OmniLinkDB {
           tags TEXT NOT NULL, summary TEXT NOT NULL, ai_summary TEXT, thumbnail_url TEXT,
           favicon_url TEXT, notes TEXT, is_favorite INTEGER DEFAULT 0, is_archived INTEGER DEFAULT 0,
           read_status TEXT DEFAULT 'unread', reading_time_minutes INTEGER DEFAULT 3, ai_score INTEGER DEFAULT 85,
-          feed_id TEXT, feed_title TEXT, is_rss_feed_item INTEGER DEFAULT 0, reader_snapshot TEXT,
+          feed_id TEXT, feed_title TEXT, is_rss_feed_item INTEGER DEFAULT 0, reader_snapshot TEXT, reader_version TEXT,
           created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
           FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
         );
         INSERT INTO links_tenant_migration
           SELECT id, workspace_id, url, title, description, author, platform, category, tags, summary,
             ai_summary, thumbnail_url, favicon_url, notes, is_favorite, is_archived, read_status,
-            reading_time_minutes, ai_score, feed_id, feed_title, is_rss_feed_item, reader_snapshot,
+            reading_time_minutes, ai_score, feed_id, feed_title, is_rss_feed_item, reader_snapshot, reader_version,
             created_at, updated_at
           FROM links;
         DROP TABLE links;
@@ -536,6 +537,7 @@ export class OmniLinkDB {
       feedId: row.feed_id || undefined,
       feedTitle: row.feed_title || undefined,
       isRssFeedItem: Boolean(row.is_rss_feed_item),
+      ...(row.saved_version ? { readerVersion: row.saved_version } : {}),
       readerSnapshot,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -543,7 +545,7 @@ export class OmniLinkDB {
   }
 
   // Map LinkItem to DB parameter object
-  private mapLinkToRow(link: LinkItem, workspaceId: string = LOCAL_WORKSPACE_ID) {
+  private mapLinkToRow(link: LinkItem, workspaceId: string = LOCAL_WORKSPACE_ID, priorVersion?: string) {
     return {
       id: link.id,
       workspace_id: workspaceId,
@@ -568,6 +570,8 @@ export class OmniLinkDB {
       feed_title: link.feedTitle || null,
       is_rss_feed_item: link.isRssFeedItem ? 1 : 0,
       reader_snapshot: link.readerSnapshot ? JSON.stringify(link.readerSnapshot) : null,
+      // Imported IDs and timestamps can be reused. Never trust an imported cache key.
+      reader_version: link.readerSnapshot ? priorVersion ?? randomBytes(9).toString('base64url') : null,
       created_at: link.createdAt || new Date().toISOString(),
       updated_at: link.updatedAt || new Date().toISOString(),
     };
@@ -620,6 +624,20 @@ export class OmniLinkDB {
     return rows.map((r) => this.mapRowToLink(r));
   }
 
+  // Project the article's presence in SQLite so listing bookmarks never
+  // materializes or parses the saved Markdown and HTML.
+  getLibraryLinks(workspaceId: string): LinkItem[] {
+    const rows = this.db.prepare(`
+      SELECT id, url, title, description, author, platform, category, tags,
+             summary, ai_summary, thumbnail_url, favicon_url, notes,
+             is_favorite, is_archived, read_status, reading_time_minutes, ai_score,
+             feed_id, feed_title, is_rss_feed_item, created_at, updated_at,
+             CASE WHEN reader_snapshot IS NOT NULL THEN COALESCE(reader_version, 'legacy') END AS saved_version
+      FROM links WHERE workspace_id = ? ORDER BY created_at DESC
+    `).all(workspaceId);
+    return rows.map(row => this.mapRowToLink(row));
+  }
+
   // Get filtered links with optional criteria
   getFilteredLinks(options: {
     readStatus?: string;
@@ -669,7 +687,10 @@ export class OmniLinkDB {
 
   // Get single link by ID
   getLinkById(id: string, workspaceId: string = LOCAL_WORKSPACE_ID): LinkItem | null {
-    const row = this.db.prepare('SELECT * FROM links WHERE id = ? AND workspace_id = ?').get(id, workspaceId);
+    const row = this.db.prepare(`
+      SELECT *, CASE WHEN reader_snapshot IS NOT NULL THEN COALESCE(reader_version, 'legacy') END AS saved_version
+      FROM links WHERE id = ? AND workspace_id = ?
+    `).get(id, workspaceId);
     if (!row) return null;
     return this.mapRowToLink(row);
   }
@@ -687,12 +708,12 @@ export class OmniLinkDB {
         id, workspace_id, url, title, description, author, platform, category, tags,
         summary, ai_summary, thumbnail_url, favicon_url, notes,
         is_favorite, is_archived, read_status, reading_time_minutes, ai_score,
-        feed_id, feed_title, is_rss_feed_item, reader_snapshot, created_at, updated_at
+        feed_id, feed_title, is_rss_feed_item, reader_snapshot, reader_version, created_at, updated_at
       ) VALUES (
         @id, @workspace_id, @url, @title, @description, @author, @platform, @category, @tags,
         @summary, @ai_summary, @thumbnail_url, @favicon_url, @notes,
         @is_favorite, @is_archived, @read_status, @reading_time_minutes, @ai_score,
-        @feed_id, @feed_title, @is_rss_feed_item, @reader_snapshot, @created_at, @updated_at
+        @feed_id, @feed_title, @is_rss_feed_item, @reader_snapshot, @reader_version, @created_at, @updated_at
       )
     `);
   }
@@ -714,7 +735,10 @@ export class OmniLinkDB {
       updatedAt: new Date().toISOString(),
     };
 
-    const params = this.mapLinkToRow(merged, workspaceId);
+    const params = this.mapLinkToRow(merged, workspaceId,
+      merged.readerSnapshot === existing.readerSnapshot ? existing.readerVersion : undefined);
+    if (params.reader_version) merged.readerVersion = params.reader_version;
+    else delete merged.readerVersion;
     const stmt = this.db.prepare(`
       UPDATE links SET
         workspace_id = @workspace_id,
@@ -739,6 +763,7 @@ export class OmniLinkDB {
         feed_title = @feed_title,
         is_rss_feed_item = @is_rss_feed_item,
         reader_snapshot = @reader_snapshot,
+        reader_version = @reader_version,
         updated_at = @updated_at
       WHERE id = @id AND workspace_id = @workspace_id AND (@expected_url IS NULL OR url = @expected_url)
     `);

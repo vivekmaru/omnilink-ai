@@ -368,10 +368,12 @@ function getFaviconUrl(url: string): string {
 // GET /api/links - Query and filter with ETag / 304 Not Modified support
 app.get('/api/links', (req, res) => {
   const keys = Object.keys(req.query);
-  const complete = keys.length === 1 && req.query.isArchived === 'all';
-  if ((complete || keys.length === 0) && localNotModified(req, res, complete ? 'all' : 'active')) return;
+  const library = req.query.view === 'library';
+  const complete = keys.length === (library ? 2 : 1) && req.query.isArchived === 'all';
+  if (complete && localNotModified(req, res, library ? 'library' : 'all')) return;
+  if (!keys.length && localNotModified(req, res, 'active')) return;
 
-  let results = linksFor(req);
+  let results = library ? omniDb.getLibraryLinks(workspaceFor(req)) : linksFor(req);
   const { q, platform, category, tag, readStatus, isFavorite, isArchived, sort, feedId, isRss } = req.query;
 
   if (q && typeof q === 'string') {
@@ -766,6 +768,17 @@ app.delete('/api/links/:id', (req, res) => {
 
   saveLinks(workspaceId);
   res.json({ success: true, id });
+});
+
+// Opening a saved copy must never initiate a fetch from the original site.
+app.get('/api/links/:id/saved-reader', (req, res) => {
+  const link = omniDb.getLinkById(req.params.id, workspaceFor(req));
+  if (!link?.readerSnapshot) {
+    res.status(404).json({ error: 'Saved article unavailable.' });
+    return;
+  }
+  const { id, url, updatedAt, readerVersion, readerSnapshot: snapshot } = link;
+  res.json({ id, url, updatedAt, readerVersion, snapshot });
 });
 
 // GET /api/links/:id/reader - Get or extract offline reader mode article snapshot

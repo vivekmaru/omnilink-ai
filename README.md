@@ -88,6 +88,10 @@ If a save fails, the article editor keeps your edits for retry. If the connectio
 
 Device-only drafts stay in this browser and do not sync automatically. Save them to the server before clearing browser storage or switching accounts. Server backups exclude these drafts.
 
+## Read saved articles
+
+The web app downloads the bookmark list first. Opening a bookmark with a saved article loads its text from OmniLink. Open the articles you want to read offline while connected. The app keeps opened copies in this workspace’s browser cache when space allows. A fresh launch still needs a connection to verify the session.
+
 ## Back up and restore bookmarks
 
 Open **Settings → Backup** while connected to your server. Both the JSON and encrypted downloads include active and archived bookmarks, notes and saved reader snapshots. You need the passphrase to decrypt an encrypted file. Restore merges by exact URL and leaves existing entries intact. A status message shows additions, skips and the new total. The server accepts up to 50 MiB of decoded JSON per restore request.
