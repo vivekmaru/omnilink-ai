@@ -5,7 +5,7 @@
 
 ## Engineering roadmap
 
-Updated 13 December 2026 against `2c67ac6` and the bookmark grid branch. The August findings below describe the original system. Use [the current architecture](../ARCHITECTURE.md) for implemented behavior and the [product requirements](../PRD.md) for intended features.
+Updated 13 December 2026 against `4d3d238` and the grid selection branch. The August findings below describe the original system. Use [the current architecture](../ARCHITECTURE.md) for implemented behavior and the [product requirements](../PRD.md) for intended features.
 
 OmniLink helps developers and researchers capture, read and retrieve links across the web app, extension, mobile and MCP clients. Preserving the library and isolating each workspace take priority over new retrieval features. Small work fits one component, medium work crosses components, and large work needs a migration or coordinated rollout.
 
@@ -74,6 +74,22 @@ Local headless Chromium, 1440 × 900, production builds against `2c67ac6`. Each 
 | 10,000 | 7,500 | 3 | 1,703 → 437 | 563 → 197 |
 
 With 750 short cards at 390, 1024 and 1440 pixels wide, all nine returns after scrolling, jumping or opening a saved link through the add dialog landed within one pixel of the previous location. The [scroll tests](../tests/libraryScroll.test.ts) cover new input, cancellation, missing cards and changed row heights. The 7,500-card page still had 117,316 DOM elements. Reducing that count needs separate checks for search, keyboard access, scroll restoration and selection across the entire result.
+
+### Selecting and updating cards
+
+[LinkGrid](../src/components/LinkGrid.tsx) reuses cards when their bookmark and selection state stay the same. A grid attribute controls checkbox visibility. The current handlers run even when a card stays mounted through an edit or a menu stays open across updates. [Component tests](../tests/linkGrid.test.tsx) cover both cases.
+
+Five paired trials compared the production build with `4d3d238` in headless Chromium at 1440 × 900. Each trial used a fresh context with 7,500 active cards from 10,000 synthetic bookmarks. The builds alternated order. Each median runs from the synthetic click to the second animation frame, measured in milliseconds.
+
+| Interaction in order | Before | After |
+| --- | ---: | ---: |
+| Shift-click the first card | 241 | 43 |
+| Click a second card | 191 | 46 |
+| Deselect the first card | 167 | 47 |
+| Clear selection with Done | 266 | 51 |
+| Open Add Link | 133 | 64 |
+
+Keeping one hidden button per card increased the initial DOM from 117,316 to 124,816 elements. Median grid time from response completion to the second animation frame was 525 ms before and 460 ms after in this run. At 390, 1024 and 1440 pixels wide, Chromium also verified pointer targets, keyboard toggling, starring, filtered selection and return to the previous row.
 
 ### Open work in priority order
 

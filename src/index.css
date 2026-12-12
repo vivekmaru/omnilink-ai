@@ -113,6 +113,15 @@
   animation: cardEntrance 0.25s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+/* Switching selection mode only changes the grid, leaving unchanged cards alone. */
+.bookmark-toggle {
+  display: none;
+}
+
+.bookmark-grid[data-selecting="true"] .bookmark-toggle {
+  display: flex;
+}
+
 /* Animate the first few rows without starting an animation per bookmark. */
 .bookmark-grid > :nth-child(n + 25) {
   animation: none;

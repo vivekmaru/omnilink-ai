@@ -14,7 +14,7 @@ import {
 import { Sidebar } from './components/Sidebar';
 import { Navbar } from './components/Navbar';
 import { FilterBar } from './components/FilterBar';
-import { LinkCard } from './components/LinkCard';
+import { LinkGrid } from './components/LinkGrid';
 import { LinkListView } from './components/LinkListView';
 import { AddLinkModal } from './components/AddLinkModal';
 import { ToastContainer, ToastMessage } from './components/Toast';
@@ -1173,30 +1173,24 @@ export default function App() {
               <>
                 {/* View 1: 3-Column Card Grid */}
                 {currentView === 'grid' && (
-                  <div className="bookmark-grid relative grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 sm:gap-4">
-                    {filteredLinks.map((link) => (
-                      <LinkCard
-                        key={link.id}
-                        link={link}
-                        isSelected={selectedIdSet.has(link.id)}
-                        onToggleSelect={(id) =>
-                          setSelectedIds((prev) =>
-                            prev.includes(id) ? prev.filter((i) => i !== id) : [...prev, id]
-                          )
-                        }
-                        selectionMode={selectedIds.length > 0}
-                        onSelect={handleOpenDetail}
-                        onToggleFavorite={handleToggleFavorite}
-                        onToggleArchive={handleToggleArchive}
-                        onDelete={handleDelete}
-                        onReExtractAI={handleReExtractAI}
-                        onExportMarkdown={(link) => {
-                          setExportSingleLink(link);
-                          setExportModalOpen(true);
-                        }}
-                      />
-                    ))}
-                  </div>
+                  <LinkGrid
+                    links={filteredLinks}
+                    selectedIds={selectedIdSet}
+                    onToggleSelect={(id) =>
+                      setSelectedIds((prev) =>
+                        prev.includes(id) ? prev.filter((i) => i !== id) : [...prev, id]
+                      )
+                    }
+                    onSelect={handleOpenDetail}
+                    onToggleFavorite={handleToggleFavorite}
+                    onToggleArchive={handleToggleArchive}
+                    onDelete={handleDelete}
+                    onReExtractAI={handleReExtractAI}
+                    onExportMarkdown={(link) => {
+                      setExportSingleLink(link);
+                      setExportModalOpen(true);
+                    }}
+                  />
                 )}
 
                 {/* View 2: High Density List Table */}
