@@ -41,4 +41,21 @@ One headless Chromium 159 run per size at 390 × 844 on `f9907ed` used Grid firs
 | 7,500 | Grid | 63 | 316 | 444 | 527 | 92 MiB |
 | 7,500 | List | 127 | 700 | 215 | 699 | 207 MiB |
 
-All four cases matched the final title with `window.find`, reached it via Shift+Tab from the adjacent action and opened it with Enter. Its top edge moved 0 px after Back. Physical phone timings, renderer memory and native Find remain unverified.
+All four cases matched the final title with `window.find`, reached it via Shift+Tab from the adjacent action and opened it with Enter. Its top edge moved 0 px after Back.
+
+## Motorola comparison
+
+On 18 December 2026 the same Moto G54 5G (7.4 GiB available to Android, Android 15, Chrome 159.0.8154.58, 432 × 808 CSS pixels) ran production builds before (`8bc420d`) and after (`bdb5a97`) the List change. List keeps each title searchable, groups 32 rows for deferred layout and shares icon shapes across buttons.
+
+| Active | Layout | Filter (ms) | Clear (ms) | Back (ms) | Switch to other layout (ms) | Max JS heap (MiB) | Max renderer PSS (MiB) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 750 | Grid | 73 → 81 | 204 → 216 | 206 → 181 | 300 → 172 | 14 → 26 | 198 → 202 |
+| 750 | List | 88 → 83 | 356 → 176 | 333 → 154 | 240 → 168 | 22 → 16 | 196 → 159 |
+| 7,500 | Grid | 239 → 247 | 1,022 → 1,033 | 982 → 989 | 2,425 → 1,140 | 169 → 149 | 1,535 → 1,653 |
+| 7,500 | List | 306 → 187 | 2,546 → 804 | 2,571 → 1,000 | 1,112 → 1,086 | 168 → 121 | 2,422 → 1,838 |
+
+Each size and build used three fresh Chrome sessions, testing Grid first, List first, then Grid first. Timings are medians from just before sending input over USB through two animation frames after the expected content appeared. The switch into List is in the Grid row. Samples taken every 200 ms for JS and every second for Android PSS include memory retained across layout switches. These are sampled maxima, with no continuous trace.
+
+At 7,500 bookmarks, List contained 120,526 document elements, down from 195,292. The single first article open in List took 885 → 836 ms. Reopening the same article after Grid took 579 and 508 ms before, then 459 and 479 ms after. At 750 bookmarks the first List open took 907 → 925 ms. Reopens took 103 and 94 ms before, then 104 and 80 ms after.
+
+All 24 timed cases found the final bookmark with `window.find`, focused it with Shift+Tab and opened it with Enter. Its top edge moved 0 px after Back. In four separate checks on the updated build, Chrome’s native Find in page brought the last title into view in both layouts at both sizes. It stayed visible when Find closed.
