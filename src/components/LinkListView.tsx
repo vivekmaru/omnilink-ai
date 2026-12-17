@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Check, Copy, ExternalLink, Star } from 'lucide-react';
+import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Check } from 'lucide-react';
 import type { LinkItem } from '../types';
 
 interface LinkListViewProps {
@@ -35,8 +35,8 @@ function CopyLink({ url, title }: { url: string; title: string }) {
   }
 
   return (
-    <button type="button" onClick={copy} className={action} title="Copy link" aria-label={`Copy link for ${title}`}>
-      {result === 'copied' ? <Check className="size-4 text-accent" /> : <Copy className="size-4" />}
+    <button type="button" onClick={copy} className={result === 'copied' ? action : `${action} list-copy`} title="Copy link" aria-label={`Copy link for ${title}`}>
+      {result === 'copied' ? <Check className="size-4 text-accent" /> : null}
       {result && (
         <span role="status" className={result === 'copied' ? 'sr-only' : 'absolute right-full z-10 rounded-md bg-ink px-2 py-1 whitespace-nowrap text-surface'}>
           {result === 'copied' ? 'Link copied' : 'Couldn’t copy link'}
@@ -46,17 +46,108 @@ function CopyLink({ url, title }: { url: string; title: string }) {
   );
 }
 
-export const LinkListView: React.FC<LinkListViewProps> = ({
-  links,
-  selectedIds,
-  onToggleSelectId,
-  onSelectAll,
-  onClearSelection,
-  onOpenDetail,
-  onToggleFavorite,
-}) => {
+type RowActions = Pick<LinkListViewProps, 'onOpenDetail' | 'onToggleSelectId' | 'onToggleFavorite'>;
+type RowProps = RowActions & { link: LinkItem; isSelected: boolean };
+
+const BookmarkRow = memo(function BookmarkRow({
+  link, isSelected, onOpenDetail, onToggleSelectId, onToggleFavorite,
+}: RowProps) {
+  const title = link.title || link.url;
+  const status = statusLabels[link.readStatus] ?? 'Unread';
+  const summary = link.summary?.tldr || link.aiSummary?.tldr || link.description || link.url;
+  const tags = link.tags?.join(', ');
+  return (
+    <tr
+      role="row"
+      onClick={() => onOpenDetail(link)}
+      className={isSelected ? 'cursor-pointer bg-accent/10' : 'cursor-pointer hover:bg-accent/5'}
+    >
+      <td role="cell" onClick={(event) => event.stopPropagation()}>
+        <label className="flex h-10 cursor-pointer items-center justify-center">
+          <input
+            type="checkbox"
+            aria-label={`Select ${title}`}
+            checked={isSelected}
+            onChange={() => onToggleSelectId(link.id)}
+            className={checkbox}
+          />
+        </label>
+      </td>
+      <td role="cell" onClick={(event) => event.stopPropagation()}>
+        <button
+          type="button"
+          className={`${action} list-star ${link.isFavorite ? 'text-amber-600 dark:text-amber-400' : ''}`}
+          aria-label={`Star ${title}`}
+          aria-pressed={!!link.isFavorite}
+          title={link.isFavorite ? 'Remove star' : 'Star'}
+          onClick={() => onToggleFavorite(link.id, !!link.isFavorite)}
+        />
+      </td>
+      <td role="cell" className="py-3 pr-1 pl-1 @xl:pr-6 @xl:pl-3">
+        <button
+          type="button"
+          title={title}
+          className="line-clamp-2 min-h-6 w-full text-left text-sm font-semibold wrap-anywhere text-ink hover:text-accent focus-visible:outline-accent @xl:line-clamp-1 @xl:text-[0.9375rem]"
+        >
+          {title}
+        </button>
+        <p className="mt-0.5 truncate @xl:text-[0.8125rem]">
+          <span className="@xl:hidden">{status} · </span>
+          {link.feedTitle && `${link.feedTitle} · `}
+          {summary}
+        </p>
+      </td>
+      <td role="cell" className="hidden truncate pr-4 @3xl:table-cell" title={link.category}>
+        {link.category || '—'}
+      </td>
+      <td role="cell" className="hidden truncate pr-4 @5xl:table-cell" title={tags}>
+        {tags || '—'}
+      </td>
+      <td role="cell" className={`hidden font-medium @xl:table-cell ${link.readStatus === 'reading' ? 'text-accent' : ''}`}>
+        {status}
+      </td>
+      <td role="cell" className="relative @md:pr-2" onClick={(event) => event.stopPropagation()}>
+        <CopyLink url={link.url} title={title} />
+        <a href={link.url} target="_blank" rel="noopener noreferrer" className={`${action} list-external`}
+          aria-label={`Open ${title} in a new tab`} title="Open in a new tab" />
+      </td>
+    </tr>
+  );
+});
+
+// Keep every title and control in the document for browser Find and keyboard
+// navigation. Each group shares a single offscreen layout boundary.
+const groupSize = 32;
+
+export function LinkListView(props: LinkListViewProps) {
+  const { links, selectedIds, onSelectAll, onClearSelection } = props;
   const selected = useMemo(() => new Set(selectedIds), [selectedIds]);
   const allSelected = links.length > 0 && selected.size === links.length;
+
+  // App callbacks capture the current library and route. As in LinkGrid,
+  // keep their identities stable while dispatching to the latest handlers.
+  const latest = useRef(props);
+  useLayoutEffect(() => { latest.current = props; });
+  const actions = useMemo<RowActions>(() => ({
+    onOpenDetail: link => latest.current.onOpenDetail(link),
+    onToggleSelectId: id => latest.current.onToggleSelectId(id),
+    onToggleFavorite: (id, current) => latest.current.onToggleFavorite(id, current),
+  }), []);
+
+  const groups = useMemo(() => {
+    const bodies = [];
+    for (let start = 0; start < links.length; start += groupSize) {
+      const rows = links.slice(start, start + groupSize);
+      bodies.push(
+        <tbody role="rowgroup" key={start} style={{ '--row-count': rows.length } as React.CSSProperties}>
+          {rows.map(link => (
+            <BookmarkRow key={link.id} link={link} isSelected={selected.has(link.id)} {...actions} />
+          ))}
+        </tbody>
+      );
+    }
+    return bodies;
+  }, [links, selected, actions]);
 
   return (
     <div className="@container rounded-xl border border-(--card-border) bg-surface text-xs text-(--ink-muted)">
@@ -88,78 +179,8 @@ export const LinkListView: React.FC<LinkListViewProps> = ({
             </th>
           </tr>
         </thead>
-        <tbody role="rowgroup" className="divide-y divide-(--card-border)">
-          {links.map((link) => {
-            const isSelected = selected.has(link.id);
-            const title = link.title || link.url;
-            const status = statusLabels[link.readStatus] ?? 'Unread';
-            const summary = link.summary?.tldr || link.aiSummary?.tldr || link.description || link.url;
-            const tags = link.tags?.join(', ');
-            return (
-              <tr
-                role="row"
-                key={link.id}
-                onClick={() => onOpenDetail(link)}
-                className={isSelected ? 'cursor-pointer bg-accent/10' : 'cursor-pointer hover:bg-accent/5'}
-              >
-                <td role="cell" onClick={(event) => event.stopPropagation()}>
-                  <label className="flex h-10 cursor-pointer items-center justify-center">
-                    <input
-                      type="checkbox"
-                      aria-label={`Select ${title}`}
-                      checked={isSelected}
-                      onChange={() => onToggleSelectId(link.id)}
-                      className={checkbox}
-                    />
-                  </label>
-                </td>
-                <td role="cell" onClick={(event) => event.stopPropagation()}>
-                  <button
-                    type="button"
-                    className={action}
-                    aria-label={`Star ${title}`}
-                    aria-pressed={!!link.isFavorite}
-                    title={link.isFavorite ? 'Remove star' : 'Star'}
-                    onClick={() => onToggleFavorite(link.id, !!link.isFavorite)}
-                  >
-                    <Star className={link.isFavorite ? 'size-4 fill-current text-amber-600 dark:text-amber-400' : 'size-4'} />
-                  </button>
-                </td>
-                <td role="cell" className="py-3 pr-1 pl-1 @xl:pr-6 @xl:pl-3">
-                  <button
-                    type="button"
-                    title={title}
-                    className="line-clamp-2 min-h-6 w-full text-left text-sm font-semibold wrap-anywhere text-ink hover:text-accent focus-visible:outline-accent @xl:line-clamp-1 @xl:text-[15px]"
-                  >
-                    {title}
-                  </button>
-                  <p className="mt-0.5 truncate @xl:text-[13px]">
-                    <span className="@xl:hidden">{status} · </span>
-                    {link.feedTitle && `${link.feedTitle} · `}
-                    {summary}
-                  </p>
-                </td>
-                <td role="cell" className="hidden truncate pr-4 @3xl:table-cell" title={link.category}>
-                  {link.category || '—'}
-                </td>
-                <td role="cell" className="hidden truncate pr-4 @5xl:table-cell" title={tags}>
-                  {tags || '—'}
-                </td>
-                <td role="cell" className="hidden font-medium @xl:table-cell">
-                  <span className={link.readStatus === 'reading' ? 'text-accent' : undefined}>{status}</span>
-                </td>
-                <td role="cell" className="relative @md:pr-2" onClick={(event) => event.stopPropagation()}>
-                  <CopyLink url={link.url} title={title} />
-                  <a href={link.url} target="_blank" rel="noopener noreferrer" className={action}
-                    aria-label={`Open ${title} in a new tab`} title="Open in a new tab">
-                    <ExternalLink className="size-4" />
-                  </a>
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
+        {groups}
       </table>
     </div>
   );
-};
+}

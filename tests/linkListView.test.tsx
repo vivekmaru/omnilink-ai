@@ -24,12 +24,12 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function render(selectedIds: string[]) {
+function render(selectedIds: string[], items = links) {
   const actions = {
     onOpenDetail: vi.fn(), onToggleFavorite: vi.fn(), onToggleSelectId: vi.fn(),
     onSelectAll: vi.fn(), onClearSelection: vi.fn(),
   };
-  act(() => root.render(<LinkListView links={links} selectedIds={selectedIds} {...actions} />));
+  act(() => root.render(<LinkListView links={items} selectedIds={selectedIds} {...actions} />));
   return actions;
 }
 
@@ -60,4 +60,52 @@ it('keeps the row controls separate from the article opener', () => {
   expect(actions.onOpenDetail).not.toHaveBeenCalled();
   act(() => row.querySelector<HTMLButtonElement>('[title="First"]')!.click());
   expect(actions.onOpenDetail).toHaveBeenCalledExactlyOnceWith(first);
+});
+
+it('keeps every title and action available across groups and a short final group', () => {
+  const items = Array.from({ length: 101 }, (_, index) => ({
+    ...first, id: String(index), title: 'Bookmark ' + index, url: 'https://example.com/' + index,
+  }));
+  const actions = render(['100'], items);
+  const groups = Array.from(document.querySelectorAll('tbody'));
+  expect(groups.length).toBeGreaterThan(1);
+  for (const group of groups) {
+    expect(Number(group.style.getPropertyValue('--row-count'))).toBe(group.rows.length);
+  }
+  const rows = document.querySelectorAll('tbody tr');
+  expect(Array.from(rows, row => row.querySelector('button[title^="Bookmark"]')?.textContent))
+    .toEqual(items.map(item => item.title));
+  const last = rows[100];
+  expect(last.querySelector<HTMLInputElement>('input')!.checked).toBe(true);
+  expect(last.querySelector('a')!.href).toBe(items[100].url);
+  expect(last.querySelector('[aria-label="Copy link for Bookmark 100"]')).not.toBeNull();
+  act(() => last.querySelector<HTMLButtonElement>('[title="Bookmark 100"]')!.click());
+  expect(actions.onOpenDetail).toHaveBeenCalledExactlyOnceWith(items[100]);
+  // Filtering can leave a previously full offscreen group with one row.
+  // Reserve only the space needed by the remaining bookmarks.
+  const length = groups[0].rows.length;
+  render([], items.slice(0, length + 1));
+  const tail = document.querySelectorAll('tbody')[1];
+  expect(tail.rows).toHaveLength(1);
+  expect(tail.style.getPropertyValue('--row-count')).toBe('1');
+  render([], items);
+  expect(document.querySelectorAll('tbody')[1].style.getPropertyValue('--row-count')).toBe(String(length));
+  render(['100'], items.slice(-1));
+  expect(document.querySelectorAll('tbody tr')).toHaveLength(1);
+  expect(document.querySelector<HTMLInputElement>('[aria-label="Select all bookmarks"]')!.checked).toBe(true);
+});
+
+it('dispatches actions to current callbacks when unchanged bookmarks are reused', () => {
+  const initial = render([]);
+  const title = document.querySelector<HTMLButtonElement>('[title="First"]')!;
+  title.focus();
+  const current = render(['b']);
+  expect(document.activeElement).toBe(title);
+  act(() => title.click());
+  act(() => document.querySelector<HTMLButtonElement>('[aria-label="Star First"]')!.click());
+  act(() => document.querySelector<HTMLInputElement>('[aria-label="Select First"]')!.click());
+  expect(initial.onOpenDetail).not.toHaveBeenCalled();
+  expect(current.onOpenDetail).toHaveBeenCalledExactlyOnceWith(first);
+  expect(current.onToggleFavorite).toHaveBeenCalledExactlyOnceWith('a', false);
+  expect(current.onToggleSelectId).toHaveBeenCalledExactlyOnceWith('a');
 });
