@@ -344,6 +344,12 @@ describe('workspace backup client', () => {
     expect(ApiService.getLocalCache()).toEqual([active]);
   });
 
+  it('checks the actual download size including encryption or indentation against the file picker limit', () => {
+    const limit = 384 * 1024 * 1024;
+    expect(() => restore.checkBackupFileSize({ size: limit })).not.toThrow();
+    expect(() => restore.checkBackupFileSize({ size: limit + 1 })).toThrow('384 MiB');
+  });
+
   it('plans batches using UTF-8 bytes while keeping each reader intact', () => {
     const large = { ...active, readerSnapshot: { ...article, contentMarkdown: 'Ω'.repeat(2 * 1024 * 1024) } };
     const backup = Array<LinkItem>(13).fill(large);
@@ -375,17 +381,21 @@ describe('workspace backup client', () => {
   it.each(['cancel', 'wrong receipt', 'switch'])('stops before commit on %s', async reason => {
     vi.spyOn(restore, 'restorePlan').mockReturnValue([1, 2]);
     const calls = mockFetch(Response.json({ uploadId: 'abc', received: 1 }),
-      Response.json({ uploadId: 'abc', received: 1 }), Response.json({ success: true }));
+      ...(reason === 'wrong receipt' ? [Response.json({ uploadId: 'abc', received: 1 })] : []),
+      Response.json({ success: true }));
     const controller = new AbortController();
     const update = () => {
       if (reason === 'cancel') controller.abort();
       if (reason === 'switch') ApiService.setWorkspaceNamespace('workspace-b');
     };
-    await expect(ApiService.importLinksWithResult([active, archived], 'merge', { signal: controller.signal, update })).rejects.toThrow();
+    const pending = ApiService.importLinksWithResult([active, archived], 'merge', { signal: controller.signal, update });
+    if (reason === 'cancel') await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    else if (reason === 'wrong receipt') await expect(pending).rejects.toThrow('confirm the uploaded batch');
+    else await expect(pending).rejects.toThrow('workspace changed');
     const urls = calls.mock.calls.map(([url]) => url);
-    expect(urls).not.toContain('/api/import/commit');
     if (reason === 'switch') expect(urls).toEqual(['/api/import/stage']);
-    else expect(urls.at(-1)).toBe('/api/import/cancel');
+    else if (reason === 'cancel') expect(urls).toEqual(['/api/import/stage', '/api/import/cancel']);
+    else expect(urls).toEqual(['/api/import/stage', '/api/import/stage', '/api/import/cancel']);
   });
 
   it('refuses to report incomplete import counts as success', async () => {

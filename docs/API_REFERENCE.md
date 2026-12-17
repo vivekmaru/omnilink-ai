@@ -93,6 +93,8 @@ For larger backups the browser sends a sequence of requests to the same server p
 
 Each batch must be nonempty. The browser targets 4 MiB per batch, keeping each article intact. Requests over 50 MiB and uploads over 256 MiB of validated JSON records return 413. Offsets count bookmarks. Out-of-order batches, changed mode or total and incomplete commits return 409. Duplicate URLs across batches in `replace` cause a rollback and 400.
 
+Multi-user servers check a two-second processing budget between records during the final staged import. Exceeding it returns 503 and rolls back the entire transaction. A single SQLite operation, commit or rollback can extend the actual elapsed time. Local single-user restores have no time budget.
+
 Temporary SQLite storage is discarded on cancellation, final commit, process exit or ten minutes without an accepted batch. The process allows four active uploads, with at most two per hosted workspace. Excess uploads return 429. Unknown, expired and inaccessible uploads return 404. Restart from the original file after interruption. If the final response was lost, inspect the library before retrying.
 
 

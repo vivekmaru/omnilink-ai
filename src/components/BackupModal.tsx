@@ -1,4 +1,4 @@
-import { restorePlan, type RestoreLibrary } from '../services/restore';
+import { checkBackupFileSize, restorePlan, type RestoreLibrary } from '../services/restore';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
@@ -25,8 +25,8 @@ interface BackupModalProps {
   onRestore: RestoreLibrary;
 }
 
-function downloadBackup(content: string, filename: string, type: string): void {
-  const url = URL.createObjectURL(new Blob([content], { type }));
+function downloadBackup(file: Blob, filename: string): void {
+  const url = URL.createObjectURL(file);
   const link = document.createElement('a');
   link.href = url;
   link.download = filename;
@@ -117,10 +117,12 @@ export const BackupModal: React.FC<BackupModalProps> = ({
         filename = `omnilink-knowledge-digest-${date}.md`;
       }
       ApiService.assertWorkspace(generation);
-      downloadBackup(content, filename, format === 'markdown' ? 'text/markdown' : 'application/json');
+      const file = new Blob([content], { type: format === 'markdown' ? 'text/markdown' : 'application/json' });
+      downloadBackup(file, filename);
       setSuccess(`Exported ${links.length} ${links.length === 1 ? 'link' : 'links'}.`);
       if (format !== 'markdown') {
         try {
+          checkBackupFileSize(file);
           restorePlan(links, 'merge');
         } catch (err) {
           setWarning(err instanceof Error ? err.message : 'The backup may be too large to restore.');
@@ -150,7 +152,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
 
     try {
       // Allow room for encrypted base64 or indented JSON before reading into memory.
-      if (file.size > 384 * 1024 * 1024) throw new Error('Backup files must be 384 MiB or smaller.');
+      checkBackupFileSize(file);
       const parsed = JSON.parse(await file.text());
       let links: LinkItem[];
       if (parsed?.ciphertext && parsed.iv && parsed.salt) {

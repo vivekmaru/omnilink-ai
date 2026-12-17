@@ -8,6 +8,9 @@ import type { RequestContext } from './securityBoundary';
 
 const idleTimeout = 10 * 60_000;
 const maxActive = 4;
+// Shared servers execute SQLite calls synchronously. Bound the work between
+// records and roll the entire transaction back if it runs over budget.
+const hostedCommitBudgetMs = 2_000;
 
 export class RestoreError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
@@ -120,8 +123,18 @@ export class StagedRestores {
     try {
       const hasId = upload.database.prepare('SELECT 1 FROM staged WHERE id = ? LIMIT 1');
       const rows = upload.database.prepare<[], { body: string }>('SELECT body FROM staged ORDER BY rowid');
+      const deadline = owner.mode === 'multi-user' ? performance.now() + hostedCommitBudgetMs : undefined;
+      function checkDeadline() {
+        if (deadline !== undefined && performance.now() >= deadline) {
+          throw new RestoreError(503, 'Restore exceeded the shared server time limit. No changes were saved. Try a smaller backup.');
+        }
+      }
       function* links(): Generator<LinkItem> {
-        for (const row of rows.iterate()) yield JSON.parse(row.body);
+        checkDeadline();
+        for (const row of rows.iterate()) {
+          yield JSON.parse(row.body);
+          checkDeadline();
+        }
       }
       return library.importRecords(links(), upload.mode, owner.workspace.id, candidate => !!hasId.get(candidate));
     } finally {

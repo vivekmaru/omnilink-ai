@@ -4,6 +4,12 @@ export const maxRestoreBytes = 256 * 1024 * 1024;
 const requestLimit = 50 * 1024 * 1024;
 const batchTarget = 4 * 1024 * 1024;
 
+export function checkBackupFileSize(file: Pick<Blob, 'size'>) {
+  if (file.size > 384 * 1024 * 1024) {
+    throw new Error('This file exceeds the 384 MiB restore limit. Choose a smaller backup.');
+  }
+}
+
 export interface RestoreProgress {
   signal: AbortSignal;
   update: (uploaded: number, committing: boolean) => void;

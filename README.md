@@ -102,6 +102,8 @@ Open **Settings → Backup** while connected to your server. Both the JSON and e
 
 For backups over 50 MiB, OmniLink uploads bookmarks in batches. You can cancel during upload. A single transaction saves all batches after upload finishes. If you lose the connection during the final save, reload the library to check the result before retrying.
 
+On a shared server, a staged import that exceeds the two-second processing budget rolls back. Use a smaller backup if you see this warning.
+
 The browser reads and decrypts the whole file in memory. Use a device with enough free memory. The file limit is 384 MiB including formatting or encryption, with up to 256 MiB of decoded bookmark records. Each bookmark and its saved article must fit in one 50 MiB request. See the [restore API](docs/API_REFERENCE.md#staged-restore).
 
 For full disaster recovery, stop all writers including MCP and copy the whole `data/` directory. The browser export covers bookmarks only. Accounts, service tokens, RSS subscriptions and vector indexes live separately.

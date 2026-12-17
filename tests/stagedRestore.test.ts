@@ -22,6 +22,7 @@ describe('staged restore', () => {
     uploads = new StagedRestores();
   });
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
     library.close();
   });
@@ -70,6 +71,16 @@ describe('staged restore', () => {
     uploads.append({ ...batch, uploadId, offset: 1, links: [first] }, owner);
     expect(uploads.commit(uploadId, owner, library)).toEqual({ count: 1, skipped: 1, total: 2 });
     expect(library.getAllLinks().find(l => l.url === second.url)?.id).not.toBe(first.id);
+  });
+
+  it('rolls back a hosted restore that runs out of time after its last insert', () => {
+    const hosted = { ...owner, mode: 'multi-user' as const };
+    const before = library.getAllLinks();
+    const { uploadId } = uploads.append({ ...start, total: 1 }, hosted);
+    vi.spyOn(performance, 'now').mockReturnValueOnce(0).mockReturnValueOnce(100).mockReturnValue(2001);
+    expect(() => uploads.commit(uploadId, hosted, library)).toThrow('shared server time limit');
+    expect(library.getAllLinks()).toEqual(before);
+    expect(() => uploads.commit(uploadId, hosted, library)).toThrow('unavailable');
   });
 
   it('reserves room for other hosted workspaces', () => {
