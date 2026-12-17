@@ -92,7 +92,7 @@ export function classifyEndpointPolicy(req: Request): EndpointPolicy {
   if (path === '/api/links/check-duplicate' || path === '/api/links/preview-metadata' || path === '/api/rss/discover') {
     return 'repository:read';
   }
-  if (path === '/api/import') return 'repository:admin';
+  if (path === '/api/import' || path.startsWith('/api/import/')) return 'repository:admin';
   if (path.includes('/batch')) return 'repository:admin';
   if (path.includes('/rss/')) {
     if (req.method === 'GET' || req.method === 'HEAD') return 'repository:read';

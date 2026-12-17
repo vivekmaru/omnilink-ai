@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import { restorePlan, type RestoreLibrary } from '../services/restore';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
   ShieldCheck,
@@ -21,7 +22,7 @@ interface BackupModalProps {
   onClose: () => void;
   /** 'page' renders inline in the Settings page instead of as a pop-up. */
   variant?: 'modal' | 'page';
-  onRestore: (links: LinkItem[], generation: number) => Promise<{ message: string; refreshed: boolean }>;
+  onRestore: RestoreLibrary;
 }
 
 function downloadBackup(content: string, filename: string, type: string): void {
@@ -72,7 +73,11 @@ export const BackupModal: React.FC<BackupModalProps> = ({
   const [passphrase, setPassphrase] = useState('');
   const [confirmPassphrase, setConfirmPassphrase] = useState('');
   const [decryptPassphrase, setDecryptPassphrase] = useState('');
-  const [operation, setOperation] = useState<'exporting' | 'restoring' | null>(null);
+  const [operation, setOperation] = useState<'exporting' | 'reading' | 'restoring' | null>(null);
+  const [preview, setPreview] = useState<{ links: LinkItem[]; generation: number; name: string } | null>(null);
+  const [progress, setProgress] = useState({ uploaded: 0, committing: false });
+  const upload = useRef<AbortController | null>(null);
+  useEffect(() => () => { upload.current?.abort(); }, []);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [warning, setWarning] = useState<string | null>(null);
@@ -114,8 +119,12 @@ export const BackupModal: React.FC<BackupModalProps> = ({
       ApiService.assertWorkspace(generation);
       downloadBackup(content, filename, format === 'markdown' ? 'text/markdown' : 'application/json');
       setSuccess(`Exported ${links.length} ${links.length === 1 ? 'link' : 'links'}.`);
-      if (format !== 'markdown' && new Blob([JSON.stringify({ links, mode: 'merge' })]).size > 50 * 1024 * 1024) {
-        setWarning('This backup exceeds the 50 MiB restore limit. Keep the file and split the decrypted links into smaller JSON arrays before importing.');
+      if (format !== 'markdown') {
+        try {
+          restorePlan(links, 'merge');
+        } catch (err) {
+          setWarning(err instanceof Error ? err.message : 'The backup may be too large to restore.');
+        }
       }
       if (format === 'encrypted') {
         setPassphrase('');
@@ -134,12 +143,14 @@ export const BackupModal: React.FC<BackupModalProps> = ({
     if (!file || operation) return;
 
     const generation = ApiService.getWorkspaceGeneration();
-    setOperation('restoring');
+    setOperation('reading');
     setError(null);
     setSuccess(null);
     setWarning(null);
 
     try {
+      // Allow room for encrypted base64 or indented JSON before reading into memory.
+      if (file.size > 384 * 1024 * 1024) throw new Error('Backup files must be 384 MiB or smaller.');
       const parsed = JSON.parse(await file.text());
       let links: LinkItem[];
       if (parsed?.ciphertext && parsed.iv && parsed.salt) {
@@ -150,13 +161,39 @@ export const BackupModal: React.FC<BackupModalProps> = ({
       } else {
         throw new Error('Unrecognized backup format.');
       }
-      const result = await onRestore(links, generation);
-      if (result.refreshed) setSuccess(result.message);
-      else setWarning(`${result.message} The links could not refresh. Reload to see the restored links.`);
+      ApiService.assertWorkspace(generation);
+      if (!links.length) throw new Error('This backup contains no bookmarks.');
+      restorePlan(links, 'merge');
+      setPreview({ links, generation, name: file.name });
       setDecryptPassphrase('');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not restore the backup.');
+      setError(err instanceof SyntaxError ? 'This file contains invalid backup JSON.'
+        : err instanceof Error ? err.message : 'Could not read the backup.');
     } finally {
+      setOperation(null);
+    }
+  };
+
+  const restore = async () => {
+    if (!preview || operation) return;
+    const controller = new AbortController();
+    upload.current = controller;
+    setOperation('restoring');
+    setProgress({ uploaded: 0, committing: false });
+    setError(null);
+    try {
+      const result = await onRestore(preview.links, preview.generation, {
+        signal: controller.signal,
+        update: (uploaded, committing) => setProgress({ uploaded, committing }),
+      });
+      if (result.refreshed) setSuccess(result.message);
+      else setWarning(`${result.message} The links could not refresh. Reload to see the restored links.`);
+    } catch (err) {
+      if (controller.signal.aborted) setWarning('Restore cancelled before any links were saved.');
+      else setError(err instanceof Error ? err.message : 'Could not restore the backup.');
+    } finally {
+      upload.current = null;
+      setPreview(null);
       setOperation(null);
     }
   };
@@ -264,7 +301,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
 
               <button
                 type="submit"
-                disabled={operation !== null}
+                disabled={operation !== null || !!preview}
                 className="flex items-center justify-center gap-2 w-full py-2.5 bg-accent hover:bg-accent-hover text-on-accent text-xs font-semibold rounded-xl shadow-xs transition-all disabled:opacity-50 active:scale-[0.99]"
               >
                 <Download className="w-3.5 h-3.5" />
@@ -282,27 +319,61 @@ export const BackupModal: React.FC<BackupModalProps> = ({
               </h4>
             </div>
 
-            <div className="space-y-3">
-              <input
-                type="password"
-                placeholder="Passphrase (Required if uploading .enc file)"
-                value={decryptPassphrase}
-                onChange={(e) => setDecryptPassphrase(e.target.value)}
-                className="w-full px-4 py-2 text-xs bg-white dark:bg-surface border border-black/10 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-accent"
-              />
-
-              <label className="flex items-center justify-center gap-2 w-full py-2.5 bg-black/5 dark:bg-white/5 hover:bg-black/10 dark:hover:bg-white/10 text-slate-800 dark:text-slate-200 rounded-xl text-xs font-semibold cursor-pointer transition-colors border border-black/10 dark:border-white/10">
-                <Upload className="w-3.5 h-3.5" />
-                <span>{operation === 'restoring' ? 'Restoring…' : 'Choose a .enc or .json backup file'}</span>
-                <input
-                  type="file"
-                  accept=".json,.enc"
-                  onChange={handleFileUpload}
-                  disabled={operation !== null}
-                  className="hidden"
-                />
-              </label>
-            </div>
+            {preview ? (
+              <div className="space-y-3 text-sm">
+                <p className="font-medium break-all">{preview.name}</p>
+                <p>Merge {preview.links.length.toLocaleString()} {preview.links.length === 1 ? 'bookmark' : 'bookmarks'} into this library. Existing URLs will be skipped.</p>
+                {operation === 'restoring' && (
+                  <div role="status">
+                    {progress.committing ? 'Saving bookmarks and refreshing your library…' : (
+                      <>
+                        <progress className="block w-full accent-accent" value={progress.uploaded} max={preview.links.length} />
+                        Uploaded {progress.uploaded.toLocaleString()} of {preview.links.length.toLocaleString()}. Changes apply after upload.
+                      </>
+                    )}
+                  </div>
+                )}
+                <div className="flex flex-wrap gap-2">
+                  {!operation && (
+                    <button className="px-4 py-2.5 bg-accent text-on-accent rounded-lg font-medium" onClick={restore}>
+                      Restore bookmarks
+                    </button>
+                  )}
+                  {(!operation || !progress.committing) && (
+                    <button
+                      className="px-4 py-2.5 rounded-lg border border-ink/15"
+                      onClick={() => upload.current ? upload.current.abort() : setPreview(null)}
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <label className="block text-sm">
+                  Backup passphrase <span className="text-[var(--ink-muted)]">(encrypted files only)</span>
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={decryptPassphrase}
+                    onChange={(e) => setDecryptPassphrase(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-ink/15 bg-surface px-3 py-2 text-base focus:border-accent"
+                  />
+                </label>
+                <label className="relative flex items-center justify-center gap-2 w-full py-2.5 bg-black/5 dark:bg-white/5 rounded-lg text-sm font-medium focus-within:ring-2 focus-within:ring-accent">
+                  <Upload className="size-4" />
+                  <span>{operation === 'reading' ? 'Reading backup…' : 'Choose a .enc or .json backup file'}</span>
+                  <input
+                    type="file"
+                    accept=".json,.enc"
+                    onChange={handleFileUpload}
+                    disabled={operation !== null}
+                    className="absolute inset-0 w-full opacity-0 cursor-pointer"
+                  />
+                </label>
+              </div>
+            )}
           </div>
 
           {/* Unencrypted & Portable Digests */}
@@ -313,7 +384,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <button
                 onClick={() => void handleExport('json')}
-                disabled={operation !== null}
+                disabled={operation !== null || !!preview}
                 className="flex items-center justify-center gap-2 p-3.5 rounded-xl bg-white dark:bg-surface border border-black/10 dark:border-white/10 hover:border-accent text-xs font-semibold text-slate-800 dark:text-slate-200 transition-all shadow-2xs"
               >
                 <FileJson className="w-4 h-4 text-accent" />
@@ -321,7 +392,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
               </button>
               <button
                 onClick={() => void handleExport('markdown')}
-                disabled={operation !== null}
+                disabled={operation !== null || !!preview}
                 className="flex items-center justify-center gap-2 p-3.5 rounded-xl bg-white dark:bg-surface border border-black/10 dark:border-white/10 hover:border-accent text-xs font-semibold text-slate-800 dark:text-slate-200 transition-all shadow-2xs"
               >
                 <FileText className="w-4 h-4 text-amber-500" />

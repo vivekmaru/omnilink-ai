@@ -94,7 +94,11 @@ The web app downloads the bookmark list first. Opening a bookmark with a saved a
 
 ## Back up and restore bookmarks
 
-Open **Settings → Backup** while connected to your server. Both the JSON and encrypted downloads include active and archived bookmarks, notes and saved reader snapshots. You need the passphrase to decrypt an encrypted file. Restore merges by exact URL and leaves existing entries intact. A status message shows additions, skips and the new total. The server accepts up to 50 MiB of decoded JSON per restore request.
+Open **Settings → Backup** while connected to your server. Both the JSON and encrypted downloads include active and archived bookmarks, notes and saved reader snapshots. You need the passphrase to decrypt an encrypted file. Restore merges by exact URL and leaves existing entries intact. A status message shows additions, skips and the new total. Choose a file and confirm the bookmark count before restoring.
+
+For backups over 50 MiB, OmniLink uploads bookmarks in batches. You can cancel during upload. A single transaction saves all batches after upload finishes. If you lose the connection during the final save, reload the library to check the result before retrying.
+
+The browser reads and decrypts the whole file in memory. Use a device with enough free memory. The file limit is 384 MiB including formatting or encryption, with up to 256 MiB of decoded bookmark records. Each bookmark and its saved article must fit in one 50 MiB request. See the [restore API](docs/API_REFERENCE.md#staged-restore).
 
 For full disaster recovery, stop all writers including MCP and copy the whole `data/` directory. The browser export covers bookmarks only. Accounts, service tokens, RSS subscriptions and vector indexes live separately.
 

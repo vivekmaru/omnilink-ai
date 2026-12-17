@@ -29,11 +29,14 @@ async function deriveKey(passphrase: string, salt: Uint8Array): Promise<CryptoKe
 
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
-  let binary = '';
-  for (let i = 0; i < bytes.byteLength; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  // Multiples of three leave padding only on the last block. Avoid a
+  // separate string allocation per byte of a large encrypted export.
+  const block = 3 * 8192;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += block) {
+    parts.push(btoa(String.fromCharCode(...bytes.subarray(i, i + block))));
   }
-  return btoa(binary);
+  return parts.join('');
 }
 
 function base64ToArrayBuffer(base64: string): ArrayBuffer {

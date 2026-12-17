@@ -12,6 +12,7 @@ import {
   Folder,
 } from 'lucide-react';
 import { Sidebar } from './components/Sidebar';
+import type { RestoreLibrary } from './services/restore';
 import { Navbar } from './components/Navbar';
 import { FilterBar } from './components/FilterBar';
 import { LinkGrid } from './components/LinkGrid';
@@ -562,14 +563,15 @@ export default function App() {
     }
   };
 
-  const handleRestore = async (restored: LinkItem[], generation: number) => {
+  const handleRestore: RestoreLibrary = async (restored, generation, progress) => {
     ApiService.assertWorkspace(generation);
-    const result = await ApiService.importLinksWithResult(restored, 'merge');
+    const result = await ApiService.importLinksWithResult(restored, 'merge', progress);
     ApiService.assertWorkspace(generation);
     const refreshed = await loadData(true);
     ApiService.assertWorkspace(generation);
     const message = `Restore complete. ${result.count} added, ${result.skipped} skipped, ${result.total} total.`;
-    addToast(
+    // Settings shows the result inline unless the user navigated away during commit.
+    if (progress.signal.aborted) addToast(
       refreshed ? 'success' : 'info',
       refreshed ? message : `${message} The links could not refresh. Reload to see the restored links.`,
     );

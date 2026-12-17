@@ -214,6 +214,24 @@ try {
   await restore(target, 'replace', [extra, { ...archived, url: extra.url }], 400);
   assert.deepEqual((await target.request(allRoute, 200)).body, backup.body);
 
+  const staged = (action, data, status = 200, headers = {}) =>
+    target.request('/api/import/' + action, status, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(data),
+    });
+  const initialBatch = { mode: 'replace', total: 2, offset: 0, links: [extra] };
+  const { uploadId } = (await staged('stage', initialBatch)).body;
+  await staged('commit', { uploadId }, 409);
+  await staged('cancel', { uploadId }, 409, { 'X-OmniLink-Workspace': 'other' });
+  await staged('cancel', { uploadId });
+  await staged('commit', { uploadId }, 404);
+  assert.deepEqual((await target.request(allRoute, 200)).body, backup.body);
+
+  const receipt = (await staged('stage', { ...initialBatch, links: [active] })).body;
+  await staged('stage', { ...initialBatch, uploadId: receipt.uploadId, offset: 1, links: [archived] });
+  assert.deepEqual((await staged('commit', { uploadId: receipt.uploadId })).body,
+    { success: true, count: 2, skipped: 0, total: 2 });
+  assert.deepEqual((await target.request(allRoute, 200)).body, backup.body);
+
   const mergeLinks = [...backup.body.links, extra];
   assert.deepEqual((await restore(target, 'merge', mergeLinks)).body,
     { success: true, count: 1, skipped: 2, total: 3 });

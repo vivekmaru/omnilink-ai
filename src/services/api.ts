@@ -16,6 +16,7 @@ import {
   ServiceToken,
   ServiceTokenScope,
 } from '../types';
+import { restorePlan, type RestoreProgress } from './restore';
 import { checkDuplicateInLinks, normalizeUrl } from '../utils/url';
 
 const STORAGE_KEY = 'omnilink_local_cache_v1';
@@ -1038,16 +1039,57 @@ export class ApiService {
     }
   }
 
-  private static async requestImport(links: LinkItem[], mode: 'merge' | 'replace'): Promise<Response> {
+  private static async requestImport(links: LinkItem[], mode: 'merge' | 'replace', progress?: RestoreProgress): Promise<Response> {
     const generation = this.workspaceGeneration;
-    const res = await this.request('/api/import', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ links, mode }),
-    });
+    const post = (path: string, data: unknown, signal?: AbortSignal) => {
+      this.assertWorkspace(generation);
+      return this.request('/api/import' + path, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data), signal,
+      });
+    };
+    const ends = restorePlan(links, mode);
+    let uploadId: string | undefined;
+    let offset = 0;
+    let committing = false;
+    let res: Response;
+    try {
+      for (const end of ends) {
+        progress?.signal.throwIfAborted();
+        const stage = await post('/stage', {
+          uploadId, mode, total: links.length, offset, links: links.slice(offset, end),
+        }, progress?.signal);
+        if (!stage.ok) return stage;
+        const receipt = await stage.json();
+        if (!receipt?.uploadId || typeof receipt.uploadId !== 'string' ||
+            (uploadId && receipt.uploadId !== uploadId) || receipt.received !== end) {
+          throw new Error('The server did not confirm the uploaded batch. Restore stopped.');
+        }
+        uploadId = receipt.uploadId;
+        offset = end;
+        progress?.update(offset, false);
+      }
+      progress?.signal.throwIfAborted();
+      this.assertWorkspace(generation);
+      progress?.update(offset, true);
+      committing = true;
+      // A lost acknowledgement cannot safely be described as a rollback.
+      res = await (uploadId ? post('/commit', { uploadId }) : post('', { links, mode }));
+    } catch (error) {
+      if (committing && error instanceof TypeError) {
+        throw new Error('Could not confirm the restore. Reload the library before trying again.');
+      }
+      throw error;
+    } finally {
+      if (uploadId && !committing && generation === this.workspaceGeneration) {
+        // Interrupted transfers also expire on the server if cleanup cannot reach it.
+        void post('/cancel', { uploadId }).catch(() => {});
+      }
+    }
     this.assertWorkspace(generation);
     if (res.ok) {
       // A committed import supersedes snapshots and GETs started before it.
+      this.libraryRevision += 1;
       const cacheKeys = this.currentCacheKeys();
       this.repositoryRequest += 1;
       const snapshot = this.readRepository(cacheKeys.repository);
@@ -1065,16 +1107,16 @@ export class ApiService {
     return (await this.requestImport(links, mode)).ok;
   }
 
-  static async importLinksWithResult(links: LinkItem[], mode: 'merge' | 'replace'): Promise<ImportLinksResult> {
+  static async importLinksWithResult(links: LinkItem[], mode: 'merge' | 'replace', progress?: RestoreProgress): Promise<ImportLinksResult> {
     const generation = this.workspaceGeneration;
-    const res = await this.requestImport(links, mode);
+    const res = await this.requestImport(links, mode, progress);
     const result = await res.json().catch(() => null);
     this.assertWorkspace(generation);
     if (!res.ok) {
       const message = typeof result?.error === 'string' ? result.error : `Import failed (HTTP ${res.status}).`;
       throw new ApiHttpError(res.status, message);
     }
-    if (result?.success !== true || ![result.count, result.skipped, result.total].every(
+    if (result?.success !== true || result.count + result.skipped !== links.length || ![result.count, result.skipped, result.total].every(
       (value) => Number.isSafeInteger(value) && value >= 0,
     )) {
       throw new Error('The server did not confirm the restore counts. Check the repository before retrying.');

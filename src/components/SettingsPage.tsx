@@ -1,3 +1,4 @@
+import type { RestoreLibrary } from '../services/restore';
 import React from 'react';
 import { ArrowLeft, Cpu, Chrome, Share2, FileDown, ShieldCheck, KeyRound } from 'lucide-react';
 import { LinkItem } from '../types';
@@ -27,7 +28,7 @@ interface SettingsPageProps {
   links: LinkItem[];
   filteredLinks: LinkItem[];
   selectedIds: string[];
-  onRestore: (links: LinkItem[], generation: number) => Promise<{ message: string; refreshed: boolean }>;
+  onRestore: RestoreLibrary;
   onSimulateShare: (url: string, title: string) => void;
   onToast: (type: 'success' | 'info' | 'error' | 'ai', message: string) => void;
 }

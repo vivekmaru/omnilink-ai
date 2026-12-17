@@ -2,6 +2,7 @@ import { DATA_DIR } from './server/dataDirectory';
 import express from 'express';
 import { randomUUID } from 'node:crypto';
 import { gzip } from 'node:zlib';
+import { RestoreError, StagedRestores } from './server/stagedRestore';
 import { parseBackup } from './server/backup';
 import path from 'path';
 import fs from 'fs';
@@ -13,7 +14,7 @@ import { ModelOrchestrator } from './server/modelOrchestrator';
 import type { GeminiModelId, LinkItem, LinkSummary, PlatformType } from './src/types';
 import { analyzeAndSuggestTags } from './src/services/autoTagging';
 import { normalizeUrl, checkDuplicateInLinks } from './src/utils/url';
-import { LOCAL_WORKSPACE_ID, omniDb } from './server/db';
+import { DuplicateRestoreUrlError, LOCAL_WORKSPACE_ID, omniDb } from './server/db';
 import { hybridSearchEngine } from './server/hybridSearch';
 import { getPersistedOrchestratorStats } from './server/orchestratorStats';
 import { isWeakExtractedTitle, titleFromUrl } from './server/linkPreview';
@@ -54,7 +55,7 @@ const parseJson = express.json({ limit: '10mb' });
 app.use((req, res, next) => {
   const path = normalizeRoutePath(req.path);
   if (path.startsWith('/auth/') || path.startsWith('/api/')) res.setHeader('Cache-Control', 'private, no-store');
-  if (req.method === 'POST' && path === '/api/import') return next();
+  if (req.method === 'POST' && (path === '/api/import' || path === '/api/import/stage')) return next();
   parseJson(req, res, next);
 });
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
@@ -297,7 +298,23 @@ function saveLinks(workspaceId: string = LOCAL_WORKSPACE_ID): void {
   if (workspaceId !== LOCAL_WORKSPACE_ID) return;
   const temporary = REPO_FILE + '.' + randomUUID() + '.tmp';
   try {
-    fs.writeFileSync(temporary, JSON.stringify(omniDb.getAllLinks(workspaceId), null, 2), { mode: 0o600 });
+    // Keep the local JSON mirror bounded even after a large restore.
+    const file = fs.openSync(temporary, 'wx', 0o600);
+    try {
+      let buffer = '[';
+      let first = true;
+      for (const link of omniDb.iterateLinks(workspaceId)) {
+        buffer += (first ? '' : ',') + JSON.stringify(link);
+        first = false;
+        if (buffer.length >= 256 * 1024) {
+          fs.writeFileSync(file, buffer);
+          buffer = '';
+        }
+      }
+      fs.writeFileSync(file, buffer + ']');
+    } finally {
+      fs.closeSync(file);
+    }
     fs.renameSync(temporary, REPO_FILE);
   } catch (err) {
     console.error('Error syncing repository backup file:', err);
@@ -1695,6 +1712,44 @@ app.get('/api/stats', (req, res) => {
   res.json(omniDb.getStats(workspaceFor(req)));
 });
 
+const stagedRestores = new StagedRestores();
+
+function restoreFailure(res: express.Response, error: unknown) {
+  if (error instanceof RestoreError || error instanceof DuplicateRestoreUrlError) {
+    res.status(error instanceof RestoreError ? error.status : 400).json({ error: error.message });
+    return;
+  }
+  console.error('Backup transaction failed', error instanceof Error ? error.name : 'Unknown error');
+  res.status(500).json({ error: 'Import failed. The library was not changed.' });
+}
+
+app.post('/api/import/stage', express.json({ limit: '50mb' }), (req, res) => {
+  try {
+    res.json(stagedRestores.append(req.body, req.securityContext!));
+  } catch (error) {
+    restoreFailure(res, error);
+  }
+});
+
+app.post('/api/import/cancel', (req, res) => {
+  try {
+    stagedRestores.cancel(req.body?.uploadId, req.securityContext!);
+    res.json({ success: true });
+  } catch (error) {
+    restoreFailure(res, error);
+  }
+});
+
+app.post('/api/import/commit', (req, res) => {
+  try {
+    const result = stagedRestores.commit(req.body?.uploadId, req.securityContext!, omniDb);
+    saveLinks(workspaceFor(req));
+    res.json({ success: true, ...result });
+  } catch (error) {
+    restoreFailure(res, error);
+  }
+});
+
 // POST /api/import - Restore repository from backup
 app.post('/api/import', express.json({ limit: '50mb' }), (req, res) => {
   const backup = parseBackup(req.body);
@@ -1708,8 +1763,7 @@ app.post('/api/import', express.json({ limit: '50mb' }), (req, res) => {
     if (result.count || backup.mode === 'replace') saveLinks(workspaceId);
     res.json({ success: true, ...result });
   } catch (error) {
-    console.error('Backup transaction failed', error instanceof Error ? error.name : 'Unknown error');
-    res.status(500).json({ error: 'Import failed. The library was not changed.' });
+    restoreFailure(res, error);
   }
 });
 

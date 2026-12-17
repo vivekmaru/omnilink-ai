@@ -80,6 +80,22 @@ Requires an owner session or `repository:admin` service token in multi-user mode
 
 Only use `replace` to overwrite the current workspace. The entire change commits in one transaction. Existing URLs in a merge retain their metadata. Colliding IDs for distinct links are regenerated. Success returns `{ "success": true, "count": 1, "skipped": 2, "total": 2 }` for the first example. The server rebuilds the text index during insertion. Vector embeddings are separate and may require reindexing.
 
+### Staged restore
+
+For larger backups the browser sends a sequence of requests to the same server process. Each request requires the same owner or admin token and workspace. All routes below use POST and JSON. The example imports two records, A and B.
+
+| Route | Request | Response |
+| --- | --- | --- |
+| `/api/import/stage` | `{ "mode": "merge", "total": 2, "offset": 0, "links": [A] }` | `{ "uploadId": "…", "received": 1 }` |
+| `/api/import/stage` | `{ "uploadId": "…", "mode": "merge", "total": 2, "offset": 1, "links": [B] }` | `{ "uploadId": "…", "received": 2 }` |
+| `/api/import/commit` | `{ "uploadId": "…" }` | One atomic import with the same counts as the single request. |
+| `/api/import/cancel` | `{ "uploadId": "…" }` before commit | `{ "success": true }` and staged data discarded. |
+
+Each batch must be nonempty. The browser targets 4 MiB per batch, keeping each article intact. Requests over 50 MiB and uploads over 256 MiB of validated JSON records return 413. Offsets count bookmarks. Out-of-order batches, changed mode or total and incomplete commits return 409. Duplicate URLs across batches in `replace` cause a rollback and 400.
+
+Temporary SQLite storage is discarded on cancellation, final commit, process exit or ten minutes without an accepted batch. The process allows four active uploads, with at most two per hosted workspace. Excess uploads return 429. Unknown, expired and inaccessible uploads return 404. Restart from the original file after interruption. If the final response was lost, inspect the library before retrying.
+
+
 ---
 
 ### `GET /api/rss/feeds`
