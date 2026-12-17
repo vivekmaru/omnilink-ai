@@ -5,6 +5,7 @@ import {
   LinkItem,
   ModelOrchestratorStats,
   SystemStats,
+  SessionContext,
   RssFeed,
   RssDiscoveryResult,
   RssSyncResult,
@@ -24,9 +25,23 @@ const REPOSITORY_CACHE_KEY = 'omnilink_repository_cache_v1';
 const STATS_STORAGE_KEY = 'omnilink_stats_cache_v1';
 const STATS_ETAG_KEY = 'omnilink_etag_stats_v1';
 const PENDING_SYNC_KEY = 'omnilink_pending_sync_v1';
+const LOCAL_WORKSPACE = 'local-default';
+const OFFLINE_READING_KEY = 'omnilink_local_reading_v1';
 const CACHE_NAMESPACE_KEY = 'omnilink_cache_workspace_v1';
 const LEGACY_CACHE_KEYS = [STORAGE_KEY, ETAG_KEY, STATS_STORAGE_KEY, STATS_ETAG_KEY, PENDING_SYNC_KEY] as const;
 const CACHE_KEYS = [...LEGACY_CACHE_KEYS, REPOSITORY_CACHE_KEY] as const;
+
+export function isLocalSession(session: SessionContext | null): boolean {
+  return session?.mode === 'local-single-user' && session.authMethod === 'local' &&
+    session.actor?.kind === 'local' && session.actor.id === 'local-user' &&
+    session.workspace?.id === LOCAL_WORKSPACE && session.workspace.role === 'owner';
+}
+
+export interface OfflineArticle {
+  id: string;
+  title: string;
+  markdown: string;
+}
 
 export const AUTHENTICATION_REQUIRED_EVENT = 'omnilink:authentication-required';
 
@@ -129,6 +144,7 @@ export class ApiService {
    * localStorage or putting it in a URL.
    */
   private static serviceToken: string | null = null;
+  private static workspaceId: string | null = null;
   private static workspaceNamespace: string | null = null;
   private static workspaceGeneration = 0;
   private static repositoryRequest = 0;
@@ -158,16 +174,24 @@ export class ApiService {
    * namespace. Switching identities clears the previously active namespace so
    * a shared browser profile cannot expose the prior workspace offline.
    */
-  static setWorkspaceNamespace(workspaceId: string): void {
-    const normalized = typeof workspaceId === 'string' ? workspaceId.trim() : '';
-    if (!normalized || normalized.length > 255) {
+  static setWorkspaceNamespace(workspaceId: string, session: SessionContext | null = null): void {
+    const id = typeof workspaceId === 'string' ? workspaceId.trim() : '';
+    if (!id || id.length > 255) {
       throw new TypeError('workspaceId must be a non-empty string of at most 255 characters.');
     }
 
+    // The local cache includes legacy data. A hosted identity must never
+    // inherit or populate that cache, even with a matching workspace ID.
+    const local = isLocalSession(session) && id === LOCAL_WORKSPACE;
+    const normalized = session && !local && id === LOCAL_WORKSPACE ? 'hosted:local-default' : id;
     if (this.workspaceNamespace !== normalized) this.workspaceGeneration += 1;
+    this.workspaceId = id;
 
     try {
       const previous = localStorage.getItem(CACHE_NAMESPACE_KEY);
+      if (!local || previous !== normalized) {
+        localStorage.removeItem(OFFLINE_READING_KEY);
+      }
       if (previous && previous !== normalized) {
         this.removeWorkspaceCache(previous);
       }
@@ -208,6 +232,7 @@ export class ApiService {
    */
   static clearWorkspaceNamespace(): void {
     try {
+      localStorage.removeItem(OFFLINE_READING_KEY);
       const active = this.workspaceNamespace || localStorage.getItem(CACHE_NAMESPACE_KEY);
       if (active) this.removeWorkspaceCache(active);
       for (const key of CACHE_KEYS) localStorage.removeItem(key);
@@ -216,6 +241,7 @@ export class ApiService {
       // Best effort only; setting the in-memory namespace to null below is the
       // critical boundary for the active application instance.
     }
+    this.workspaceId = null;
     this.workspaceNamespace = null;
     this.workspaceGeneration += 1;
     this.clearServiceToken();
@@ -415,7 +441,7 @@ export class ApiService {
   private static async request(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
     const generation = this.workspaceGeneration;
     const headers = new Headers(init.headers);
-    if (this.workspaceNamespace) headers.set('X-OmniLink-Workspace', this.workspaceNamespace);
+    if (this.workspaceId) headers.set('X-OmniLink-Workspace', this.workspaceId);
     if (this.serviceToken && !headers.has('Authorization')) {
       headers.set('Authorization', `Bearer ${this.serviceToken}`);
     }
@@ -1261,6 +1287,48 @@ export class ApiService {
   }
 
   // --- Offline Reader Mode APIs ---
+
+  static isOfflineReadingEnabled(): boolean {
+    try {
+      return localStorage.getItem(CACHE_NAMESPACE_KEY) === LOCAL_WORKSPACE &&
+        localStorage.getItem(OFFLINE_READING_KEY) === 'enabled';
+    } catch {
+      return false;
+    }
+  }
+
+  static enableOfflineReading(session: SessionContext | null): boolean {
+    if (!isLocalSession(session) || this.workspaceNamespace !== LOCAL_WORKSPACE) return false;
+    try {
+      if (localStorage.getItem(CACHE_NAMESPACE_KEY) !== LOCAL_WORKSPACE) return false;
+      localStorage.setItem(OFFLINE_READING_KEY, 'enabled');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  static disableOfflineReading(): boolean {
+    try {
+      localStorage.removeItem(OFFLINE_READING_KEY);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // Project only the article text. Offline reading never authenticates a user
+  // or selects a workspace for API requests.
+  static offlineArticles(): OfflineArticle[] {
+    if (!this.isOfflineReadingEnabled()) return [];
+    const repository = this.readRepository(this.namespacedKey(REPOSITORY_CACHE_KEY, LOCAL_WORKSPACE));
+    return (repository?.links ?? []).flatMap(link => {
+      const markdown = link?.readerSnapshot?.contentMarkdown;
+      if (typeof link?.id !== 'string' || typeof markdown !== 'string' || !markdown.trim() || isLocalDraft(link)) return [];
+      const title = typeof link.title === 'string' && link.title.trim() ? link.title : 'Untitled article';
+      return [{ id: link.id, title, markdown }];
+    });
+  }
 
   static async fetchSavedReader(link: LinkItem, signal: AbortSignal): Promise<ReaderSnapshot> {
     const generation = this.workspaceGeneration;

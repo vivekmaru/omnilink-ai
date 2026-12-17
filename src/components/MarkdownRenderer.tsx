@@ -8,6 +8,7 @@ interface MarkdownRendererProps {
   onOpenLinkDetail?: (link: LinkItem) => void;
   variant?: 'compact' | 'article';
   className?: string;
+  offline?: boolean;
 }
 
 // Code Block Component with Copy Button
@@ -108,7 +109,8 @@ export const renderInlineMarkdown = (
   text: string,
   links?: LinkItem[],
   onOpenLinkDetail?: (link: LinkItem) => void,
-  keyPrefix = 'inline'
+  keyPrefix = 'inline',
+  offline = false
 ): React.ReactNode[] => {
   if (!text) return [];
 
@@ -140,7 +142,10 @@ export const renderInlineMarkdown = (
     const key = `${keyPrefix}-${idx++}`;
 
     // 1. Linked image: [![alt](img)](link)
-    if (match[1]) {
+    if (offline && (match[1] || match[6] || match[9])) {
+      // Render labels only. External media and navigation need a connection.
+      result.push(match[2] || match[7] || match[10] || '');
+    } else if (match[1]) {
       const alt = match[2] || '';
       const imgSrc = match[3];
       const linkUrl = match[4];
@@ -205,7 +210,7 @@ export const renderInlineMarkdown = (
           rel="noopener noreferrer"
           className="text-accent underline underline-offset-3 hover:opacity-80 transition-opacity font-medium"
         >
-          {renderInlineMarkdown(label, links, onOpenLinkDetail, `${key}-lbl`)}
+          {renderInlineMarkdown(label, links, onOpenLinkDetail, `${key}-lbl`, offline)}
         </a>
       );
     }
@@ -229,7 +234,7 @@ export const renderInlineMarkdown = (
       const inner = token.slice(3, -3);
       result.push(
         <strong key={key} className="font-bold">
-          <em>{renderInlineMarkdown(inner, links, onOpenLinkDetail, `${key}-bi`)}</em>
+          <em>{renderInlineMarkdown(inner, links, onOpenLinkDetail, `${key}-bi`, offline)}</em>
         </strong>
       );
     }
@@ -241,7 +246,7 @@ export const renderInlineMarkdown = (
       const inner = token.slice(2, -2);
       result.push(
         <strong key={key} className="font-bold text-slate-900 dark:text-ink">
-          {renderInlineMarkdown(inner, links, onOpenLinkDetail, `${key}-b`)}
+          {renderInlineMarkdown(inner, links, onOpenLinkDetail, `${key}-b`, offline)}
         </strong>
       );
     }
@@ -253,7 +258,7 @@ export const renderInlineMarkdown = (
       const inner = token.slice(1, -1);
       result.push(
         <em key={key} className="italic">
-          {renderInlineMarkdown(inner, links, onOpenLinkDetail, `${key}-i`)}
+          {renderInlineMarkdown(inner, links, onOpenLinkDetail, `${key}-i`, offline)}
         </em>
       );
     }
@@ -262,7 +267,7 @@ export const renderInlineMarkdown = (
       const inner = token.slice(2, -2);
       result.push(
         <del key={key} className="line-through text-slate-400">
-          {renderInlineMarkdown(inner, links, onOpenLinkDetail, `${key}-del`)}
+          {renderInlineMarkdown(inner, links, onOpenLinkDetail, `${key}-del`, offline)}
         </del>
       );
     }
@@ -284,6 +289,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
   onOpenLinkDetail,
   variant = 'compact',
   className = '',
+  offline = false,
 }) => {
   if (!content) return null;
 
@@ -336,7 +342,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
     if (headingMatch) {
       const level = headingMatch[1].length;
       const headingText = headingMatch[2];
-      const inline = renderInlineMarkdown(headingText, links, onOpenLinkDetail, `h-${blockKey}`);
+      const inline = renderInlineMarkdown(headingText, links, onOpenLinkDetail, `h-${blockKey}`, offline);
 
       if (level === 1) {
         elements.push(
@@ -391,6 +397,11 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
     const standaloneImgMatch = line.trim().match(/^!\[([^\]]*)\]\((https?:\/\/[^)]+)\)$/);
     if (standaloneImgMatch) {
       const alt = standaloneImgMatch[1];
+      if (offline) {
+        if (alt) elements.push(<p key={`alt-${blockKey++}`}>{alt}</p>);
+        i++;
+        continue;
+      }
       const src = standaloneImgMatch[2];
       elements.push(
         <figure key={`fig-${blockKey++}`} className="my-6 text-center">
@@ -427,7 +438,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
         >
           {quoteLines.map((q, qIdx) => (
             <p key={qIdx} className="my-1 leading-relaxed">
-              {renderInlineMarkdown(q, links, onOpenLinkDetail, `quote-${blockKey}-${qIdx}`)}
+              {renderInlineMarkdown(q, links, onOpenLinkDetail, `quote-${blockKey}-${qIdx}`, offline)}
             </p>
           ))}
         </blockquote>
@@ -463,7 +474,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
                 <tr>
                   {headerRow.map((cell, cIdx) => (
                     <th key={cIdx} className="px-4 py-2.5 font-mono">
-                      {renderInlineMarkdown(cell, links, onOpenLinkDetail, `th-${blockKey}-${cIdx}`)}
+                      {renderInlineMarkdown(cell, links, onOpenLinkDetail, `th-${blockKey}-${cIdx}`, offline)}
                     </th>
                   ))}
                 </tr>
@@ -473,7 +484,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
                   <tr key={rIdx} className="hover:bg-black/[0.02] dark:hover:bg-white/[0.02]">
                     {row.map((cell, cIdx) => (
                       <td key={cIdx} className="px-4 py-2.5 text-slate-700 dark:text-slate-300">
-                        {renderInlineMarkdown(cell, links, onOpenLinkDetail, `td-${blockKey}-${rIdx}-${cIdx}`)}
+                        {renderInlineMarkdown(cell, links, onOpenLinkDetail, `td-${blockKey}-${rIdx}-${cIdx}`, offline)}
                       </td>
                     ))}
                   </tr>
@@ -557,7 +568,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
                     {item.num || itIdx + 1}.
                   </span>
                   <div className="flex-1">
-                    {renderInlineMarkdown(item.text, links, onOpenLinkDetail, `ol-${blockKey}-${itIdx}`)}
+                    {renderInlineMarkdown(item.text, links, onOpenLinkDetail, `ol-${blockKey}-${itIdx}`, offline)}
                   </div>
                 </div>
 
@@ -572,7 +583,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
                       >
                         <span className="text-accent/70 shrink-0 text-[10px] mt-1.5">•</span>
                         <div className="flex-1">
-                          {renderInlineMarkdown(sub, links, onOpenLinkDetail, `sub-${blockKey}-${itIdx}-${sIdx}`)}
+                          {renderInlineMarkdown(sub, links, onOpenLinkDetail, `sub-${blockKey}-${itIdx}-${sIdx}`, offline)}
                         </div>
                       </li>
                     ))}
@@ -597,7 +608,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
                 >
                   <span className="text-accent shrink-0 text-sm mt-0.5">•</span>
                   <div className="flex-1">
-                    {renderInlineMarkdown(item.text, links, onOpenLinkDetail, `ul-${blockKey}-${itIdx}`)}
+                    {renderInlineMarkdown(item.text, links, onOpenLinkDetail, `ul-${blockKey}-${itIdx}`, offline)}
                   </div>
                 </div>
 
@@ -612,7 +623,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
                       >
                         <span className="text-slate-400 shrink-0 text-[10px] mt-1.5">-</span>
                         <div className="flex-1">
-                          {renderInlineMarkdown(sub, links, onOpenLinkDetail, `ul-sub-${blockKey}-${itIdx}-${sIdx}`)}
+                          {renderInlineMarkdown(sub, links, onOpenLinkDetail, `ul-sub-${blockKey}-${itIdx}-${sIdx}`, offline)}
                         </div>
                       </li>
                     ))}
@@ -649,20 +660,20 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
       i++;
     }
 
-    if (pLines.length > 0) {
-      elements.push(
-        <p
-          key={`p-${blockKey++}`}
-          className={`text-slate-800 dark:text-slate-200 ${
-            isArticle
-              ? 'font-newsreader text-base sm:text-[1.125rem] leading-[1.8] sm:leading-[1.85] my-4 text-justify sm:text-left'
-              : 'text-xs sm:text-sm leading-relaxed my-2'
-          }`}
-        >
-          {renderInlineMarkdown(pLines.join(' '), links, onOpenLinkDetail, `p-${blockKey}`)}
-        </p>
-      );
-    }
+    // A malformed block marker still has to consume one line.
+    if (!pLines.length) pLines.push(lines[i++]);
+    elements.push(
+      <p
+        key={`p-${blockKey++}`}
+        className={`text-slate-800 dark:text-slate-200 ${
+          isArticle
+            ? 'font-newsreader text-base sm:text-[1.125rem] leading-[1.8] sm:leading-[1.85] my-4 text-justify sm:text-left'
+            : 'text-xs sm:text-sm leading-relaxed my-2'
+        }`}
+      >
+        {renderInlineMarkdown(pLines.join(' '), links, onOpenLinkDetail, `p-${blockKey}`, offline)}
+      </p>
+    );
   }
 
   return (
