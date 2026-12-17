@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.3.1](https://github.com/vivekmaru/omnilink-ai/compare/omnilink-ai-v1.3.0...omnilink-ai-v1.3.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* keep saved articles in sync during library refreshes ([#34](https://github.com/vivekmaru/omnilink-ai/issues/34)) ([8c6a921](https://github.com/vivekmaru/omnilink-ai/commit/8c6a921e0bc077479bf48d09ae51365f137c7c49))
+* persist AI usage and preserve quota and network semantics ([#9](https://github.com/vivekmaru/omnilink-ai/issues/9)) ([45172cf](https://github.com/vivekmaru/omnilink-ai/commit/45172cf65dfd8824a623f080226f04f74989b2df))
+* protect workspace libraries through backup, restore and reload ([#27](https://github.com/vivekmaru/omnilink-ai/issues/27)) ([a7fedab](https://github.com/vivekmaru/omnilink-ai/commit/a7fedab5e658ce8353556456f2beb1838bd43d15))
+* recover abandoned AI reservations and renew active provider calls ([#31](https://github.com/vivekmaru/omnilink-ai/issues/31)) ([e236d1f](https://github.com/vivekmaru/omnilink-ai/commit/e236d1fbc340adf2372fa57b48a20fb437492e0a))
+* refresh audited dependencies and verify builds before publishing ([#26](https://github.com/vivekmaru/omnilink-ai/issues/26)) ([ba17141](https://github.com/vivekmaru/omnilink-ai/commit/ba1714146a130d3b7d4bb1fd2e96e4af0ea54533))
+* show measured AI activity and make mobile settings easier to navigate ([#38](https://github.com/vivekmaru/omnilink-ai/issues/38)) ([63ae232](https://github.com/vivekmaru/omnilink-ai/commit/63ae232f7f14ed505a8e44ae671582ebd8e52990))
+
+
+### Performance Improvements
+
+* avoid loading saved articles for dashboard statistics ([#32](https://github.com/vivekmaru/omnilink-ai/issues/32)) ([4c16d2f](https://github.com/vivekmaru/omnilink-ai/commit/4c16d2f446ec46ede072fc041ae13f83f56599ec))
+* compress the initial bookmark list for gzip clients ([#35](https://github.com/vivekmaru/omnilink-ai/issues/35)) ([2c67ac6](https://github.com/vivekmaru/omnilink-ai/commit/2c67ac6936f75725e76db18a095c2fc4512b3640))
+* defer offscreen bookmark grid layout and restore the visible row ([#36](https://github.com/vivekmaru/omnilink-ai/issues/36)) ([4d3d238](https://github.com/vivekmaru/omnilink-ai/commit/4d3d2386da5456900d371231ff7da3b5c94dd29d))
+* download saved article bodies only when opening bookmarks ([#33](https://github.com/vivekmaru/omnilink-ai/issues/33)) ([582b0ee](https://github.com/vivekmaru/omnilink-ai/commit/582b0ee6e6a7f71c02afd29223bca012d09bca04))
+* reduce library memory and improve mobile capture and selection ([#39](https://github.com/vivekmaru/omnilink-ai/issues/39)) ([0835925](https://github.com/vivekmaru/omnilink-ai/commit/08359259177a3632a73cb357e654525deb17216d))
+* reuse unchanged bookmark cards during selection ([#37](https://github.com/vivekmaru/omnilink-ai/issues/37)) ([72d57fc](https://github.com/vivekmaru/omnilink-ai/commit/72d57fc24263b9712bdd66b3f8ef6516290365d8))
+
 ## [1.3.0](https://github.com/vivekmaru/omnilink-ai/compare/omnilink-ai-v1.2.0...omnilink-ai-v1.3.0) (2026-10-08)
 
 
