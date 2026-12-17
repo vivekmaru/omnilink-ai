@@ -90,7 +90,11 @@ Device-only drafts stay in this browser and do not sync automatically. Save them
 
 ## Read saved articles
 
-The web app downloads the bookmark list first. Opening a bookmark with a saved article loads its text from OmniLink. Open the articles you want to read offline while connected. The app keeps opened copies in this workspace’s browser cache when space allows. A fresh launch still needs a connection to verify the session.
+The web app downloads the bookmark list first. Opening a bookmark with a saved article loads its text from OmniLink. The browser keeps opened copies in the workspace cache when space allows.
+
+In **local single-user mode** on a trusted device, open a saved article while connected and select **Read cached articles offline on this device**. This requires a production build on HTTPS or loopback with service workers enabled. Confirm the article says it is available offline. The setting applies to all cached articles. Anyone using this browser profile can read them.
+
+Reopen OmniLink or a saved article URL without a connection to read cached text. Reconnect to see current versions, edit bookmarks or load external media. Browser storage limits or clearing site data can remove copies. Turning the setting off disables offline launch. Sign-out and workspace changes clear access. Multi-user deployments always require a live session at startup.
 
 ## Back up and restore bookmarks
 

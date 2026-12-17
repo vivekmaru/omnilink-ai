@@ -1,8 +1,9 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { ApiService, AUTHENTICATION_REQUIRED_EVENT } from '../services/api';
 import type { SessionContext } from '../types';
+import { OfflineReader } from './OfflineReader';
 
-type AuthState = 'loading' | 'authenticated' | 'anonymous' | 'error';
+type AuthState = 'offline' | 'loading' | 'authenticated' | 'anonymous' | 'error';
 
 type ProviderInfo =
   | { provider: 'local' | 'oidc' }
@@ -28,17 +29,25 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   // Bumped after a password sign-in so the session is re-read.
   const [sessionVersion, setSessionVersion] = useState(0);
 
+  const reconnect = useCallback(() => {
+    setState('loading');
+    setSessionVersion(version => version + 1);
+  }, []);
+
   useEffect(() => {
     let active = true;
 
     const clearAuthentication = () => {
+      active = false;
       ApiService.clearWorkspaceNamespace();
-      if (active) setState('anonymous');
+      setState('anonymous');
     };
 
     const loadSession = async () => {
+      let response: Response | undefined;
       try {
-        const response = await fetch('/auth/session', {
+        response = await fetch('/auth/session', {
+          cache: 'no-store',
           credentials: 'same-origin',
           headers: { Accept: 'application/json' },
         });
@@ -57,6 +66,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
           authenticated?: boolean;
           context?: SessionContext;
         };
+        if (!active) return;
         const workspaceId = payload.context?.workspace?.id;
         if (!payload.authenticated || typeof workspaceId !== 'string' || workspaceId.trim().length === 0) {
           ApiService.clearWorkspaceNamespace();
@@ -67,11 +77,19 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
         // This call must complete before authenticated children render. It
         // migrates only the local workspace cache and isolates all other
         // workspace data under a distinct browser-storage namespace.
-        ApiService.setWorkspaceNamespace(workspaceId);
+        ApiService.setWorkspaceNamespace(workspaceId, payload.context);
         setSession(payload.context!);
         setState('authenticated');
       } catch {
         if (!active) return;
+        // Only an unavailable transport can open the separate local reader.
+        // A server response, even malformed JSON, always requires live identity.
+        if (!response) {
+          // An unreachable server says nothing about identity. Keep device
+          // drafts in storage and leave the workspace unmounted.
+          setState(ApiService.isOfflineReadingEnabled() ? 'offline' : 'error');
+          return;
+        }
         ApiService.clearWorkspaceNamespace();
         setState('error');
       }
@@ -97,6 +115,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
     return () => { active = false; };
   }, [state]);
 
+  if (state === 'offline') return <OfflineReader onReconnect={reconnect} />;
   if (state === 'authenticated') {
     return <SessionContextValue.Provider value={session}>{children}</SessionContextValue.Provider>;
   }
