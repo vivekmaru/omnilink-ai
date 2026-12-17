@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ExternalLink,
   Sparkles,
@@ -12,8 +12,9 @@ import {
   RotateCw,
 } from 'lucide-react';
 import { LinkItem, ReadStatus } from '../types';
-import { ApiAuthenticationError, ApiHttpError, ApiService, canAttachReader, isLocalDraft } from '../services/api';
+import { ApiAuthenticationError, ApiHttpError, ApiService, canAttachReader, isLocalDraft, isLocalSession } from '../services/api';
 import { analyzeAndSuggestTags } from '../services/autoTagging';
+import { useSession } from './AuthGate';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
 interface LinkArticlePageProps {
@@ -46,6 +47,59 @@ const PanelSection: React.FC<{ title: string; children: React.ReactNode }> = ({ 
     {children}
   </section>
 );
+
+function OfflineReadingOption({ link }: { link: LinkItem }) {
+  const session = useSession();
+  const [enabled, setEnabled] = useState(() => ApiService.isOfflineReadingEnabled());
+  const [cacheRevision, setCacheRevision] = useState(0);
+  const [error, setError] = useState(false);
+  const [controlled, setControlled] = useState(() => !!navigator.serviceWorker?.controller);
+  useEffect(() => {
+    const update = () => setControlled(!!navigator.serviceWorker?.controller);
+    const sync = () => {
+      setEnabled(ApiService.isOfflineReadingEnabled());
+      setCacheRevision(revision => revision + 1);
+    };
+    navigator.serviceWorker?.addEventListener('controllerchange', update);
+    window.addEventListener('storage', sync);
+    update();
+    return () => {
+      navigator.serviceWorker?.removeEventListener('controllerchange', update);
+      window.removeEventListener('storage', sync);
+    };
+  }, []);
+
+  const cached = useMemo(() => enabled && ApiService.offlineArticles().some(article =>
+    article.id === link.id && article.markdown === link.readerSnapshot?.contentMarkdown),
+    [enabled, cacheRevision, link.id, link.readerSnapshot]);
+
+  if (!import.meta.env.PROD || !isLocalSession(session) || !controlled) return null;
+  return (
+    <div className="mt-3 text-sm">
+      <label className="inline-flex gap-2 py-1 items-center cursor-pointer">
+        <input
+          type="checkbox"
+          className="size-4 accent-accent"
+          checked={enabled}
+          aria-describedby="offline-reading-info"
+          onChange={event => {
+            const next = event.target.checked;
+            const saved = next ? ApiService.enableOfflineReading(session) : ApiService.disableOfflineReading();
+            setError(!saved);
+            if (saved) setEnabled(next);
+          }}
+        />
+        Read cached articles offline on this device
+      </label>
+      <p id="offline-reading-info" className="text-xs leading-relaxed text-[var(--ink-muted)]">
+        {enabled
+          ? cached ? 'This article is available offline.' : 'This article is not cached. Check browser storage.'
+          : 'Anyone using this browser can read cached copies when offline. Enable only on a trusted device.'}
+      </p>
+      {error && <p role="alert">Couldn’t save this preference. Check browser storage.</p>}
+    </div>
+  );
+}
 
 export const LinkArticlePage: React.FC<LinkArticlePageProps> = ({
   link,
@@ -362,6 +416,7 @@ export const LinkArticlePage: React.FC<LinkArticlePageProps> = ({
                   </>
                 )}
               </div>
+              {link.readerSnapshot && !localDraft && <OfflineReadingOption link={link} />}
             </header>
 
             {link.readerSnapshot ? (
