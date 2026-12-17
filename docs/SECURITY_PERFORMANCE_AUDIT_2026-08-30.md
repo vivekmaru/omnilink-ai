@@ -123,13 +123,16 @@ The following checks use disposable local data. For the scrolling checks, the fi
 | Capture | At 320 × 480, open Add link and enter a duplicate URL. In bulk mode paste one saved URL and the same new URL twice | Save and Cancel stay visible. Exact matches offer merge or replace. Only one new bookmark is submitted. |
 | Recovery | Return HTTP 503 on the first listing with no cached data, restore the endpoint, then retry | A retry prompt leads to the library. An empty successful listing instead offers Add link and Restore backup. |
 
+### Large encrypted restore
+
+At `f9907ed`, a synthetic 54,029,196-byte import returned HTTP 413. The [staged restore](API_REFERENCE.md#staged-restore) accepted the same 54 bookmarks in Chromium after a 72,043,343-byte encrypted download. Interrupting the second batch preserved the single existing bookmark. Retrying used 14 batches and one commit. After restart, all 55 bookmarks, saved reader text and the local JSON mirror matched. The browser still needs memory to decrypt the full file.
+
 ### Open work in priority order
 
 | Priority | Evidence and effect | Approach and dependency | Acceptance | Effort |
 | --- | --- | --- | --- | --- |
 | P1 | Large lists still mount one row per bookmark. Grid measurements cover desktop Chromium with simulated viewport widths. | Measure List alongside Grid on a lower-memory phone. Profile opening a bookmark, keyboard filtering and switching layouts before changing rendering strategy. | Record peak memory, interaction timings and scroll recovery with 750 and 7,500 active links. Check Find and keyboard access to the final title. | M |
 | P1 · Verified locally | Trusted local users can opt in to read cached articles after an offline restart. | The service worker keeps public assets only. The read-only view opens cached text after a connection failure. Hosted workspaces still require a live session. | Chromium verified a cold restart, article links and reconnect. Tests cover sign-out, session denial, workspace switches and draft retention. | M |
-| P1 | Browser imports accept up to 50 MiB of decoded JSON. Larger libraries can exceed the limit. | Support staged, bounded imports with an explicit final commit. Depends on transactional restore and representative snapshot sizes. | Round trip a larger encrypted library. Interrupt before final commit and verify the original library is intact. | L |
 | P1 | Phase 1 and 2 still need deployed identity and outbound-network acceptance. | Use a staging identity provider and controlled networking fixtures under the [release checklist](PHASE_2_OUTBOUND_NETWORKING.md). | Verify two workspaces, revocation, denied destinations, bounded replies and redacted diagnostics. | M |
 | P2 | Phase 3 admission is present. Background indexing still uses a process-wide busy flag in `server/hybridSearch.ts`. | Schedule bounded work per workspace after quota accounting is reconciled. | Simultaneous workspaces make progress with independent cancellation, retry and budget accounting. | M |
 | P2 | Phase 4 remains open. The compact listing still returns every bookmark and vector search scans the workspace. | Add opt-in cursor pages with stable ordering. Preserve complete exports and full-library filtering. | Page through tied timestamps without gaps or duplicates. Record p50, p95 and transferred bytes at 1k and 10k links against the same fixture. | L |

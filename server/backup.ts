@@ -60,7 +60,7 @@ const envelope = z.object({
 
 // Stop at the first malformed record. Producing every nested validation error
 // for a large upload can use substantially more memory than the request itself.
-export function parseBackup(input: unknown) {
+export function parseBackup(input: unknown, offset = 0) {
   const parsed = envelope.safeParse(input);
   if (!parsed.success) return { error: 'Expected a links array and mode merge or replace.' } as const;
   const { mode } = parsed.data;
@@ -70,10 +70,10 @@ export function parseBackup(input: unknown) {
     const result = bookmark.safeParse(item);
     if (!result.success) {
       const field = result.error.issues[0].path.join('.');
-      return { error: `Invalid bookmark at links[${index}]${field ? '.' + field : ''}.` } as const;
+      return { error: `Invalid bookmark at links[${offset + index}]${field ? '.' + field : ''}.` } as const;
     }
     if (mode === 'replace') {
-      if (urls.has(result.data.url)) return { error: `Duplicate URL at links[${index}].` } as const;
+      if (urls.has(result.data.url)) return { error: `Duplicate URL at links[${offset + index}].` } as const;
       urls.add(result.data.url);
     }
     links.push(result.data);

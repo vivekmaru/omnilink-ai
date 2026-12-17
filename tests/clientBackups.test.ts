@@ -1,3 +1,5 @@
+import * as restore from '../src/services/restore';
+import { encryptBackup, decryptBackup } from '../src/services/crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiHttpError, ApiService, attachReader } from '../src/services/api';
 import type { LinkItem } from '../src/types';
@@ -340,6 +342,65 @@ describe('workspace backup client', () => {
       status, message: 'Backup rejected',
     });
     expect(ApiService.getLocalCache()).toEqual([active]);
+  });
+
+  it('checks the actual download size including encryption or indentation against the file picker limit', () => {
+    const limit = 384 * 1024 * 1024;
+    expect(() => restore.checkBackupFileSize({ size: limit })).not.toThrow();
+    expect(() => restore.checkBackupFileSize({ size: limit + 1 })).toThrow('384 MiB');
+  });
+
+  it('plans batches using UTF-8 bytes while keeping each reader intact', () => {
+    const large = { ...active, readerSnapshot: { ...article, contentMarkdown: 'Ω'.repeat(2 * 1024 * 1024) } };
+    const backup = Array<LinkItem>(13).fill(large);
+    expect(restore.restorePlan(backup, 'merge')).toEqual(backup.map((_, i) => i + 1));
+  });
+
+  it('round trips Unicode reader bodies spanning many encrypted blocks', async () => {
+    const links = [{ ...active, readerSnapshot: { ...article, contentMarkdown: '本📖'.repeat(20000) } }];
+    const encrypted = await encryptBackup(links, 'test-only');
+    await expect(decryptBackup(encrypted, 'test-only')).resolves.toEqual(links);
+    await expect(decryptBackup(encrypted, 'incorrect')).rejects.toThrow('Incorrect passphrase');
+  });
+
+  it('checks each receipt and commits exactly once after all batches', async () => {
+    vi.spyOn(restore, 'restorePlan').mockReturnValue([1, 2]);
+    const calls = mockFetch(Response.json({ uploadId: 'abc', received: 1 }),
+      Response.json({ uploadId: 'abc', received: 2 }),
+      Response.json({ success: true, count: 2, skipped: 0, total: 2 }));
+    const update = vi.fn();
+    await ApiService.importLinksWithResult([active, archived], 'merge', { signal: new AbortController().signal, update });
+    expect(calls.mock.calls.map(([url, init]) => [url, JSON.parse(String(init?.body))])).toEqual([
+      ['/api/import/stage', { links: [active], mode: 'merge', total: 2, offset: 0 }],
+      ['/api/import/stage', { uploadId: 'abc', links: [archived], mode: 'merge', total: 2, offset: 1 }],
+      ['/api/import/commit', { uploadId: 'abc' }],
+    ]);
+    expect(update.mock.calls).toEqual([[1, false], [2, false], [2, true]]);
+  });
+
+  it.each(['cancel', 'wrong receipt', 'switch'])('stops before commit on %s', async reason => {
+    vi.spyOn(restore, 'restorePlan').mockReturnValue([1, 2]);
+    const calls = mockFetch(Response.json({ uploadId: 'abc', received: 1 }),
+      ...(reason === 'wrong receipt' ? [Response.json({ uploadId: 'abc', received: 1 })] : []),
+      Response.json({ success: true }));
+    const controller = new AbortController();
+    const update = () => {
+      if (reason === 'cancel') controller.abort();
+      if (reason === 'switch') ApiService.setWorkspaceNamespace('workspace-b');
+    };
+    const pending = ApiService.importLinksWithResult([active, archived], 'merge', { signal: controller.signal, update });
+    if (reason === 'cancel') await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    else if (reason === 'wrong receipt') await expect(pending).rejects.toThrow('confirm the uploaded batch');
+    else await expect(pending).rejects.toThrow('workspace changed');
+    const urls = calls.mock.calls.map(([url]) => url);
+    if (reason === 'switch') expect(urls).toEqual(['/api/import/stage']);
+    else if (reason === 'cancel') expect(urls).toEqual(['/api/import/stage', '/api/import/cancel']);
+    else expect(urls).toEqual(['/api/import/stage', '/api/import/stage', '/api/import/cancel']);
+  });
+
+  it('refuses to report incomplete import counts as success', async () => {
+    mockFetch(Response.json({ success: true, count: 1, skipped: 0, total: 1 }));
+    await expect(ApiService.importLinksWithResult([active, archived], 'merge')).rejects.toThrow('confirm');
   });
 
   it('uses the server restore counts and reloads the repository with existing and imported records', async () => {

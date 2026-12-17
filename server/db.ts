@@ -7,6 +7,7 @@ import { LinkItem, PlatformType, ReadStatus, SystemStats } from '../src/types';
 import { PASSWORD_ISSUER } from './auth/password';
 
 const DB_FILE = path.join(DATA_DIR, 'omnilink.db');
+export class DuplicateRestoreUrlError extends Error {}
 export const LOCAL_WORKSPACE_ID = 'local-default';
 const AI_RESERVATION_TTL_MS = 5 * 60_000;
 
@@ -315,6 +316,7 @@ export class OmniLinkDB {
 
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_links_workspace ON links(workspace_id);
+      CREATE INDEX IF NOT EXISTS idx_links_workspace_created ON links(workspace_id, created_at DESC);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_links_workspace_url ON links(workspace_id, url);
       CREATE INDEX IF NOT EXISTS idx_links_url ON links(url);
       CREATE INDEX IF NOT EXISTS idx_links_category ON links(category);
@@ -620,8 +622,12 @@ export class OmniLinkDB {
 
   // Get all links (ordered by created_at DESC)
   getAllLinks(workspaceId: string = LOCAL_WORKSPACE_ID): LinkItem[] {
-    const rows = this.db.prepare('SELECT * FROM links WHERE workspace_id = ? ORDER BY created_at DESC').all(workspaceId);
-    return rows.map((r) => this.mapRowToLink(r));
+    return Array.from(this.iterateLinks(workspaceId));
+  }
+
+  *iterateLinks(workspaceId: string): Generator<LinkItem> {
+    const rows = this.db.prepare('SELECT * FROM links WHERE workspace_id = ? ORDER BY created_at DESC');
+    for (const row of rows.iterate(workspaceId)) yield this.mapRowToLink(row);
   }
 
   // Project the article's presence in SQLite so listing bookmarks never
@@ -794,6 +800,16 @@ export class OmniLinkDB {
   }
 
   importLinks(links: LinkItem[], mode: 'merge' | 'replace', workspaceId: string): { count: number; skipped: number; total: number } {
+    const incomingIds = new Set(links.map((link) => link.id));
+    return this.importRecords(links, mode, workspaceId, id => incomingIds.has(id));
+  }
+
+  importRecords(
+    links: Iterable<LinkItem>,
+    mode: 'merge' | 'replace',
+    workspaceId: string,
+    hasIncomingId: (id: string) => boolean,
+  ) {
     const restore = this.db.transaction(() => {
       if (mode === 'replace') {
         this.db.prepare('DELETE FROM links WHERE workspace_id = ?').run(workspaceId);
@@ -802,13 +818,12 @@ export class OmniLinkDB {
       const hasUrl = this.db.prepare('SELECT 1 FROM links WHERE workspace_id = ? AND url = ?');
       const hasId = this.db.prepare('SELECT 1 FROM links WHERE id = ?');
       const insert = this.prepareLinkInsert();
-      const incomingIds = new Set(links.map((link) => link.id));
       let count = 0;
       let skipped = 0;
 
       for (const link of links) {
         if (hasUrl.get(workspaceId, link.url)) {
-          if (mode === 'replace') throw new Error('Replacement links contain duplicate URLs.');
+          if (mode === 'replace') throw new DuplicateRestoreUrlError('Replacement links contain duplicate URLs.');
           skipped++;
           continue;
         }
@@ -817,7 +832,7 @@ export class OmniLinkDB {
         if (hasId.get(id)) {
           do {
             id = randomUUID();
-          } while (incomingIds.has(id) || hasId.get(id));
+          } while (hasIncomingId(id) || hasId.get(id));
         }
 
         insert.run(this.mapLinkToRow({ ...link, id }, workspaceId));
