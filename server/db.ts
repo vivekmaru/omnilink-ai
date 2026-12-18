@@ -89,6 +89,16 @@ export interface OidcTransactionRecord {
   expiresAt: string;
 }
 
+/** The model and vector size that produced a stored embedding. */
+export interface EmbeddingProfile {
+  model: string;
+  dimensions: number;
+}
+
+function bufferToFloat32(buf: Buffer): Float32Array {
+  return new Float32Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
+}
+
 function parseStatsTags(raw: string | null): string[] {
   try {
     if (!raw) return [];
@@ -945,44 +955,79 @@ export class OmniLinkDB {
     const row = this.db.prepare('SELECT * FROM embeddings WHERE link_id = ? AND workspace_id = ?').get(linkId, workspaceId) as any;
     if (!row) return null;
 
-    const buf = row.vector as Buffer;
-    const arrayBuffer = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-    const float32 = new Float32Array(arrayBuffer);
-
     return {
       linkId: row.link_id,
       dimensions: row.dimensions,
-      vector: float32,
+      vector: bufferToFloat32(row.vector as Buffer),
       model: row.model,
       textChunk: row.text_chunk || undefined,
     };
   }
 
-  // Get all embeddings for semantic vector scan
-  getAllEmbeddings(workspaceId: string = LOCAL_WORKSPACE_ID): Array<{ linkId: string; vector: Float32Array; model: string }> {
-    const rows = this.db.prepare('SELECT link_id, vector, model FROM embeddings WHERE workspace_id = ?').all(workspaceId) as any[];
-    return rows.map((r) => {
-      const buf = r.vector as Buffer;
-      const arrayBuffer = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-      return {
-        linkId: r.link_id,
-        vector: new Float32Array(arrayBuffer),
-        model: r.model,
-      };
-    });
+  /**
+   * Get embeddings for a semantic vector scan. Vectors from different models
+   * live in unrelated spaces even when their dimensions match, so pass
+   * `profile` to read only the vectors a query embedding can be compared with.
+   */
+  getAllEmbeddings(
+    workspaceId: string = LOCAL_WORKSPACE_ID,
+    profile?: EmbeddingProfile,
+  ): Array<{ linkId: string; vector: Float32Array; model: string }> {
+    const rows = (profile
+      ? this.db.prepare('SELECT link_id, vector, model FROM embeddings WHERE workspace_id = ? AND model = ? AND dimensions = ?')
+        .all(workspaceId, profile.model, profile.dimensions)
+      : this.db.prepare('SELECT link_id, vector, model FROM embeddings WHERE workspace_id = ?').all(workspaceId)) as any[];
+    return rows.map((r) => ({
+      linkId: r.link_id,
+      vector: bufferToFloat32(r.vector as Buffer),
+      model: r.model,
+    }));
   }
 
-  // Get link IDs that do not have embeddings yet
-  getUnindexedLinkIds(workspaceId: string = LOCAL_WORKSPACE_ID): string[] {
+  /**
+   * Get link IDs that do not have embeddings yet. With `currentModel`, links
+   * whose stored vector came from any other model are included too, so the
+   * indexer can bring them onto the model that searches now use.
+   */
+  getUnindexedLinkIds(workspaceId: string = LOCAL_WORKSPACE_ID, currentModel?: string): string[] {
     const rows = this.db.prepare(`
       SELECT l.id
       FROM links l
       LEFT JOIN embeddings e ON l.id = e.link_id
-      WHERE e.link_id IS NULL AND l.workspace_id = ?
-      ORDER BY l.created_at DESC
-    `).all(workspaceId) as Array<{ id: string }>;
+      WHERE l.workspace_id = @workspace_id
+        AND (e.link_id IS NULL OR (@current_model IS NOT NULL AND e.model <> @current_model))
+      ORDER BY (e.link_id IS NULL) DESC, l.created_at DESC
+    `).all({ workspace_id: workspaceId, current_model: currentModel ?? null }) as Array<{ id: string }>;
 
     return rows.map((r) => r.id);
+  }
+
+  /** Count stored vectors per embedding model and dimension. */
+  getEmbeddingModelCounts(workspaceId: string = LOCAL_WORKSPACE_ID): Array<EmbeddingProfile & { count: number }> {
+    return this.db.prepare(`
+      SELECT model, dimensions, COUNT(*) AS count
+      FROM embeddings WHERE workspace_id = ?
+      GROUP BY model, dimensions ORDER BY count DESC, model
+    `).all(workspaceId) as Array<EmbeddingProfile & { count: number }>;
+  }
+
+  /** Read vectors and their source text for rows not labelled `exceptModel`. */
+  getEmbeddingsWithText(workspaceId: string, exceptModel: string): Array<{ linkId: string; model: string; vector: Float32Array; textChunk: string }> {
+    const rows = this.db.prepare(`
+      SELECT link_id, model, vector, text_chunk FROM embeddings
+      WHERE workspace_id = ? AND model <> ?
+    `).all(workspaceId, exceptModel) as any[];
+    return rows.map((r) => ({
+      linkId: r.link_id,
+      model: r.model,
+      vector: bufferToFloat32(r.vector as Buffer),
+      textChunk: r.text_chunk || '',
+    }));
+  }
+
+  /** Correct the model label of one stored vector without changing the vector. */
+  relabelEmbedding(linkId: string, workspaceId: string, model: string): void {
+    this.db.prepare('UPDATE embeddings SET model = ? WHERE link_id = ? AND workspace_id = ?').run(model, linkId, workspaceId);
   }
 
   getStats(workspaceId: string = LOCAL_WORKSPACE_ID): SystemStats {

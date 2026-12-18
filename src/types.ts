@@ -316,10 +316,15 @@ export interface HybridSearchResponse {
 
 export interface EmbeddingsStatusResponse {
   total: number;
+  /** Bookmarks with a vector from the embedding model searches use now. */
   indexed: number;
+  /** Bookmarks with a vector from another model; semantic search skips them until re-indexed. */
+  stale: number;
+  /** Bookmarks with no vector yet. */
   unindexed: number;
   percentage: number;
   model: string;
+  models: Array<{ model: string; dimensions: number; count: number }>;
 }
 
 

@@ -1693,17 +1693,7 @@ app.post('/api/ai/embeddings/reindex', async (req, res) => {
 
 // GET /api/ai/embeddings/status - Check vector embedding status
 app.get('/api/ai/embeddings/status', (req, res) => {
-  const workspaceId = workspaceFor(req);
-  const total = omniDb.count(workspaceId);
-  const unindexed = omniDb.getUnindexedLinkIds(workspaceId).length;
-  const indexed = total - unindexed;
-  res.json({
-    total,
-    indexed,
-    unindexed,
-    percentage: total > 0 ? Math.round((indexed / total) * 100) : 100,
-    model: 'gemini-embedding-001 (768-d)',
-  });
+  res.json(hybridSearchEngine.getEmbeddingStatus(getGenAI(), workspaceFor(req)));
 });
 
 // GET /api/stats - Dashboard metrics with ETag support

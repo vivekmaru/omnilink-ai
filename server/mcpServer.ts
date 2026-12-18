@@ -502,15 +502,17 @@ Synthesize a comprehensive, well-structured answer:`;
       const unread = omniDb.getUnreadCount(workspaceId);
       const read = omniDb.getReadCount(workspaceId);
       const reading = omniDb.getReadingCount(workspaceId);
-      const unindexed = omniDb.getUnindexedLinkIds(workspaceId).length;
+      const embeddings = hybridSearchEngine.getEmbeddingStatus(getGenAI(), workspaceId);
 
       const stats = {
         totalBookmarks: total,
         inboxUnread: unread,
         currentlyReading: reading,
         reviewedRead: read,
-        vectorEmbeddingsIndexed: total - unindexed,
-        vectorEmbeddingsMissing: unindexed,
+        vectorEmbeddingModel: embeddings.model,
+        vectorEmbeddingsIndexed: embeddings.indexed,
+        vectorEmbeddingsFromOtherModels: embeddings.stale,
+        vectorEmbeddingsMissing: embeddings.unindexed,
         fts5FullTextSearch: 'active',
       };
 

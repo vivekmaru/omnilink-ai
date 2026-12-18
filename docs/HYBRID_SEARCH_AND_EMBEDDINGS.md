@@ -108,21 +108,27 @@ $$\text{RRF}(d) = \left(\frac{1}{60 + \text{rank}_{\text{FTS}}(d)}\right) + \lef
 
 ## 🛡️ 4. Resilience & Future-Proofing
 
-### 1. Dimension Invariance (768-d)
-OmniLink standardizes all vector storage on **768 dimensions**. Regardless of whether vectors come from `gemini-embedding-001`, future Google models, or `term-hash-v1`, the SQLite `BLOB` column and cosine similarity math remain 100% compatible without database migrations.
+### 1. One Model per Comparison
+OmniLink stores all vectors at **768 dimensions**, but a shared size does not make vectors comparable. A `term-hash-v1` vector and a `gemini-embedding-001` vector live in unrelated spaces, and so do vectors from two different neural models. Comparing them produces similarity scores that look plausible and mean nothing.
+
+So semantic search only scores stored vectors whose `model` and `dimensions` match the query vector. If the query falls back to `term-hash-v1` (no key, or a failed Gemini call), it is compared with hash vectors only. Bookmarks whose vector came from another model are skipped by semantic search, and keyword search still finds them.
 
 ### 2. Versioned Model Tagging in SQLite
-The `embeddings` table records the originating model:
+The `embeddings` table records the model that actually produced each vector:
 ```sql
 SELECT link_id, model, dimensions, updated_at FROM embeddings;
 ```
-- Rows indexed with `gemini-embedding-001` are marked as neural vectors.
-- Rows indexed with `term-hash-v1` are marked as offline fallbacks.
-- When background indexing runs with an active API connection, offline `term-hash-v1` vectors are automatically upgraded to neural embeddings in the background.
+- Rows indexed with `gemini-embedding-001` are neural vectors.
+- Rows indexed with `term-hash-v1` are offline fallbacks, including vectors made when a Gemini call failed.
+- `GET /api/ai/embeddings/status` reports `indexed` (current model), `stale` (another model) and `unindexed` (no vector), plus a count per model.
+- When background indexing runs with a Gemini key, vectors from any other model are re-embedded with the current model. Missing vectors are filled first. After three Gemini failures in a row, the run stops calling Gemini: missing vectors are filled with the offline fallback and stale ones wait for the next run.
+- Without a key, background indexing only fills missing vectors. It never replaces a neural vector with a hash vector.
+- Versions before this change could label a fallback hash vector as `gemini-embedding-001`. Background indexing finds those rows (they are exactly reproducible from their stored text) and relabels them, so they are refreshed like any other stale vector.
 
 ### 3. Graceful Degradation Strategy
 If Google changes or deprecates an embedding model in the future:
 1. The API failure is caught in `try/catch` without crashing server threads.
 2. The indexer falls back to `term-hash-v1`.
 3. Lexical search (`links_fts`) continues operating with 100% availability.
-4. Once the model name configuration is updated, the background indexer refreshes all bookmark embeddings automatically.
+4. Vectors made by the fallback are labelled `term-hash-v1`, so searches never compare them with neural vectors.
+5. Once the model works again, the background indexer re-embeds the fallback vectors automatically.

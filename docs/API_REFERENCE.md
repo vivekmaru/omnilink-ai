@@ -179,19 +179,26 @@ Search your repository using FTS5 lexical BM25 + Gemini Dense Vectors + Reciproc
   ```
 
 ### `GET /api/ai/embeddings/status`
-Inspect real-time vector embedding index telemetry.
+Inspect vector embedding coverage for the embedding model that searches use now.
+`indexed` counts bookmarks with a vector from that model. `stale` counts bookmarks whose vector came from another model; semantic search skips them until they are re-indexed, and keyword search still finds them. `unindexed` counts bookmarks with no vector.
 - **Response**:
   ```json
   {
     "total": 120,
-    "indexed": 120,
-    "unindexed": 0,
-    "isIndexing": false
+    "indexed": 100,
+    "stale": 15,
+    "unindexed": 5,
+    "percentage": 83,
+    "model": "gemini-embedding-001 (768-d)",
+    "models": [
+      { "model": "gemini-embedding-001", "dimensions": 768, "count": 100 },
+      { "model": "term-hash-v1", "dimensions": 768, "count": 15 }
+    ]
   }
   ```
 
 ### `POST /api/ai/embeddings/reindex`
-Trigger background re-indexing of all bookmarks missing dense vector embeddings.
+Trigger background indexing of bookmarks missing a vector. When a Gemini key is configured, bookmarks with a vector from another model (including the offline `term-hash-v1` fallback) are re-embedded too. Without a key, existing vectors are left as they are.
 
 ---
 
