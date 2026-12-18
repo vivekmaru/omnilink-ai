@@ -50,7 +50,7 @@ flowchart TD
 | :--- | :--- | :--- | :--- | :--- |
 | **`gemini-3.7-flash`** | **Generative LLM** | Yes (Transformer) | Yes | Reads web pages, writes TL;DR summaries, extracts key takeaways, and synthesizes answers in *Ask Repository*. |
 | **`gemini-embedding-001`** | **Embedding Model** | Yes (Encoder) | Yes | Converts text into 768-dimensional mathematical coordinates for deep conceptual similarity. |
-| **`term-hash-v1`** | **Deterministic Algorithm** | **No** (Local Math) | **No** (0ms) | Generates local 768-dimensional normalized frequency vectors for offline environments and API failure recovery. |
+| **`term-hash-v1`** | **Deterministic Algorithm** | **No** (Local Math) | **No** (0ms) | Generates local 768-dimensional normalized frequency vectors for installs without an embedding provider. Search compares them only with other `term-hash-v1` vectors. |
 | **`SQLite FTS5`** | **Inverted Index Engine** | **No** (BM25 Index) | **No** (Local SQLite) | Instant exact keyword, phrase, author, domain, and token prefix matching. |
 
 ---
@@ -108,21 +108,30 @@ $$\text{RRF}(d) = \left(\frac{1}{60 + \text{rank}_{\text{FTS}}(d)}\right) + \lef
 
 ## 🛡️ 4. Resilience & Future-Proofing
 
-### 1. Dimension Invariance (768-d)
-OmniLink standardizes all vector storage on **768 dimensions**. Regardless of whether vectors come from `gemini-embedding-001`, future Google models, or `term-hash-v1`, the SQLite `BLOB` column and cosine similarity math remain 100% compatible without database migrations.
+### 1. One model per index
+Vectors from different models cannot be compared, even when they have the same length. OmniLink stores 768-dimensional vectors for both `gemini-embedding-001` and `term-hash-v1`, so length alone cannot tell them apart. Every search and indexing step therefore checks the model name stored with each vector.
 
-### 2. Versioned Model Tagging in SQLite
-The `embeddings` table records the originating model:
+The active model is `gemini-embedding-001` when the process has a Gemini API key, and `term-hash-v1` otherwise. The web server and the MCP process both read `GEMINI_API_KEY`, then `GOOGLE_API_KEY`.
+
+### 2. Model tagging in SQLite
+The `embeddings` table records the model that produced each vector:
 ```sql
 SELECT link_id, model, dimensions, updated_at FROM embeddings;
 ```
-- Rows indexed with `gemini-embedding-001` are marked as neural vectors.
-- Rows indexed with `term-hash-v1` are marked as offline fallbacks.
-- When background indexing runs with an active API connection, offline `term-hash-v1` vectors are automatically upgraded to neural embeddings in the background.
 
-### 3. Graceful Degradation Strategy
-If Google changes or deprecates an embedding model in the future:
-1. The API failure is caught in `try/catch` without crashing server threads.
-2. The indexer falls back to `term-hash-v1`.
-3. Lexical search (`links_fts`) continues operating with 100% availability.
-4. Once the model name configuration is updated, the background indexer refreshes all bookmark embeddings automatically.
+| Situation | What happens |
+| --- | --- |
+| Search query embedded with model A | Only vectors stored with model A are scored. Full-text search still covers every bookmark. |
+| Gemini call fails during search | The query falls back to `term-hash-v1` and is scored only against `term-hash-v1` rows. With a Gemini index, that means results come from full-text search alone. |
+| Gemini call fails while indexing | Nothing is stored. The bookmark stays unindexed and the next background run retries it. |
+| Active model changes to a neural model (a key is added or the model changes) | Rows from the old model count as unindexed. Background indexing and `POST /api/ai/embeddings/reindex` re-embed them and replace the old rows. |
+| The key is removed | Existing neural vectors are kept, so restoring the key needs no re-index. Search without a key cannot use them and relies on full-text matches. Only bookmarks with no vector get `term-hash-v1` vectors. A bookmark edited while the key is missing is re-embedded with `term-hash-v1`, then upgraded when the key returns. |
+
+`GET /api/ai/embeddings/status` and the MCP `get_repository_stats` tool count a bookmark as indexed only when it has a vector from the active model.
+
+### 3. Graceful degradation
+If an embedding model is changed or deprecated:
+1. The API failure is caught without crashing the server.
+2. Search keeps running on full-text matches and any vectors from the query's model.
+3. Lexical search (`links_fts`) continues to cover every bookmark.
+4. Once the model configuration changes, the background indexer re-embeds the library.

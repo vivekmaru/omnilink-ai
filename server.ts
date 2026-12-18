@@ -15,7 +15,7 @@ import type { GeminiModelId, LinkItem, LinkSummary, PlatformType } from './src/t
 import { analyzeAndSuggestTags } from './src/services/autoTagging';
 import { normalizeUrl, checkDuplicateInLinks } from './src/utils/url';
 import { DuplicateRestoreUrlError, LOCAL_WORKSPACE_ID, omniDb } from './server/db';
-import { hybridSearchEngine } from './server/hybridSearch';
+import { geminiApiKey, hybridSearchEngine } from './server/hybridSearch';
 import { getPersistedOrchestratorStats } from './server/orchestratorStats';
 import { isWeakExtractedTitle, titleFromUrl } from './server/linkPreview';
 import { ReadabilityService } from './server/readabilityService';
@@ -108,7 +108,8 @@ function getGenAI(): GoogleGenAI | null {
   // Repository-only operations (including legacy GET quick share) can use
   // local fallbacks, but must never invoke a paid provider without admission.
   if (runtimeConfig.mode === 'multi-user' && !currentAiUsagePermit()) return null;
-  const apiKey = process.env.GEMINI_API_KEY;
+  // Same variables as the MCP process, so both index with the same model.
+  const apiKey = geminiApiKey();
   if (!apiKey) {
     return null;
   }
@@ -1695,14 +1696,15 @@ app.post('/api/ai/embeddings/reindex', async (req, res) => {
 app.get('/api/ai/embeddings/status', (req, res) => {
   const workspaceId = workspaceFor(req);
   const total = omniDb.count(workspaceId);
-  const unindexed = omniDb.getUnindexedLinkIds(workspaceId).length;
+  const activeModel = hybridSearchEngine.activeEmbeddingModel();
+  const unindexed = omniDb.getUnindexedLinkIds(workspaceId, activeModel).length;
   const indexed = total - unindexed;
   res.json({
     total,
     indexed,
     unindexed,
     percentage: total > 0 ? Math.round((indexed / total) * 100) : 100,
-    model: 'gemini-embedding-001 (768-d)',
+    model: `${activeModel} (768-d)`,
   });
 });
 

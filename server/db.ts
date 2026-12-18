@@ -1,5 +1,6 @@
 import { DATA_DIR } from './dataDirectory';
 import Database from 'better-sqlite3';
+import { TERM_HASH_EMBEDDING_MODEL, termHashVector } from './termHash';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import path from 'path';
 import fs from 'fs';
@@ -109,6 +110,29 @@ export class OmniLinkDB {
     this.db.pragma('synchronous = NORMAL');
     this.db.pragma('foreign_keys = ON');
     this.initSchema();
+    this.removeMislabelledHashEmbeddings();
+  }
+
+  /**
+   * Before version 1, a failed Gemini embedding call stored the term-hash
+   * fallback vector labelled as gemini-embedding-001. Search now trusts that
+   * label, so delete those rows once; background indexing re-embeds them.
+   * A row is mislabelled when its vector is exactly the term hash of its text.
+   */
+  private removeMislabelledHashEmbeddings() {
+    this.db.transaction(() => {
+      if ((this.db.pragma('user_version', { simple: true }) as number) >= 1) return;
+      type Row = { link_id: string; vector: Buffer; text_chunk: string | null };
+      const rows = this.db.prepare<[], Row>(
+        "SELECT link_id, vector, text_chunk FROM embeddings WHERE model = 'gemini-embedding-001'",
+      ).all();
+      const remove = this.db.prepare('DELETE FROM embeddings WHERE link_id = ?');
+      for (const row of rows) {
+        const hash = termHashVector(row.text_chunk ?? '', row.vector.byteLength / 4);
+        if (Buffer.from(hash.buffer).equals(row.vector)) remove.run(row.link_id);
+      }
+      this.db.pragma('user_version = 1');
+    }).immediate();
   }
 
   private initSchema() {
@@ -958,9 +982,10 @@ export class OmniLinkDB {
     };
   }
 
-  // Get all embeddings for semantic vector scan
-  getAllEmbeddings(workspaceId: string = LOCAL_WORKSPACE_ID): Array<{ linkId: string; vector: Float32Array; model: string }> {
-    const rows = this.db.prepare('SELECT link_id, vector, model FROM embeddings WHERE workspace_id = ?').all(workspaceId) as any[];
+  // Get one model's embeddings for a semantic vector scan. The model is
+  // required: vectors from different models must never be scored together.
+  getAllEmbeddings(workspaceId: string, model: string): Array<{ linkId: string; vector: Float32Array; model: string }> {
+    const rows = this.db.prepare('SELECT link_id, vector, model FROM embeddings WHERE workspace_id = ? AND model = ?').all(workspaceId, model) as any[];
     return rows.map((r) => {
       const buf = r.vector as Buffer;
       const arrayBuffer = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
@@ -972,15 +997,21 @@ export class OmniLinkDB {
     });
   }
 
-  // Get link IDs that do not have embeddings yet
-  getUnindexedLinkIds(workspaceId: string = LOCAL_WORKSPACE_ID): string[] {
+  // Get link IDs with no embedding, or (when model is given) none from that model.
+  // Exception: when the active model is the term-hash fallback, a stored
+  // neural vector is kept. A missing key should not cost a full paid
+  // re-index when it returns, and full-text search already covers keywords.
+  getUnindexedLinkIds(workspaceId: string = LOCAL_WORKSPACE_ID, model?: string): string[] {
     const rows = this.db.prepare(`
       SELECT l.id
       FROM links l
       LEFT JOIN embeddings e ON l.id = e.link_id
-      WHERE e.link_id IS NULL AND l.workspace_id = ?
+      WHERE l.workspace_id = @workspace_id
+        AND (e.link_id IS NULL OR (
+          @model IS NOT NULL AND e.model <> @model AND @model <> @term_hash
+        ))
       ORDER BY l.created_at DESC
-    `).all(workspaceId) as Array<{ id: string }>;
+    `).all({ workspace_id: workspaceId, model: model ?? null, term_hash: TERM_HASH_EMBEDDING_MODEL }) as Array<{ id: string }>;
 
     return rows.map((r) => r.id);
   }

@@ -3,7 +3,7 @@ import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mc
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { LOCAL_WORKSPACE_ID, omniDb } from './db.js';
-import { hybridSearchEngine } from './hybridSearch.js';
+import { geminiApiKey, hybridSearchEngine } from './hybridSearch.js';
 import { ReadabilityService } from './readabilityService.js';
 import { GoogleGenAI } from '@google/genai';
 import { LinkItem, LinkSummary, PlatformType } from '../src/types.js';
@@ -17,7 +17,7 @@ const GEMINI_HTTP_TIMEOUT_MS = 30_000;
 
 // Initialize Gemini Client if API key is provided
 function getGenAI(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+  const apiKey = geminiApiKey();
   if (!apiKey) return null;
   return new GoogleGenAI({
     apiKey,
@@ -247,8 +247,9 @@ export function createOmniLinkMcpServer(options: OmniLinkMcpServerOptions = {}):
       // hidden in a detached indexing promise. Roll back the newly inserted
       // row if admission fails before the provider call.
       const genAi = getGenAI();
+      let indexed = false;
       try {
-        await hybridSearchEngine.indexLink(newLink, genAi, workspaceId);
+        indexed = await hybridSearchEngine.indexLink(newLink, genAi, workspaceId);
       } catch (error) {
         if (error instanceof AiQuotaExceededError) omniDb.deleteLink(newLink.id, workspaceId);
         throw error;
@@ -268,7 +269,7 @@ export function createOmniLinkMcpServer(options: OmniLinkMcpServerOptions = {}):
 - **Title**: [${newLink.title}](${newLink.url})
 - **Category**: \`${newLink.category}\`
 - **Tags**: ${(newLink.tags || []).map((t) => `#${t}`).join(' ')}
-- **Vector Indexing**: Enqueued in background`,
+- **Vector Indexing**: ${indexed ? 'Indexed' : 'Pending; the next background indexing run will retry'}`,
           },
         ],
       };
@@ -502,7 +503,7 @@ Synthesize a comprehensive, well-structured answer:`;
       const unread = omniDb.getUnreadCount(workspaceId);
       const read = omniDb.getReadCount(workspaceId);
       const reading = omniDb.getReadingCount(workspaceId);
-      const unindexed = omniDb.getUnindexedLinkIds(workspaceId).length;
+      const unindexed = omniDb.getUnindexedLinkIds(workspaceId, hybridSearchEngine.activeEmbeddingModel()).length;
 
       const stats = {
         totalBookmarks: total,
