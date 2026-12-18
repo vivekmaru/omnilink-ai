@@ -345,7 +345,7 @@ describe('tenant-scoped SQLite persistence', () => {
 
     db.storeEmbedding('a-link', [1, 0, 0], 'test-model', 'A', 'workspace-a');
     db.storeEmbedding('b-link', [0, 1, 0], 'test-model', 'B', 'workspace-b');
-    expect(db.getAllEmbeddings('workspace-a').map((embedding) => embedding.linkId)).toEqual(['a-link']);
+    expect(db.getAllEmbeddings('workspace-a', 'test-model').map((embedding) => embedding.linkId)).toEqual(['a-link']);
     expect(db.getEmbedding('b-link', 'workspace-a')).toBeNull();
     expect(db.getUnindexedLinkIds('workspace-a')).toEqual([]);
 

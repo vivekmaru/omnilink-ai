@@ -1,6 +1,9 @@
 import { GoogleGenAI } from '@google/genai';
 import { LOCAL_WORKSPACE_ID, OmniLinkDB, omniDb } from './db';
 import { LinkItem } from '../src/types';
+import { TERM_HASH_EMBEDDING_MODEL, termHashVector } from './termHash';
+
+export { TERM_HASH_EMBEDDING_MODEL };
 import { AiQuotaExceededError, beginAiProviderAttempt, recordAiProviderAttempt } from './aiUsage';
 
 export interface HybridSearchResult {
@@ -19,12 +22,44 @@ export interface HybridSearchOptions {
   minScore?: number;
 }
 
+export const GEMINI_EMBEDDING_MODEL = 'gemini-embedding-001';
+
+/** A vector and the name of the model that actually produced it. */
+export interface EmbeddingResult {
+  vector: number[];
+  model: string;
+}
+
+/**
+ * The embedding model the library should be indexed with. Vectors from
+ * different models are not comparable, so search, indexing and coverage
+ * counts all key off this one value.
+ */
+/** The Gemini key, read the same way by the web server and the MCP process. */
+export function geminiApiKey(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  return env.GEMINI_API_KEY || env.GOOGLE_API_KEY || undefined;
+}
+
+export function embeddingModelFor(providerConfigured: boolean): string {
+  return providerConfigured ? GEMINI_EMBEDDING_MODEL : TERM_HASH_EMBEDDING_MODEL;
+}
+
 export class HybridSearchEngine {
   private db: OmniLinkDB;
   private isIndexing: boolean = false;
+  private resolveActiveModel: () => string;
+  static readonly MAX_CONSECUTIVE_INDEX_FAILURES = 3;
 
-  constructor(db: OmniLinkDB = omniDb) {
+  constructor(
+    db: OmniLinkDB = omniDb,
+    resolveActiveModel: () => string = () => embeddingModelFor(Boolean(geminiApiKey())),
+  ) {
     this.db = db;
+    this.resolveActiveModel = resolveActiveModel;
+  }
+
+  activeEmbeddingModel(): string {
+    return this.resolveActiveModel();
   }
 
   // Format link content into a rich text chunk for high-fidelity embedding
@@ -83,14 +118,20 @@ export class HybridSearchEngine {
     return score;
   }
 
-  // Generate embedding using Gemini gemini-embedding-001 (768-d MRL)
   async generateEmbedding(text: string, genAi: GoogleGenAI | null): Promise<number[]> {
+    return (await this.embedText(text, genAi)).vector;
+  }
+
+  // Embed with gemini-embedding-001 (768-d MRL), falling back to term hashing.
+  // The result names the model that produced the vector, which differs from
+  // the requested one whenever the provider call fails.
+  async embedText(text: string, genAi: GoogleGenAI | null): Promise<EmbeddingResult> {
     if (!text || !text.trim()) {
-      return new Array(768).fill(0);
+      return { vector: new Array(768).fill(0), model: genAi ? GEMINI_EMBEDDING_MODEL : TERM_HASH_EMBEDDING_MODEL };
     }
 
     if (genAi) {
-      const attempt = { model: 'gemini-embedding-001', inputCharacters: text.length };
+      const attempt = { model: GEMINI_EMBEDDING_MODEL, inputCharacters: text.length };
       const reservationId = beginAiProviderAttempt(attempt);
       let vector: number[] | undefined;
       try {
@@ -108,76 +149,66 @@ export class HybridSearchEngine {
       } finally {
         recordAiProviderAttempt({ ...attempt, status: vector ? 'completed' : 'failed', attempt: 1, reservationId });
       }
-      if (vector) return vector;
+      if (vector) return { vector, model: GEMINI_EMBEDDING_MODEL };
     }
 
-    // Fallback deterministic pseudo-vector (384/768-d term frequency hashing) for offline operation
-    return this.generateDeterministicHashVector(text, 768);
+    // Fallback deterministic pseudo-vector (768-d term frequency hashing) for offline operation
+    return { vector: this.generateDeterministicHashVector(text, 768), model: TERM_HASH_EMBEDDING_MODEL };
   }
 
   // Deterministic term frequency hashing vector (Offline / No API Key fallback)
   private generateDeterministicHashVector(text: string, dimensions: number = 768): number[] {
-    const vec = new Float32Array(dimensions);
-    const tokens = text.toLowerCase().split(/[^\w]+/).filter((t) => t.length > 2);
-
-    if (tokens.length === 0) return Array.from(vec);
-
-    for (let i = 0; i < tokens.length; i++) {
-      const token = tokens[i];
-      let hash = 0;
-      for (let j = 0; j < token.length; j++) {
-        hash = (hash << 5) - hash + token.charCodeAt(j);
-        hash |= 0;
-      }
-      const idx = Math.abs(hash) % dimensions;
-      const sign = (hash & 1) === 0 ? 1.0 : -1.0;
-      vec[idx] += sign * (1.0 / Math.sqrt(tokens.length));
-    }
-
-    // Normalize
-    let norm = 0;
-    for (let i = 0; i < dimensions; i++) norm += vec[i] * vec[i];
-    norm = Math.sqrt(norm);
-    if (norm > 0) {
-      for (let i = 0; i < dimensions; i++) vec[i] /= norm;
-    }
-
-    return Array.from(vec);
+    return Array.from(termHashVector(text, dimensions));
   }
 
-  // Index single link embedding in database
-  async indexLink(link: LinkItem, genAi: GoogleGenAI | null, workspaceId: string = LOCAL_WORKSPACE_ID): Promise<void> {
+  // Index single link embedding in database. A vector from any model other
+  // than the active one is discarded: search would never compare against it,
+  // and leaving the row missing lets the next background run retry.
+  async indexLink(link: LinkItem, genAi: GoogleGenAI | null, workspaceId: string = LOCAL_WORKSPACE_ID): Promise<boolean> {
     try {
       const text = HybridSearchEngine.formatLinkForEmbedding(link);
-      const vector = await this.generateEmbedding(text, genAi);
-      this.db.storeEmbedding(link.id, vector, genAi ? 'gemini-embedding-001' : 'term-hash-v1', text, workspaceId, link.url);
+      const { vector, model } = await this.embedText(text, genAi);
+      if (model !== this.activeEmbeddingModel()) return false;
+      this.db.storeEmbedding(link.id, vector, model, text, workspaceId, link.url);
+      return true;
     } catch (err) {
       if (err instanceof AiQuotaExceededError) throw err;
       console.warn(`[HybridSearch] Failed to index link ${link.id}:`, err);
+      return false;
     }
   }
 
-  // Run background indexing for all unindexed bookmarks
+  // Run background indexing for bookmarks with no vector from the active model.
+  // After a model change this re-embeds the library; INSERT OR REPLACE keeps
+  // one vector per bookmark, so old-model rows are replaced as it goes.
   async runBackgroundIndexing(genAi: GoogleGenAI | null, workspaceId: string = LOCAL_WORKSPACE_ID): Promise<{ indexed: number; total: number }> {
     if (this.isIndexing) {
       return { indexed: 0, total: this.db.count(workspaceId) };
     }
 
     this.isIndexing = true;
-    const unindexedIds = this.db.getUnindexedLinkIds(workspaceId);
-    console.log(`[HybridSearch] Found ${unindexedIds.length} bookmarks missing vector embeddings. Starting background indexing...`);
+    const activeModel = this.activeEmbeddingModel();
+    const unindexedIds = this.db.getUnindexedLinkIds(workspaceId, activeModel);
+    console.log(`[HybridSearch] Found ${unindexedIds.length} bookmarks without ${activeModel} embeddings. Starting background indexing...`);
 
     let count = 0;
+    let consecutiveFailures = 0;
     try {
-      for (const id of unindexedIds) {
-        const link = this.db.getLinkById(id, workspaceId);
-        if (link) {
-          await this.indexLink(link, genAi, workspaceId);
+      for (let i = 0; i < unindexedIds.length; i++) {
+        const link = this.db.getLinkById(unindexedIds[i], workspaceId);
+        if (!link) continue;
+        if (await this.indexLink(link, genAi, workspaceId)) {
           count++;
-          // Non-blocking yield
-          if (count % 5 === 0) {
-            await new Promise((r) => setTimeout(r, 100));
-          }
+          consecutiveFailures = 0;
+        } else if (++consecutiveFailures >= HybridSearchEngine.MAX_CONSECUTIVE_INDEX_FAILURES) {
+          // A bad key or an outage would otherwise cost one failed call per
+          // bookmark on every run. Stop; the next run starts over.
+          console.warn(`[HybridSearch] Stopping background indexing after ${consecutiveFailures} consecutive failures.`);
+          break;
+        }
+        // Non-blocking yield
+        if ((i + 1) % 5 === 0) {
+          await new Promise((r) => setTimeout(r, 100));
         }
       }
       console.log(`[HybridSearch] Background indexing complete! Indexed ${count} bookmarks.`);
@@ -226,10 +257,13 @@ export class HybridSearchEngine {
     const vectorRankMap = new Map<string, number>();
 
     try {
-      const qVec = await this.generateEmbedding(trimmedQuery, genAi);
-      queryEmbedding = new Float32Array(qVec);
+      // Only compare against vectors from the model that embedded the query.
+      // A hash vector scored against neural vectors of the same length gives
+      // plausible-looking but meaningless similarities.
+      const query = await this.embedText(trimmedQuery, genAi);
+      queryEmbedding = new Float32Array(query.vector);
 
-      const allEmbeddings = this.db.getAllEmbeddings(workspaceId);
+      const allEmbeddings = this.db.getAllEmbeddings(workspaceId, query.model);
       const scored: Array<{ linkId: string; sim: number }> = [];
 
       for (const item of allEmbeddings) {
