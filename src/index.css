@@ -239,7 +239,7 @@
 }
 
 /* Native table layout needs every cell to size its columns. Sharing a grid
-   template lets the browser defer each offscreen row independently. */
+   template lets the browser defer offscreen groups of rows. */
 .bookmark-list,
 .bookmark-list > :is(thead, tbody) {
   display: block;
@@ -256,12 +256,48 @@
   align-self: stretch;
   align-content: center;
 }
-.bookmark-list tbody tr {
-  min-height: 5.25rem;
+
+.bookmark-list tbody {
+  --row-height: 5.25rem;
   content-visibility: auto;
-  /* min-height includes the divider. Estimating the content height too
-     would add one pixel per skipped row and shift Back navigation. */
-  contain-intrinsic-block-size: auto 0;
+  /* A remembered intrinsic size can outlive a filter or a width change.
+     Use the current row count and the same responsive height as the rows. */
+  block-size: calc(var(--row-count) * var(--row-height));
+}
+
+.bookmark-list tbody tr {
+  min-height: var(--row-height);
+}
+
+.bookmark-list tbody:not(:last-child) tr,
+.bookmark-list tbody tr:not(:last-child) {
+  border-bottom: 1px solid var(--card-border);
+}
+
+/* Share icon shapes across rows without mounting an SVG tree per button. */
+.bookmark-list :is(.list-copy, .list-external, .list-star)::before {
+  content: '';
+  width: 1rem;
+  height: 1rem;
+  background-color: currentColor;
+  mask: var(--icon) center / contain no-repeat;
+  forced-color-adjust: preserve-parent-color;
+}
+
+.list-copy {
+  --icon: url('./assets/list-copy.svg');
+}
+
+.list-external {
+  --icon: url('./assets/list-external.svg');
+}
+
+.list-star {
+  --icon: url('./assets/list-star.svg');
+}
+
+.list-star[aria-pressed=true] {
+  --icon: url('./assets/list-star-filled.svg');
 }
 
 /* Match the visible cells at the list's container breakpoints. */
@@ -271,9 +307,7 @@
 
 @container (min-width: 36rem) {
   .bookmark-list tr { grid-template-columns: 2.75rem 2.25rem minmax(0, 1fr) 5rem 5rem; }
-  .bookmark-list tbody tr {
-    min-height: 4.5rem;
-  }
+  .bookmark-list tbody { --row-height: 4.5rem; }
 }
 
 @container (min-width: 48rem) {
