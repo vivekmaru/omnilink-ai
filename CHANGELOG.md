@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.4.0](https://github.com/vivekmaru/omnilink-ai/compare/omnilink-ai-v1.3.1...omnilink-ai-v1.4.0) (2026-12-18)
+
+
+### Features
+
+* read cached articles offline on trusted local devices ([#42](https://github.com/vivekmaru/omnilink-ai/issues/42)) ([b16d2b1](https://github.com/vivekmaru/omnilink-ai/commit/b16d2b12cc17f04fc6ab87b16061fd04a5c805aa))
+* restore large bookmark backups with one atomic commit ([#41](https://github.com/vivekmaru/omnilink-ai/issues/41)) ([8bc420d](https://github.com/vivekmaru/omnilink-ai/commit/8bc420d9ec0ba9738a422b23f7624cd10330bf34))
+
+
+### Bug Fixes
+
+* only compare search vectors from the same embedding model ([#45](https://github.com/vivekmaru/omnilink-ai/issues/45)) ([9acd2dd](https://github.com/vivekmaru/omnilink-ai/commit/9acd2dddc874dd6aae06dfae907121ca71adb826))
+
+
+### Performance Improvements
+
+* speed up large bookmark lists while keeping native Find ([#44](https://github.com/vivekmaru/omnilink-ai/issues/44)) ([78d328c](https://github.com/vivekmaru/omnilink-ai/commit/78d328c0b48db61feaa3ecd7d2e934f41b36f06d))
+
 ## [1.3.1](https://github.com/vivekmaru/omnilink-ai/compare/omnilink-ai-v1.3.0...omnilink-ai-v1.3.1) (2026-12-12)
 
 
