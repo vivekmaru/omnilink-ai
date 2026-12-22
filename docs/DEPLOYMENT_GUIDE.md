@@ -10,7 +10,7 @@ For the complete environment contract, staging checklist, and rollback procedure
 
 > [!TIP]
 > **Running Unraid Server?**
-> See our dedicated [**Unraid Server Deployment & 1-Click Update Guide**](file:///Users/vivek/antigravity/OmniLink-AI---Smart-Link-Repository/docs/UNRAID_DEPLOYMENT_GUIDE.md) featuring native XML templates and automated GHCR workflows.
+> See our dedicated [**Unraid Server Deployment & 1-Click Update Guide**](UNRAID_DEPLOYMENT_GUIDE.md) featuring native XML templates and automated GHCR workflows.
 
 ---
 
@@ -28,14 +28,17 @@ OmniLink AI uses native **SQLite WAL** (`data/omnilink.db`) for high-speed lexic
 
 ```bash
 # 1. Clone your repository
-git clone https://github.com/your-username/omnilink-ai.git
+git clone https://github.com/vivekmaru/omnilink-ai.git
 cd omnilink-ai
 
 # 2. Configure environment
 cp .env.example .env
-# Edit .env and set your GEMINI_API_KEY (optional, heuristic mode works without it)
-# For loopback-published local container testing only, explicitly set:
-# OMNILINK_UNSAFE_ALLOW_REMOTE_NO_AUTH=true
+# Edit .env:
+# - Without sign-in, for use on this computer only, set
+#   OMNILINK_UNSAFE_ALLOW_REMOTE_NO_AUTH=true. The container will not start
+#   without it. Compose publishes the port on 127.0.0.1 only; keep it that way.
+# - With sign-in, set the values in PHASE_1B_AUTHENTICATION.md instead.
+# - To use AI, add a provider's key. See AI_PROVIDERS.md.
 
 # 3. Build and launch container in background
 docker compose up -d --build
@@ -48,6 +51,10 @@ docker compose logs -f
 The default Compose profile is published only at `http://127.0.0.1:3000`; SQLite is persisted in `./data/`. Before changing the published address or placing a reverse proxy in front of it, configure and validate multi-user mode as described in the Phase 1B guide.
 
 ### 5. Reverse Proxy with Caddy (Automatic HTTPS)
+
+> [!CAUTION]
+> **Turn on sign-in before you make OmniLink reachable from the internet.** The default local mode has no login, so anyone with the address could read, change and delete your library and use your AI credit. Set up [built-in password login](PHASE_1B_AUTHENTICATION.md#built-in-password-login) first, with `OMNILINK_APP_ORIGIN` set to your public `https://` address, and check that a private browser window shows the sign-in page.
+
 If deploying on a VPS with a custom domain (`omnilink.yourdomain.com`), use Caddy for automatic SSL:
 
 ```caddy
@@ -61,7 +68,7 @@ omnilink.yourdomain.com {
 
 ## ☁️ Strategy 2: Fly.io Deployment
 
-Fly.io provides global container hosting with low-latency NVMe persistent volumes.
+Fly.io provides global container hosting with low-latency NVMe persistent volumes. A Fly app is public, so sign-in is required.
 
 ### 1. Install Flyctl & Login
 ```bash
@@ -93,6 +100,12 @@ primary_region = "ord"
 [env]
   NODE_ENV = "production"
   PORT = "3000"
+  OMNILINK_MODE = "multi-user"
+  OMNILINK_AUTH_PROVIDER = "password"
+  OMNILINK_HOST = "0.0.0.0"
+  OMNILINK_APP_ORIGIN = "https://omnilink-ai.fly.dev" # your app's address
+  OMNILINK_AI_QUOTA_MONTHLY_UNITS = "1000000"
+  OMNILINK_TRUST_PROXY = "1"
 
 [mounts]
   source = "omnilink_data"
@@ -115,15 +128,22 @@ primary_region = "ord"
 
 ### 5. Set Secrets & Deploy
 ```bash
-fly secrets set GEMINI_API_KEY="your-gemini-api-key"
+fly secrets set OMNILINK_SESSION_SECRET="$(openssl rand -hex 32)"
+# Optional: a key from AI_PROVIDERS.md, for example
+fly secrets set GEMINI_API_KEY="your-key"
 fly deploy
 ```
+
+Open the app straight away and create the owner account. Sign-up closes after the first account.
 
 ---
 
 ## 🔒 Strategy 3: Local Server + Cloudflare Tunnel (Free HTTPS for Mobile)
 
-Run OmniLink locally on your Mac, HomeLab, or mini-PC and expose it securely to your mobile phone via Cloudflare Tunnels (no open firewall ports required).
+Run OmniLink on your Mac, HomeLab or mini-PC and reach it from your phone through a Cloudflare Tunnel, without opening firewall ports.
+
+> [!CAUTION]
+> **Turn on sign-in before you make OmniLink reachable from the internet.** The default local mode has no login, so anyone with the address could read, change and delete your library and use your AI credit. Set up [built-in password login](PHASE_1B_AUTHENTICATION.md#built-in-password-login) first, with `OMNILINK_APP_ORIGIN` set to your public `https://` address, and check that a private browser window shows the sign-in page.
 
 ### 1. Install Cloudflared
 ```bash
@@ -150,14 +170,14 @@ cloudflared tunnel route dns omnilink-tunnel omnilink.yourdomain.com
 cloudflared tunnel run --url http://localhost:3000 omnilink-tunnel
 ```
 
-Now you can open `https://omnilink.yourdomain.com` in Safari on your iPhone, tap **Add to Home Screen**, and use the native mobile Share Sheet from anywhere in the world!
+Now open `https://omnilink.yourdomain.com` on your phone and sign in. To save links from the share sheet, see the [mobile guide](MOBILE_QUICK_SHARE_GUIDE.md).
 
 ---
 
 ## 🛡️ Backup & Disaster Recovery
 
-### 1. Automatic Database Backups
-All bookmarks and vector embeddings are stored in `data/omnilink.db`. To take an instant atomic backup while the server is running:
+### 1. Database Backups
+OmniLink does not back itself up on a schedule, so run this from cron or another scheduler. All bookmarks and vector embeddings are stored in `data/omnilink.db`. To take an instant atomic backup while the server is running:
 
 ```bash
 # Using SQLite backup API

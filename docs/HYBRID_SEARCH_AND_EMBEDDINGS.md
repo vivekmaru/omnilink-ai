@@ -74,7 +74,7 @@ $$\vec{v} = [-0.02703, 0.01870, -0.01382, \dots] \in \mathbb{R}^{768}$$
 ---
 
 ### B. `term-hash-v1` (Local Mathematical Hash Vector)
-Built directly into [`server/hybridSearch.ts`](file:///Users/vivek/antigravity/OmniLink-AI---Smart-Link-Repository/server/hybridSearch.ts), `term-hash-v1` is an in-memory, deterministic algorithm:
+Built directly into [`server/hybridSearch.ts`](../server/hybridSearch.ts), `term-hash-v1` is an in-memory, deterministic algorithm:
 
 1. **Tokenization**: Extracts lowercase alpha-numeric terms ($L > 2$ chars) from title, tags, and summary.
 2. **Bit-Shift Hashing**: Computes 32-bit integer polynomial hashes for each word:

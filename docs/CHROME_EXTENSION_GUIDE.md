@@ -51,7 +51,7 @@ Click the toolbar icon on any active tab:
 - Automatically pre-fills current URL and Page Title.
 - Real-time heuristic tagger automatically detects categories (e.g. GitHub repos, ArXiv papers, Reddit threads, React/Rust/AI topics).
 - Add personal notes, takeaways, or quotes.
-- Click **"Save to OmniLink"** &rarr; instantly queued for Gemini Flash extraction and vector indexing.
+- Click **"Save to OmniLink"** &rarr; queued for AI summaries and search indexing.
 
 ---
 

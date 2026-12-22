@@ -4,15 +4,9 @@ OmniLink AI provides cross-platform mobile capture capabilities so you can bookm
 
 ---
 
-## 📱 Method 1: Native Share Sheet (PWA Web Share Target)
+## 📱 Method 1: Android Share Sheet (PWA Web Share Target)
 
-The W3C Web Share Target API allows OmniLink to register directly with iOS and Android operating systems as a native share destination.
-
-### Setup on iOS (Safari):
-1. Open your OmniLink instance in Safari (e.g. `http://<your-lan-ip>:3000` or your hosted domain).
-2. Tap the Safari **Share** icon at the bottom of the screen.
-3. Select **Add to Home Screen**.
-4. Name the app **OmniLink AI** and tap **Add**.
+On Android, an installed OmniLink appears in the share sheet of other apps. **Safari does not support this on iPhone or iPad**, so use [Method 2](#-method-2-apple-shortcuts-automation-ios--ipados--macos) there. You can still add OmniLink to the iPhone home screen to open your library.
 
 ### Setup on Android (Chrome):
 1. Open OmniLink in Google Chrome on your Android device.
@@ -20,10 +14,10 @@ The W3C Web Share Target API allows OmniLink to register directly with iOS and A
 3. Tap **Install app** or **Add to Home screen**.
 
 ### How to Use:
-When browsing Reddit, Instagram Reels, Twitter/X, or YouTube on your phone:
-1. Tap your phone's native **Share** button.
+When browsing Reddit, Instagram Reels, Twitter/X, or YouTube on your Android phone:
+1. Tap the **Share** button.
 2. Choose **OmniLink AI** from your app list.
-3. OmniLink automatically opens, pre-fills the URL and title, runs Gemini AI categorization in the background, and saves it to your inbox!
+3. OmniLink automatically opens, pre-fills the URL and title, adds tags and a category in the background, and saves it to your inbox!
 
 ---
 

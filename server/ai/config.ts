@@ -74,11 +74,13 @@ const PRESETS: Partial<Record<ProviderId, Presets>> = {
     },
     embedding: { model: 'gemini-embedding-001', dimensions: 768 },
   },
+  // Checked against https://developers.openai.com/api/docs/deprecations on
+  // 2026-12-23. gpt-5.4-nano, used before, shuts down on 2027-04-01.
   openai: {
     roles: {
-      fast: ['gpt-5.4-nano', 'gpt-5.4-mini'],
-      standard: ['gpt-5.4-mini', 'gpt-5.4-nano'],
-      reasoning: ['gpt-5.5', 'gpt-5.4-mini'],
+      fast: ['gpt-6-luna', 'gpt-6.1-terra'],
+      standard: ['gpt-6-luna', 'gpt-6.1-terra'],
+      reasoning: ['gpt-6.2-sol', 'gpt-6.1-terra'],
     },
     embedding: { model: 'text-embedding-3-small' },
   },
@@ -111,7 +113,7 @@ function read(env: NodeJS.ProcessEnv, name: string): string | undefined {
 /**
  * Parse `provider:model` or a bare `model`. Only a known provider name counts
  * as a prefix, because Ollama tags (`llama3.2:3b`) and OpenRouter IDs
- * (`anthropic/claude-haiku-5-5`) contain their own separators.
+ * (`anthropic/claude-haiku-5.5`) contain their own separators.
  */
 export function parseModelRef(value: string, defaultProvider: ProviderId): ModelRef {
   const colon = value.indexOf(':');
