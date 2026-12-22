@@ -9,7 +9,7 @@ import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
-import { APICallError, NoObjectGeneratedError, NoOutputGeneratedError, Output, embed, generateText } from 'ai';
+import { APICallError, InvalidResponseDataError, NoObjectGeneratedError, NoOutputGeneratedError, Output, embed, embedMany, generateText } from 'ai';
 import type { EmbeddingModel, LanguageModel } from 'ai';
 import { z } from 'zod';
 import type { AiConfig, EmbeddingConfig, ModelRef, ProviderId } from './config';
@@ -49,7 +49,19 @@ export interface AiEmbedder {
   /** Model name recorded against the AI quota. */
   readonly model: string;
   embed(text: string): Promise<number[]>;
+  /**
+   * Embed several texts in one provider call, in order. Callers keep batches
+   * within EMBEDDING_BATCH, so one call here is one call to meter.
+   */
+  embedMany(texts: string[]): Promise<number[][]>;
 }
+
+/**
+ * Batch size for indexing. Google accepts 100 texts a call and OpenAI 2,048
+ * texts or 300,000 tokens; this stays well inside both, and small enough to
+ * finish within the timeout.
+ */
+export const EMBEDDING_BATCH = { links: 50, characters: 40_000 } as const;
 
 export interface AiRuntime {
   config: AiConfig;
@@ -131,6 +143,11 @@ export class UnusableOutputError extends Error {
   }
 }
 
+export function isTimeout(err: unknown): boolean {
+  const name = (err as { name?: string } | null)?.name;
+  return name === 'TimeoutError' || name === 'AbortError';
+}
+
 /** A provider failure in plain words for the settings screen, without provider text. */
 export function explainProviderError(err: unknown): string {
   if (err instanceof UnusableOutputError) return err.message;
@@ -143,21 +160,20 @@ export function explainProviderError(err: unknown): string {
     if (status >= 500) return `The provider is overloaded or down (${status}).`;
     return `The provider refused the request (${status}). The server log has the reason.`;
   }
-  const name = (err as { name?: string } | null)?.name;
-  if (name === 'TimeoutError' || name === 'AbortError') return 'No answer within the time limit.';
+  if (isTimeout(err)) return 'No answer within the time limit.';
   return 'The call failed. The server log has the reason.';
 }
 
 /**
  * Whether a call that ended without a usable result was probably still
  * processed and billed: it timed out or was aborted while the provider
- * worked, or returned no output. A provider status (4xx, 429, 5xx) or a
- * connection failure means the request was rejected or never arrived.
+ * worked, or its reply was empty or unreadable. An error status (4xx, 5xx) or
+ * a connection failure means the request was rejected or never arrived.
  */
 export function wasProbablyBilled(err: unknown): boolean {
-  if (APICallError.isInstance(err)) return false;
-  const name = (err as { name?: string } | null)?.name;
-  return name === 'TimeoutError' || name === 'AbortError' || NoOutputGeneratedError.isInstance(err);
+  // The SDK reports a successful status with an unreadable body as a call error.
+  if (APICallError.isInstance(err)) return err.statusCode !== undefined && err.statusCode < 300;
+  return isTimeout(err) || NoOutputGeneratedError.isInstance(err) || InvalidResponseDataError.isInstance(err);
 }
 
 /** Strip a Markdown code fence that some models wrap around JSON. */
@@ -291,6 +307,17 @@ class SdkEmbedder implements AiEmbedder {
       abortSignal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
     });
     return embedding;
+  }
+
+  async embedMany(texts: string[]): Promise<number[][]> {
+    const { embeddings } = await embedMany({
+      model: this.embeddingModel,
+      values: texts,
+      ...(this.embedding.dimensions ? { dimensions: this.embedding.dimensions } : {}),
+      maxRetries: 0,
+      abortSignal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
+    });
+    return embeddings;
   }
 }
 

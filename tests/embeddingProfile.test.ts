@@ -11,6 +11,7 @@ import {
 } from '../server/hybridSearch';
 import { termHashVector } from '../server/termHash';
 import type { LinkItem } from '../src/types';
+import { fakeEmbedder } from './fakeEmbedder';
 
 const handles: Array<{ db: OmniLinkDB; dir: string }> = [];
 
@@ -39,7 +40,7 @@ function makeLink(id: string): LinkItem {
 }
 
 function provider(embed: ReturnType<typeof vi.fn>) {
-  return { profile: GEMINI_EMBEDDING_MODEL, model: 'gemini-embedding-001', embed } as any;
+  return fakeEmbedder(GEMINI_EMBEDDING_MODEL, embed as any);
 }
 
 afterEach(() => {
@@ -111,7 +112,7 @@ describe('embedding model matching', () => {
     expect(db.getUnindexedLinkIds(LOCAL_WORKSPACE_ID, GEMINI_EMBEDDING_MODEL)).toEqual([]);
   });
 
-  it('stops a background run after repeated provider failures', async () => {
+  it('leaves every link for the next run when the provider fails', async () => {
     const db = openTempDb();
     const engine = new HybridSearchEngine(db, () => GEMINI_EMBEDDING_MODEL);
     for (const id of ['a', 'b', 'c', 'd', 'e', 'f']) db.insertLink(makeLink(id));
@@ -121,7 +122,7 @@ describe('embedding model matching', () => {
 
     const result = await engine.runBackgroundIndexing(provider(embed));
 
-    expect(embed).toHaveBeenCalledTimes(HybridSearchEngine.MAX_CONSECUTIVE_INDEX_FAILURES);
+    expect(db.getUnindexedLinkIds(LOCAL_WORKSPACE_ID, GEMINI_EMBEDDING_MODEL)).toHaveLength(6);
     expect(result).toEqual({ indexed: 0, total: 6 });
   });
 

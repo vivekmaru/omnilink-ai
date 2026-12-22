@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { z } from 'zod';
 import { resolveAiConfig, type AiConfig } from '../server/ai/config';
-import { buildClient, createAiRuntime } from '../server/ai/providers';
+import { EMBEDDING_BATCH, buildClient, createAiRuntime } from '../server/ai/providers';
 import { AutoTagSchema, ClusterListSchema } from '../server/ai/schemas';
 
 // These tests build the real provider clients and capture the HTTP request
@@ -39,6 +39,22 @@ describe('requests built by the real provider clients', () => {
     await ai.embedder!.embed('hello').catch(() => undefined);
     expect(requests[0].url).toContain('gemini-embedding-001');
     expect(JSON.stringify(requests[0].body)).toContain('"outputDimensionality":768');
+  });
+
+  it.each([
+    ['Gemini', { GEMINI_API_KEY: 'k' }, ':batchEmbedContents', (body: any) => body.requests.map((item: any) => item.content.parts[0].text)],
+    ['OpenAI', { OMNILINK_AI_PROVIDER: 'openai', OPENAI_API_KEY: 'k' }, '/embeddings', (body: any) => body.input],
+    ['Ollama', { OMNILINK_AI_PROVIDER: 'ollama', OMNILINK_AI_MODEL: 'm', OMNILINK_EMBEDDING_MODEL: 'nomic-embed-text' }, '/embeddings', (body: any) => body.input],
+  ])('%s: a full indexing batch is one request, in order', async (_name, env, path, texts) => {
+    const { ai, requests } = capture(resolveAiConfig(env)!);
+    const batch = Array.from({ length: EMBEDDING_BATCH.links }, (_, i) => `${i} `.padEnd(EMBEDDING_BATCH.characters / EMBEDDING_BATCH.links, 'é'));
+    await ai.embedder!.embedMany(batch).catch(() => undefined);
+    expect(requests).toHaveLength(1);
+    expect(requests[0].url).toContain(path);
+    expect(texts(requests[0].body)).toEqual(batch);
+    if (path === ':batchEmbedContents') {
+      expect(requests[0].body.requests.every((item: any) => item.outputDimensionality === 768)).toBe(true);
+    }
   });
 
   it('OpenAI: strict JSON schema with every field required', async () => {
