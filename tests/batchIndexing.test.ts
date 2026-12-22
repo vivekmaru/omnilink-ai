@@ -4,7 +4,7 @@ import path from 'node:path';
 import { APICallError } from 'ai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EMBEDDING_BATCH } from '../server/ai/providers';
-import { createServiceAiPermit, runWithAiUsagePermit } from '../server/aiUsage';
+import { AiQuotaExceededError, createServiceAiPermit, runWithAiUsagePermit } from '../server/aiUsage';
 import { LOCAL_WORKSPACE_ID, OmniLinkDB } from '../server/db';
 import { HybridSearchEngine } from '../server/hybridSearch';
 import type { LinkItem } from '../src/types';
@@ -154,16 +154,61 @@ describe('batched indexing', () => {
     expect(seen.slice(1).every((text) => text.includes('edited'))).toBe(true);
   });
 
-  it('drops a single result when its link was edited during the call', async () => {
+  it('indexes the new text when a bulk change lands while an edit is being indexed', async () => {
     add(1);
-    const link = db.getLinkById('l0')!;
-    const embed = async () => {
-      db.updateLink('l0', { notes: 'edited' });
-      db.storeEmbedding('l0', [99], 'm', 'new text');
-      return [1];
+    db.storeEmbedding('l0', [99], 'm', 'before the edit');
+    const edited = db.updateLink('l0', { notes: 'edited' })!;
+    const texts: string[] = [];
+    const embed = async (text: string) => {
+      if (texts.push(text) === 1) db.updateLink('l0', { tags: ['bulk'] });
+      return [texts.length];
     };
-    expect(await engine.indexLink(link, fakeEmbedder('m', embed))).toBe(false);
-    expect([...db.getEmbedding('l0')!.vector]).toEqual([99]);
+    expect(await engine.indexLink(edited, fakeEmbedder('m', embed))).toBe(true);
+    expect(texts).toEqual([expect.not.stringContaining('bulk'), expect.stringContaining('bulk')]);
+    expect([...db.getEmbedding('l0')!.vector]).toEqual([2]);
+  });
+
+  it('stops retrying a link that keeps changing or is deleted', async () => {
+    add(2);
+    const keepsChanging = vi.fn(async () => { db.updateLink('l0', { notes: `edit ${keepsChanging.mock.calls.length}` }); return [1]; });
+    expect(await engine.indexLink(db.getLinkById('l0')!, fakeEmbedder('m', keepsChanging))).toBe(false);
+    expect(keepsChanging).toHaveBeenCalledTimes(3);
+    const deleted = vi.fn(async () => { db.deleteLink('l1'); return [1]; });
+    expect(await engine.indexLink(db.getLinkById('l1')!, fakeEmbedder('m', deleted))).toBe(false);
+    expect(deleted).toHaveBeenCalledTimes(1);
+  });
+
+  it('remembers a smaller batch size until a run finishes without a timeout', async () => {
+    add(60);
+    const sizes: number[] = [];
+    let slow = true;
+    const embedMany = async (texts: string[]) => {
+      sizes.push(texts.length);
+      if (slow && texts.length > 13) throw timeout();
+      return texts.map(vectorFor);
+    };
+    const busy = fakeEmbedder('m', async () => { throw timeout(); }, embedMany);
+    for (let run = 0; run < 3; run++) await engine.runBackgroundIndexing(busy);
+    expect(sizes).toEqual([50, 25, 13, 13, 13, 13, 8]);
+    expect(left()).toEqual([]);
+    slow = false;
+    for (let i = 0; i < 60; i++) db.deleteLink(`l${i}`);
+    add(60);
+    sizes.length = 0;
+    await engine.runBackgroundIndexing(busy);
+    expect(sizes).toEqual([50, 10]);
+  });
+
+  it('keeps the rest of a batch when one result cannot be saved', async () => {
+    add(3);
+    const store = db.storeEmbedding.bind(db);
+    let failures = 1;
+    vi.spyOn(db, 'storeEmbedding').mockImplementation((...args) => {
+      if (args[0] === 'l1' && failures-- > 0) throw new Error('database is locked');
+      store(...args);
+    });
+    expect(await engine.runBackgroundIndexing(fakeEmbedder('m', async (text) => vectorFor(text)))).toMatchObject({ indexed: 3 });
+    expect(left()).toEqual([]);
   });
 
   it('discards a batch when the model changes while it runs', async () => {
@@ -171,6 +216,15 @@ describe('batched indexing', () => {
     const embedMany = vi.fn(async (texts: string[]) => { active = 'other'; return texts.map(vectorFor); });
     expect(await engine.runBackgroundIndexing(fakeEmbedder('m', vi.fn(), embedMany))).toMatchObject({ indexed: 0 });
     expect(embedMany).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets requests through while hashing long links locally', async () => {
+    active = 'term-hash-v1';
+    add(12, 'long words '.repeat(EMBEDDING_BATCH.characters / 22));
+    let indexedWhenTimerRan = -1;
+    setTimeout(() => { indexedWhenTimerRan = 12 - db.getUnindexedLinkIds(LOCAL_WORKSPACE_ID, active).length; }, 0);
+    expect(await engine.runBackgroundIndexing(null)).toEqual({ indexed: 12, total: 12 });
+    expect(indexedWhenTimerRan).toBe(5);
   });
 
   it('charges each batch once, for all of its text', async () => {
@@ -200,5 +254,19 @@ describe('batched indexing', () => {
     await runWithAiUsagePermit(permit, () => engine.runBackgroundIndexing(
       fakeEmbedder('m', async (text) => vectorFor(text), embedMany as () => Promise<number[][]>), 'w'));
     expect(db.getAiUsage('w').map((row) => row.status).filter((status) => status !== 'released').sort()).toEqual(['completed', 'completed', 'completed', expected].sort());
+  });
+
+  it('uses what is left of the quota one link at a time when a batch does not fit', async () => {
+    db.ensureWorkspace('w');
+    add(10, '', 'w');
+    const context = { actor: { id: 's', kind: 'service' }, workspace: { id: 'w', role: 'owner' }, authMethod: 'service-token', mode: 'multi-user' } as const;
+    const perLink = Math.ceil(HybridSearchEngine.formatLinkForEmbedding(db.getLinkById('l0', 'w')!).length / 4);
+    const permit = createServiceAiPermit(context, db, 'embedding-indexing', 'test', perLink * 4, 1);
+    const embedMany = vi.fn();
+    await expect(runWithAiUsagePermit(permit, () => engine.runBackgroundIndexing(
+      fakeEmbedder('m', async (text) => vectorFor(text), embedMany), 'w'))).rejects.toThrow(AiQuotaExceededError);
+    expect(embedMany).not.toHaveBeenCalled();
+    expect(db.getUnindexedLinkIds('w', 'm')).toHaveLength(6);
+    expect(engine.indexing).toBe(false);
   });
 });

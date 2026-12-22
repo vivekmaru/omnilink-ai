@@ -123,10 +123,10 @@ SELECT link_id, model, dimensions, updated_at FROM embeddings;
 | --- | --- |
 | Search query embedded with model A | Only vectors stored with model A are scored. Full-text search still covers every bookmark. |
 | Provider call fails during search | The query falls back to `term-hash-v1` and is scored only against `term-hash-v1` rows. With a neural index, that means results come from full-text search alone. |
-| Provider call fails while indexing | Nothing is stored. The bookmarks stay unindexed and the next background run retries them. A run stops after 3 bookmarks in a row fail. |
-| Background indexing | Up to 50 bookmarks or 40,000 characters go in one provider call. If a call fails, its bookmarks are retried one at a time, so one bad bookmark does not hold up its batch. After a timeout, later batches in that run are half the size. |
-| The AI quota has less left than a batch needs | Indexing stops, even if a few more bookmarks would have fit. It continues when the quota resets. |
-| A bookmark is edited while its batch is running | The result for the old text is dropped. The bookmark keeps the vector its edit made, or is indexed again at the end of the run if it has none. |
+| Provider call fails while indexing | Nothing is stored. A bookmark without a vector is retried by the next background run. An edited bookmark that already had one keeps its old vector until its next edit. A run stops after 3 bookmarks in a row fail. |
+| Background indexing | Up to 50 bookmarks or 40,000 characters go in one provider call. If a call fails, its bookmarks are retried one at a time, so one bad bookmark does not hold up its batch. After a timeout, batches are half the size until a run finishes without one. |
+| The AI quota has less left than a batch needs | Its bookmarks are tried one at a time until one does not fit, then indexing stops. Run it again after the quota resets. |
+| A bookmark changes while it is being indexed | The result for the old text is dropped, and the new text is indexed. If the run stops early, the next run does it. |
 | Active model changes to a neural model (a key is added or the model changes) | Rows from the old model count as unindexed. Background indexing and `POST /api/ai/embeddings/reindex` re-embed them and replace the old rows. |
 | The key is removed | Existing neural vectors are kept, so restoring the key needs no re-index. Search without a key cannot use them and relies on full-text matches. Only bookmarks with no vector get `term-hash-v1` vectors. A bookmark edited while the key is missing is re-embedded with `term-hash-v1`, then upgraded when the key returns. |
 

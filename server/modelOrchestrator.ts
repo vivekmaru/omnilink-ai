@@ -100,6 +100,7 @@ const UNSEEN_REPLY_CHARACTERS: Record<AiRole, number> = { fast: 2_000, standard:
  * | -------------------------------------- | ------- | ------------------------ |
  * | Reply in the wrong format              | yes     | its actual length        |
  * | Timeout or abort while waiting         | likely  | role estimate            |
+ * | Empty or unreadable reply              | likely  | role estimate            |
  * | Provider status (4xx, 429, 5xx)        | no      | none                     |
  * | Connection failure (no status)         | no      | none                     |
  */

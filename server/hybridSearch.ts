@@ -47,6 +47,11 @@ interface IndexItem {
   text: string;
 }
 
+interface BatchLimit {
+  links: number;
+  characters: number;
+}
+
 function isVector(value: number[] | undefined): boolean {
   return Array.isArray(value) && value.length > 0;
 }
@@ -56,7 +61,10 @@ export class HybridSearchEngine {
   private isIndexing: boolean = false;
   private currentRun: Promise<void> = Promise.resolve();
   private resolveActiveModel: () => string;
+  /** Shrinks after a timeout. Kept between runs, so a slow provider is not asked for a full batch each time. */
+  private batchLimit: BatchLimit = { ...EMBEDDING_BATCH };
   static readonly MAX_CONSECUTIVE_INDEX_FAILURES = 3;
+  private static readonly MAX_EDIT_RETRIES = 2;
 
   constructor(
     db: OmniLinkDB = omniDb,
@@ -186,7 +194,15 @@ export class HybridSearchEngine {
   // than the active one is discarded: search would never compare against it,
   // and leaving the row missing lets the next background run retry.
   async indexLink(link: LinkItem, embedder: AiEmbedder | null, workspaceId: string = LOCAL_WORKSPACE_ID): Promise<boolean> {
-    return (await this.embedAndStore(link, embedder, workspaceId)) === 'stored';
+    let result = await this.embedAndStore(link, embedder, workspaceId);
+    // The link changed during the call. Bulk changes do not index links, and
+    // an older vector would count as indexed, so embed the new text here.
+    for (let retry = 0; result === 'outdated' && retry < HybridSearchEngine.MAX_EDIT_RETRIES; retry++) {
+      const current = this.db.getLinkById(link.id, workspaceId);
+      if (!current) return false;
+      result = await this.embedAndStore(current, embedder, workspaceId);
+    }
+    return result === 'stored';
   }
 
   private async embedAndStore(link: LinkItem, embedder: AiEmbedder | null, workspaceId: string): Promise<'stored' | 'outdated' | 'failed'> {
@@ -205,7 +221,7 @@ export class HybridSearchEngine {
   /** Store a vector unless its link was edited or deleted while the vector was being made. */
   private storeIfCurrent({ link, text }: IndexItem, vector: number[], model: string, workspaceId: string): boolean {
     const current = this.db.getLinkById(link.id, workspaceId);
-    if (!current || HybridSearchEngine.formatLinkForEmbedding(current) !== text) return false;
+    if (!current || current.url !== link.url || HybridSearchEngine.formatLinkForEmbedding(current) !== text) return false;
     this.db.storeEmbedding(link.id, vector, model, text, workspaceId, link.url);
     return true;
   }
@@ -214,7 +230,7 @@ export class HybridSearchEngine {
    * Links with their text, read as they are needed and grouped to fit one
    * provider call. `limit` is read for each link, so it can shrink mid-run.
    */
-  private *batches(ids: string[], workspaceId: string, limit: { links: number; characters: number }): Generator<IndexItem[]> {
+  private *batches(ids: string[], workspaceId: string, limit: BatchLimit): Generator<IndexItem[]> {
     let batch: IndexItem[] = [];
     let characters = 0;
     for (const id of ids) {
@@ -235,18 +251,33 @@ export class HybridSearchEngine {
   /** Index one batch with a single provider call. Gives the links it did not store, or why the call failed. */
   private async indexBatch(batch: IndexItem[], embedder: AiEmbedder, workspaceId: string): Promise<IndexItem[] | 'failed' | 'timed out'> {
     const texts = batch.map(({ text }) => text);
-    const { value: vectors, error } = await this.metered(
-      embedder,
-      texts.reduce((sum, text) => sum + text.length, 0),
-      () => embedder.embedMany(texts),
-      (reply) => reply.length === texts.length && reply.every(isVector),
-    );
+    let vectors: number[][] | undefined;
+    let error: unknown;
+    try {
+      ({ value: vectors, error } = await this.metered(
+        embedder,
+        texts.reduce((sum, text) => sum + text.length, 0),
+        () => embedder.embedMany(texts),
+        (reply) => reply.length === texts.length && reply.every(isVector),
+      ));
+    } catch (err) {
+      // The quota has no room for the whole batch, but may fit some of its links.
+      if (err instanceof AiQuotaExceededError) return 'failed';
+      throw err;
+    }
     if (!vectors) {
       console.warn(`[HybridSearch] Embedding ${batch.length} bookmarks in one call failed, trying them one by one: ${error ? describeProviderError(error) : 'incomplete reply'}`);
       return isTimeout(error) ? 'timed out' : 'failed';
     }
     if (embedder.profile !== this.activeEmbeddingModel()) return batch;
-    return batch.filter((item, index) => !this.storeIfCurrent(item, vectors[index], embedder.profile, workspaceId));
+    return batch.filter((item, index) => {
+      try {
+        return !this.storeIfCurrent(item, vectors[index], embedder.profile, workspaceId);
+      } catch (err) {
+        console.warn(`[HybridSearch] Failed to index link ${item.link.id}:`, err);
+        return true;
+      }
+    });
   }
 
   get indexing(): boolean {
@@ -272,15 +303,16 @@ export class HybridSearchEngine {
     let count = 0;
     let consecutiveFailures = 0;
     let gaveUp = false;
+    let timedOut = false;
     try {
       const activeModel = this.activeEmbeddingModel();
       const unindexedIds = this.db.getUnindexedLinkIds(workspaceId, activeModel);
       console.log(`[HybridSearch] Found ${unindexedIds.length} bookmarks without ${activeModel} embeddings. Starting background indexing...`);
       // Stop paying for vectors the library no longer wants.
       const outdated = () => this.activeEmbeddingModel() !== activeModel;
-      const limit: { links: number; characters: number } = { ...EMBEDDING_BATCH };
-
+      const limit = this.batchLimit;
       const changed = new Set<string>();
+      let triedAlone = 0;
 
       const indexAll = async (ids: string[]): Promise<void> => {
         for (const batch of this.batches(ids, workspaceId, limit)) {
@@ -295,13 +327,14 @@ export class HybridSearchEngine {
             }
             // Too much for this provider in one call, so ask for less from here on.
             if (result === 'timed out') {
+              timedOut = true;
               limit.links = Math.ceil(limit.links / 2);
               limit.characters = Math.ceil(limit.characters / 2);
             }
           }
           // One text can make a provider refuse the whole batch, so a failed
           // batch never holds up its links: each gets its own call.
-          for (const [index, { link: { id } }] of batch.entries()) {
+          for (const { link: { id } } of batch) {
             if (outdated()) return;
             const link = this.db.getLinkById(id, workspaceId);
             if (!link) continue;
@@ -317,8 +350,9 @@ export class HybridSearchEngine {
               gaveUp = true;
               return;
             }
-            // Let requests through while hashing locally
-            if ((index + 1) % 5 === 0) await new Promise((r) => setTimeout(r, 100));
+            // Let requests through while hashing locally. Counted across the
+            // run, because a batch of long links can hold fewer than five.
+            if (++triedAlone % 5 === 0) await new Promise((r) => setTimeout(r, 100));
           }
         }
       };
@@ -329,6 +363,7 @@ export class HybridSearchEngine {
       if (!gaveUp && changed.size > 0) {
         await indexAll(this.db.getUnindexedLinkIds(workspaceId, activeModel).filter((id) => changed.has(id)));
       }
+      if (!gaveUp && !timedOut) this.batchLimit = { ...EMBEDDING_BATCH };
       console.log(`[HybridSearch] Background indexing finished. Indexed ${count} of ${unindexedIds.length} bookmarks.`);
     } catch (err) {
       if (err instanceof AiQuotaExceededError) throw err;
