@@ -53,7 +53,7 @@ The default Compose profile is published only at `http://127.0.0.1:3000`; SQLite
 ### 5. Reverse Proxy with Caddy (Automatic HTTPS)
 
 > [!CAUTION]
-> **Turn on sign-in before you make OmniLink reachable from the internet.** The default local mode has no login, so anyone with the address could read, change and delete your library and use your AI credit. Set up [built-in password login](PHASE_1B_AUTHENTICATION.md#built-in-password-login) first, with `OMNILINK_APP_ORIGIN` set to your public `https://` address, and check that a private browser window shows the sign-in page.
+> **Turn on sign-in before you make OmniLink reachable from the internet.** The default local mode has no login, so anyone with the address could read, change and delete your library and use your AI credit. Set up [built-in password login](PHASE_1B_AUTHENTICATION.md#built-in-password-login) first, with `OMNILINK_APP_ORIGIN` set to your public `https://` address, and [create the owner account](PHASE_1B_AUTHENTICATION.md#create-the-owner-account-before-going-public). The first person to sign up owns the server.
 
 If deploying on a VPS with a custom domain (`omnilink.yourdomain.com`), use Caddy for automatic SSL:
 
@@ -88,7 +88,7 @@ fly volumes create omnilink_data --size 3
 ```
 
 ### 4. Configure `fly.toml`
-Update your `fly.toml` to attach the volume to `/app/data`:
+Update your `fly.toml` to attach the volume to `/app/data`. Remove any `[http_service]` section for now:
 
 ```toml
 app = "omnilink-ai"
@@ -110,20 +110,6 @@ primary_region = "ord"
 [mounts]
   source = "omnilink_data"
   destination = "/app/data"
-
-[http_service]
-  internal_port = 3000
-  force_https = true
-  auto_stop_machines = false
-  auto_start_machines = true
-  min_machines_running = 1
-
-[[http_service.checks]]
-  grace_period = "10s"
-  interval = "30s"
-  method = "GET"
-  timeout = "5s"
-  path = "/health"
 ```
 
 ### 5. Set Secrets & Deploy
@@ -134,7 +120,37 @@ fly secrets set GEMINI_API_KEY="your-key"
 fly deploy
 ```
 
-Open the app straight away and create the owner account. Sign-up closes after the first account.
+The app is not public yet, because `fly.toml` has no `[http_service]` section.
+
+### 6. Create Your Account, Then Go Public
+The first person to sign up owns the server, so create your account before anyone else can reach it:
+
+1. Open a shell in the running app:
+
+   ```bash
+   fly ssh console -C bash
+   ```
+
+2. Follow steps 3 and 4 of [Create the owner account](PHASE_1B_AUTHENTICATION.md#create-the-owner-account-before-going-public), with your `fly.dev` address after `Origin:`.
+3. Add this to the end of `fly.toml` and run `fly deploy` again:
+
+   ```toml
+   [http_service]
+     internal_port = 3000
+     force_https = true
+     auto_stop_machines = false
+     auto_start_machines = true
+     min_machines_running = 1
+
+   [[http_service.checks]]
+     grace_period = "10s"
+     interval = "30s"
+     method = "GET"
+     timeout = "5s"
+     path = "/health"
+   ```
+
+4. Run `fly ips list`. If it shows no addresses, add them with `fly ips allocate-v6` and `fly ips allocate-v4 --shared`.
 
 ---
 
@@ -143,7 +159,7 @@ Open the app straight away and create the owner account. Sign-up closes after th
 Run OmniLink on your Mac, HomeLab or mini-PC and reach it from your phone through a Cloudflare Tunnel, without opening firewall ports.
 
 > [!CAUTION]
-> **Turn on sign-in before you make OmniLink reachable from the internet.** The default local mode has no login, so anyone with the address could read, change and delete your library and use your AI credit. Set up [built-in password login](PHASE_1B_AUTHENTICATION.md#built-in-password-login) first, with `OMNILINK_APP_ORIGIN` set to your public `https://` address, and check that a private browser window shows the sign-in page.
+> **Turn on sign-in before you make OmniLink reachable from the internet.** The default local mode has no login, so anyone with the address could read, change and delete your library and use your AI credit. Set up [built-in password login](PHASE_1B_AUTHENTICATION.md#built-in-password-login) first, with `OMNILINK_APP_ORIGIN` set to your public `https://` address, and [create the owner account](PHASE_1B_AUTHENTICATION.md#create-the-owner-account-before-going-public). The first person to sign up owns the server.
 
 ### 1. Install Cloudflared
 ```bash

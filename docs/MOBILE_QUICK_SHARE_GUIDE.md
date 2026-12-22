@@ -40,6 +40,7 @@ For instant 1-tap capture without opening the browser interface:
    - **Headers**: `Content-Type: application/json`
    - **Request Body**: `JSON`
      - Add field `url` (Type: `Text`) &rarr; value: **Shortcut Input**
+   - **If your server has sign-in**, use its `https://` address and add a second header: `Authorization` with the value `Bearer <your token>`. Create the token in **Settings > Service tokens** with the `repository:write` and `ai:execute` permissions. Anyone with the token can add links to your library, so do not share the shortcut with it. Without sign-in, no token is needed.
 
 3. **Step 3 — Confirmation Notification**:
    - Add action **Show Notification**.

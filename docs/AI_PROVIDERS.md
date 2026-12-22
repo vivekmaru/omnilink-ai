@@ -8,7 +8,7 @@ OmniLink works without AI. Connect a provider to get better tags, link summaries
 | --- | --- | --- | --- |
 | [Google Gemini](#google-gemini) | API key; has a free tier | One key for everything, including search by meaning | Yes, December 2026 |
 | [Anthropic Claude](#anthropic-claude) | API key | Fast, low-cost answers. Needs a second provider for search by meaning | Yes, December 2026 |
-| [OpenAI](#openai) | API key | One key for everything, including search by meaning | Not yet |
+| [OpenAI](#openai) | API key | One key for everything, including search by meaning | Yes, December 2026 |
 | [OpenRouter](#openrouter) | API key | Many models through one account | Not yet |
 | [Ollama](#ollama) | A computer that can run the models | Keeping everything on your own hardware | Not yet |
 

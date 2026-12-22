@@ -191,7 +191,7 @@ If you do not want to use GitHub Container Registry and want to build directly o
 ## Remote Access & Reverse Proxy (HTTPS)
 
 > [!CAUTION]
-> **Turn on sign-in before you make OmniLink reachable from the internet.** The default local mode has no login, so anyone with the address could read, change and delete your library and use your AI credit. Set up [built-in password login](PHASE_1B_AUTHENTICATION.md#built-in-password-login) first, with `OMNILINK_APP_ORIGIN` set to your public `https://` address, and check that a private browser window shows the sign-in page.
+> **Turn on sign-in before you make OmniLink reachable from the internet.** The default local mode has no login, so anyone with the address could read, change and delete your library and use your AI credit. Set up [built-in password login](PHASE_1B_AUTHENTICATION.md#built-in-password-login) first, with `OMNILINK_APP_ORIGIN` set to your public `https://` address, and [create the owner account](PHASE_1B_AUTHENTICATION.md#create-the-owner-account-before-going-public). The first person to sign up owns the server.
 
 To use the **Chrome Extension** and **mobile sharing**, and access OmniLink from outside your home network:
 

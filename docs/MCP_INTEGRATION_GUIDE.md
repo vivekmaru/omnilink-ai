@@ -19,12 +19,8 @@ Add the `omnilink` server definition to `mcpServers`:
 {
   "mcpServers": {
     "omnilink": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "tsx",
-        "/absolute/path/to/omnilink-ai/server/mcpServer.ts"
-      ],
+      "command": "npm",
+      "args": ["--prefix", "/absolute/path/to/omnilink-ai", "run", "--silent", "mcp"],
       "env": {
         "GEMINI_API_KEY": "YOUR_GEMINI_API_KEY",
         "OMNILINK_MODE": "multi-user",
@@ -38,7 +34,7 @@ Add the `omnilink` server definition to `mcpServers`:
 
 > **Note**: Replace the path and placeholders with values from your installation. Local mode needs neither a service token nor a quota. A multi-user MCP process also inherits the complete Phase 1B OIDC/application-origin environment contract; the shortened JSON above shows only the MCP-specific additions. Its revocable token needs `repository:read` for retrieval, `repository:write` for saves, and `ai:execute` for synthesis or embedding queries. The raw token is shown only when created and must be supplied through `OMNILINK_SERVICE_TOKEN`, never a command-line URL.
 
-**AI:** the MCP server uses the provider and models chosen in OmniLink's settings, but reads API keys from its own environment. It picks up the `.env` file only when started from the OmniLink folder, so either start it with `npm --prefix`, as in the [README](../README.md), or add the key to `env` as above. The library is also found relative to that folder. See [Choosing an AI provider](AI_PROVIDERS.md).
+**AI:** the MCP server uses the provider and models chosen in OmniLink's settings, but reads API keys from its own environment. It finds both the `.env` file and your library in the folder it runs in, so always start it with `npm --prefix`, as above. Started from anywhere else, it opens a different, empty library. A key in `env` is only needed if it is not in `.env`. See [Choosing an AI provider](AI_PROVIDERS.md).
 
 **Docker:** the image contains only the web app. To use MCP with it, run the server from a clone of the repository whose `data` folder is the one your container uses.
 
@@ -53,7 +49,7 @@ Restart Claude Desktop. You will see a hammer icon (`🛠️`) indicating that O
 3. Click **Add New MCP Server**:
    - **Name**: `omnilink`
    - **Type**: `command`
-   - **Command**: `npx -y tsx /absolute/path/to/OmniLink/server/mcpServer.ts`
+   - **Command**: `npm --prefix /absolute/path/to/omnilink-ai run --silent mcp`
 4. Cursor Composer and Chat can now directly query your OmniLink bookmarks while writing code!
 
 ---
