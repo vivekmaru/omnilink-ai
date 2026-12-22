@@ -9,7 +9,7 @@ import {
   PlatformType,
 } from '../src/types';
 import { AiQuotaExceededError, beginAiProviderAttempt, recordAiProviderAttempt } from './aiUsage';
-import { isLegacyModel, roleForPreferredModel, type AiConfig, type AiRole, type ModelRef, type PreferredModel } from './ai/config';
+import { RETIRED_GEMINI_MODEL, isLegacyModel, roleForPreferredModel, type AiConfig, type AiRole, type ModelRef, type PreferredModel } from './ai/config';
 import { UnusableOutputError, describeProviderError, wasProbablyBilled, type AiRuntime, type ReasoningLevel } from './ai/providers';
 
 const THINKING_TO_REASONING: Partial<Record<ModelThinkingLevel, ReasoningLevel>> = {
@@ -48,6 +48,36 @@ export function isTransientProviderError(err: unknown): boolean {
   return err.statusCode === 429 || err.statusCode === 503 || err.statusCode === 529;
 }
 
+/** USD per 1M tokens, from https://ai.google.dev/gemini-api/docs/pricing on 2026-12-22. */
+function geminiPrice(model: string, now: Date): { input: number; output: number } | null {
+  switch (model) {
+    case 'gemini-helium':
+      return { input: 1.5, output: 7.5 };
+    case 'gemini-3.8-flash':
+      // Introductory price until the end of 2026.
+      return now < new Date('2027-01-01T00:00:00Z') ? { input: 0.75, output: 3.75 } : { input: 1.5, output: 7.5 };
+    case 'gemini-3.5-flash-lite':
+      return { input: 0.3, output: 2.5 };
+    case 'gemini-3.1-flash-lite':
+      return { input: 0.25, output: 1.5 };
+    case 'gemini-3.1-pro-preview':
+      return { input: 2, output: 12 };
+    default:
+      return null;
+  }
+}
+
+/**
+ * Rough cost of one call from its text length, about 4 characters per token.
+ * Thinking tokens are billed as output but not visible here, so calls with
+ * high thinking cost more than this. Models without a listed price return 0.
+ */
+export function estimateCostUsd(model: string, inputChars: number, outputChars: number, now = new Date()): number {
+  const price = geminiPrice(model, now);
+  if (!price) return 0;
+  return (Math.ceil(inputChars / 4) * price.input + Math.ceil(outputChars / 4) * price.output) / 1_000_000;
+}
+
 /**
  * Reply size charged when a call may have been billed but no reply arrived.
  * Conservative estimates, in characters (about 4 per token).
@@ -84,6 +114,19 @@ export const ROLE_TIMEOUT_MS: Record<AiRole, number> = { fast: 30_000, standard:
  */
 export const ORCHESTRATION_DEADLINE_MS = 90_000;
 const MIN_ATTEMPT_MS = 5_000;
+
+/**
+ * Shorter limits for models whose response time varies widely. They apply
+ * only while another model is left to try, so the user gets a quick fallback
+ * answer instead of a long wait.
+ */
+const MODEL_TIMEOUT_MS: Readonly<Record<string, number>> = { 'gemini-helium': 30_000 };
+
+/** The time limit for one attempt, before the overall budget is applied. */
+export function attemptTimeoutMs(model: string, role: AiRole, hasFallback: boolean): number {
+  const limit = ROLE_TIMEOUT_MS[role];
+  return hasFallback ? Math.min(limit, MODEL_TIMEOUT_MS[model] ?? limit) : limit;
+}
 
 // =========================================================================
 // OmniLink multi-tier model routing across AI providers
@@ -134,21 +177,19 @@ export class ModelOrchestrator {
   private static plan(options: RouteRequestOptions, config: AiConfig | null): { decision: ModelRouteDecision; chain: ModelRef[] } {
     const { preferredModel, role: forcedRole, ...rest } = options;
     const scored = this.classify(rest);
-    // A legacy Gemini ID means "this Gemini model". On other providers it is
-    // ignored, so the task picks its role (the Ask modal always sends one).
+    // A legacy Gemini ID means "this exact Gemini model" on Google installs.
+    // On other providers, or once retired, the task picks its role instead.
     const requestedRole = roleForPreferredModel(preferredModel);
-    const preferredRole = isLegacyModel(preferredModel) && requestedRole && config?.roles[requestedRole][0]?.provider !== 'google'
-      ? undefined
-      : requestedRole;
+    const pinnedModel = isLegacyModel(preferredModel) && preferredModel !== RETIRED_GEMINI_MODEL
+      && requestedRole && config?.roles[requestedRole][0]?.provider === 'google' ? preferredModel : undefined;
+    const preferredRole = pinnedModel ? requestedRole : undefined;
     const role: AiRole = forcedRole
       ?? preferredRole
       ?? (options.taskType === 'deep_reasoning' ? 'reasoning' : scored.complexityTier === 'Low (Lite)' ? 'fast' : 'standard');
 
     let chain: ModelRef[] = config?.roles[role] ?? [];
-    // Google installs keep honouring the exact Gemini model the UI asked for.
-    if (config && isLegacyModel(preferredModel) && config.roles[role][0]?.provider === 'google') {
-      const exact = { provider: 'google' as const, model: preferredModel };
-      chain = [exact, ...chain.filter((ref) => ref.model !== preferredModel)];
+    if (pinnedModel && config?.roles[role][0]?.provider === 'google') {
+      chain = [{ provider: 'google', model: pinnedModel }, ...chain.filter((ref) => ref.model !== pinnedModel)];
     }
 
     const decision: ModelRouteDecision = {
@@ -313,8 +354,8 @@ export class ModelOrchestrator {
 
     // Thinking applies to the primary model only, as before provider support.
     const reasoning = decision.thinkingLevel ? THINKING_TO_REASONING[decision.thinkingLevel] : undefined;
-    // Time limit and unseen-reply charge follow the thinking level. The Ask
-    // window pins a standard-role model but still runs it with high thinking.
+    // Time limit and unseen-reply charge follow the thinking level. A pinned
+    // model can put Ask on the standard role while it still thinks at high.
     const limitRole: AiRole = decision.thinkingLevel === 'HIGH' ? 'reasoning' : decision.role;
     let lastError: string | null = null;
     let fallbackHops = 0;
@@ -345,7 +386,7 @@ export class ModelOrchestrator {
             system: systemInstruction,
             schema,
             reasoning: i === 0 ? reasoning : undefined,
-            timeoutMs: Math.min(ROLE_TIMEOUT_MS[limitRole], remainingMs),
+            timeoutMs: Math.min(attemptTimeoutMs(currentModel, limitRole, i < chain.length - 1), remainingMs),
           });
           const rawText = result.text || null;
           providerCompleted = true;
@@ -359,7 +400,7 @@ export class ModelOrchestrator {
           });
 
           const latencyMs = Date.now() - startTime;
-          const estimatedCost = ModelOrchestrator.calculateCost(currentModel, prompt.length, rawText?.length || 0);
+          const estimatedCost = estimateCostUsd(currentModel, prompt.length, rawText?.length || 0);
 
           this.recordTelemetry({
             id: telemetryId,
@@ -448,30 +489,6 @@ export class ModelOrchestrator {
       latencyMs: totalLatency,
       error: lastError || 'Orchestration execution failed across all tiers.',
     };
-  }
-
-  /**
-   * Approximate cost in USD from the Gemini price table. Other models show no
-   * estimate until per-model prices are configurable.
-   */
-  private static calculateCost(model: string, inputChars: number, outputChars: number): number {
-    const inputTokens = Math.ceil(inputChars / 4);
-    const outputTokens = Math.ceil(outputChars / 4);
-
-    switch (model) {
-      case 'gemini-3.1-flash-lite':
-        // Input: $0.075 / 1M tokens, Output: $0.30 / 1M tokens
-        return (inputTokens * 0.075 + outputTokens * 0.30) / 1_000_000;
-      case 'gemini-3.7-flash':
-      case 'gemini-flash-latest':
-        // Input: $0.15 / 1M tokens, Output: $0.60 / 1M tokens
-        return (inputTokens * 0.15 + outputTokens * 0.60) / 1_000_000;
-      case 'gemini-3.1-pro-preview':
-        // Input: $1.25 / 1M tokens, Output: $5.00 / 1M tokens
-        return (inputTokens * 1.25 + outputTokens * 5.00) / 1_000_000;
-      default:
-        return 0;
-    }
   }
 
   /**

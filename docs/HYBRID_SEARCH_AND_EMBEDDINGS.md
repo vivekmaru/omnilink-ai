@@ -48,7 +48,7 @@ flowchart TD
 
 | Component | Category | Neural Network? | External API? | Purpose in OmniLink AI |
 | :--- | :--- | :--- | :--- | :--- |
-| **`gemini-3.7-flash`** | **Generative LLM** | Yes (Transformer) | Yes | Reads web pages, writes TL;DR summaries, extracts key takeaways, and synthesizes answers in *Ask Repository*. |
+| **`gemini-3.5-flash-lite`** and **`gemini-helium`** (Google defaults) | **Generative LLM** | Yes (Transformer) | Yes | Reads web pages, writes TL;DR summaries, extracts key takeaways, and synthesizes answers in *Ask Repository*. |
 | **`gemini-embedding-001`** | **Embedding Model** | Yes (Encoder) | Yes | Converts text into 768-dimensional mathematical coordinates for deep conceptual similarity. |
 | **`term-hash-v1`** | **Deterministic Algorithm** | **No** (Local Math) | **No** (0ms) | Generates local 768-dimensional normalized frequency vectors for installs without an embedding provider. Search compares them only with other `term-hash-v1` vectors. |
 | **`SQLite FTS5`** | **Inverted Index Engine** | **No** (BM25 Index) | **No** (Local SQLite) | Instant exact keyword, phrase, author, domain, and token prefix matching. |

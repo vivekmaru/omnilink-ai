@@ -227,15 +227,14 @@ Ask questions over your entire personal knowledge repository with grounded hybri
   ```json
   {
     "question": "What tools do I have bookmarked for SQLite embeddings?",
-    "category": "Dev & Tech",
-    "preferredModel": "gemini-3.7-flash"
+    "category": "Dev & Tech"
   }
   ```
 - **Response**:
   ```json
   {
     "answer": "Based on your library...",
-    "modelUsed": "gemini-3.7-flash",
+    "modelUsed": "gemini-helium",
     "sources": [
       {
         "id": "link-1",

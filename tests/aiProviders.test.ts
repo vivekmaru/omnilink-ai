@@ -11,7 +11,7 @@ import {
 } from '../server/ai/config';
 import { createAiRuntime, describeProviderError, type ProviderClient } from '../server/ai/providers';
 import { AskAnswerSchema, AutoTagSchema, ClusterListSchema } from '../server/ai/schemas';
-import { ModelOrchestrator, ROLE_TIMEOUT_MS, isTransientProviderError } from '../server/modelOrchestrator';
+import { ModelOrchestrator, ROLE_TIMEOUT_MS, attemptTimeoutMs, estimateCostUsd, isTransientProviderError } from '../server/modelOrchestrator';
 
 function textResult(text: string) {
   return {
@@ -45,11 +45,12 @@ describe('AI configuration', () => {
     expect(resolveAiConfig({ OMNILINK_AI_PROVIDER: 'none', GEMINI_API_KEY: 'k' })).toBeNull();
   });
 
-  it('keeps existing Gemini installs on the same models and embedding label', () => {
+  it('uses current Gemini models and keeps the existing embedding label', () => {
     const config = resolveAiConfig({ GEMINI_API_KEY: 'k' })!;
     expect(config.provider).toBe('google');
-    expect(config.roles.fast.map((ref) => ref.model)).toEqual(['gemini-3.1-flash-lite', 'gemini-3.7-flash', 'gemini-flash-latest']);
-    expect(config.roles.standard.map((ref) => ref.model)).toEqual(['gemini-3.7-flash', 'gemini-flash-latest', 'gemini-3.1-flash-lite']);
+    expect(config.roles.fast.map((ref) => ref.model)).toEqual(['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite']);
+    expect(config.roles.standard.map((ref) => ref.model)).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
+    expect(config.roles.reasoning.map((ref) => ref.model)).toEqual(['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
     expect(config.embedding).toMatchObject({ profile: 'gemini-embedding-001', dimensions: 768 });
     // MCP has always accepted GOOGLE_API_KEY.
     expect(resolveAiConfig({ GOOGLE_API_KEY: 'k' })?.provider).toBe('google');
@@ -177,12 +178,12 @@ describe('orchestrator routing across providers', () => {
   it('honours an exact legacy Gemini model on Google installs', () => {
     const google = resolveAiConfig({ GEMINI_API_KEY: 'k' })!;
     const decision = ModelOrchestrator.routeRequest({ taskType: 'standard_extraction', preferredModel: 'gemini-flash-latest' }, google);
-    expect(decision.fallbackChain).toEqual(['gemini-flash-latest', 'gemini-3.7-flash', 'gemini-3.1-flash-lite']);
+    expect(decision.fallbackChain).toEqual(['gemini-flash-latest', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
   });
 
   it('ignores legacy Gemini models and unknown values on other providers', () => {
     const anthropic = resolveAiConfig({ OMNILINK_AI_PROVIDER: 'anthropic', ANTHROPIC_API_KEY: 'a' })!;
-    // The Ask modal always sends gemini-3.7-flash; Ask must still use the reasoning role.
+    // Older web clients always send gemini-3.7-flash; Ask must still use the reasoning role.
     const legacy = ModelOrchestrator.routeRequest({ taskType: 'deep_reasoning', preferredModel: 'gemini-3.7-flash' }, anthropic);
     expect(legacy).toMatchObject({ role: 'reasoning', selectedModel: 'claude-sonnet-5-5' });
     // Clients cannot pick a role by name.
@@ -270,17 +271,56 @@ describe('orchestrator routing across providers', () => {
     expect(limits[1]).toBeLessThanOrEqual(ROLE_TIMEOUT_MS.fast);
   });
 
-  it('gives Ask from the web app the longer limit even though it pins a standard model', async () => {
+  it('gives Ask the longer limit when a pinned model puts it on the standard role', async () => {
     const google = resolveAiConfig({ GEMINI_API_KEY: 'k' })!;
     const generate = vi.fn(async () => ({ text: '{}', data: {} }));
     const ai = { config: google, generator: { generate }, embedder: null } as any;
 
-    // The request /api/ai/ask builds for the Ask window.
     await ModelOrchestrator.executeStructuredPrompt(
-      ai, { taskType: 'deep_reasoning', preferredModel: 'gemini-3.7-flash', forceThinking: true }, 'q');
+      ai, { taskType: 'deep_reasoning', preferredModel: 'gemini-flash-latest', forceThinking: true }, 'q');
 
     const [request] = generate.mock.calls[0] as any[];
     expect(request).toMatchObject({ reasoning: 'high' });
     expect(request.timeoutMs).toBeGreaterThan(55_000);
+  });
+
+  it('ignores the retired model older web clients send with every Ask', () => {
+    const google = resolveAiConfig({ GEMINI_API_KEY: 'k' })!;
+    const decision = ModelOrchestrator.routeRequest({ taskType: 'deep_reasoning', preferredModel: 'gemini-3.7-flash' }, google);
+    expect(decision).toMatchObject({ role: 'reasoning', selectedModel: 'gemini-helium' });
+    expect(decision.fallbackChain).not.toContain('gemini-3.7-flash');
+  });
+
+  it('estimates cost from current prices', () => {
+    const million = 4_000_000; // characters, about 1M tokens
+    const december = new Date('2026-12-22T00:00:00Z');
+    const january = new Date('2027-01-01T00:00:00Z');
+    expect(estimateCostUsd('gemini-helium', million, million, december)).toBeCloseTo(9);
+    expect(estimateCostUsd('gemini-3.8-flash', million, million, december)).toBeCloseTo(4.5);
+    expect(estimateCostUsd('gemini-3.8-flash', million, million, january)).toBeCloseTo(9);
+    expect(estimateCostUsd('gemini-3.5-flash-lite', million, million, december)).toBeCloseTo(2.8);
+    expect(estimateCostUsd('gemini-3.1-flash-lite', million, million, december)).toBeCloseTo(1.75);
+    expect(estimateCostUsd('llama3.2:3b', million, million, december)).toBe(0);
+  });
+
+  it('gives up on Helium after 30 s and answers Ask from Flash-Lite', async () => {
+    const google = resolveAiConfig({ GEMINI_API_KEY: 'k' })!;
+    const timeout = Object.assign(new Error('timed out'), { name: 'TimeoutError' });
+    const generate = vi.fn()
+      .mockRejectedValueOnce(timeout)
+      .mockResolvedValueOnce({ text: '{}', data: { answer: 'a' } });
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const result = await ModelOrchestrator.executeStructuredPrompt(
+      { config: google, generator: { generate }, embedder: null } as any, { taskType: 'deep_reasoning' }, 'q');
+
+    expect(generate.mock.calls.map(([request]) => request.model.model)).toEqual(['gemini-helium', 'gemini-3.5-flash-lite']);
+    expect(generate.mock.calls[0][0].timeoutMs).toBeLessThanOrEqual(30_000);
+    expect(result).toMatchObject({ executedModel: 'gemini-3.5-flash-lite', fallbackUsed: true });
+  });
+
+  it('keeps the full reasoning limit when there is nothing to fall back to', () => {
+    expect(attemptTimeoutMs('gemini-helium', 'reasoning', false)).toBe(ROLE_TIMEOUT_MS.reasoning);
+    expect(attemptTimeoutMs('claude-sonnet-5-5', 'reasoning', true)).toBe(ROLE_TIMEOUT_MS.reasoning);
   });
 });

@@ -183,7 +183,7 @@ describe('AI quota admission and accounting', () => {
     const db = database();
     const workspaceId = 'workspace-1';
     db.ensureWorkspace(workspaceId);
-    const model = 'gemini-3.7-flash';
+    const model = 'gemini-helium';
     const base = {
       workspaceId, model, operation: 'qa', actorId: 'service-1', source: 'test',
       inputTokens: 12, outputTokens: 3, weightedUnits: 15, createdAt: '2026-12-01T00:00:00.000Z',

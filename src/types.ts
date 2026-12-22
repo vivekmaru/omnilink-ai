@@ -232,12 +232,6 @@ export type ModelTaskType =
   | 'deep_reasoning'
   | 'rss_ingestion';
 
-export type GeminiModelId =
-  | 'gemini-3.1-flash-lite'
-  | 'gemini-3.7-flash'
-  | 'gemini-flash-latest'
-  | 'gemini-3.1-pro-preview';
-
 export type ModelThinkingLevel = 'HIGH' | 'LOW' | 'MINIMAL' | 'NONE';
 
 export type AiRole = 'fast' | 'standard' | 'reasoning';

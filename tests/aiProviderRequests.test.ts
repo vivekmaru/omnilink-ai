@@ -28,7 +28,7 @@ async function send(config: AiConfig, schema: z.ZodType<unknown> = AutoTagSchema
 describe('requests built by the real provider clients', () => {
   it('Gemini: JSON schema response with a thinking level', async () => {
     const { url, body } = await send(resolveAiConfig({ GEMINI_API_KEY: 'k' })!);
-    expect(url).toContain('/models/gemini-3.7-flash:generateContent');
+    expect(url).toContain('/models/gemini-helium:generateContent');
     expect(body.generationConfig.responseMimeType).toBe('application/json');
     expect(JSON.stringify(body.generationConfig)).toContain('tags');
     expect(body.generationConfig.thinkingConfig).toBeDefined();
@@ -63,5 +63,12 @@ describe('requests built by the real provider clients', () => {
     expect(body.response_format).toEqual({ type: 'json_object' });
     expect(body.messages[0].content).toContain('"elements"');
     expect(body.reasoning_effort).toBeUndefined();
+  });
+
+  it('Gemini Helium: medium thinking when the task sets no level', async () => {
+    const config = resolveAiConfig({ GEMINI_API_KEY: 'k' })!;
+    const { ai, requests } = capture(config);
+    await ai.generator.generate({ model: { provider: 'google', model: 'gemini-helium' }, prompt: 'Summarise', schema: AutoTagSchema }).catch(() => undefined);
+    expect(requests[0].body.generationConfig.thinkingConfig.thinkingLevel).toBe('medium');
   });
 });

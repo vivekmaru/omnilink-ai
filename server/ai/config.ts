@@ -52,20 +52,24 @@ export const GEMINI_EMBEDDING_PROFILE = 'gemini-embedding-001';
 const OLLAMA_DEFAULT_BASE_URL = 'http://127.0.0.1:11434/v1';
 const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
 
-// Gemini presets keep the exact model IDs and fallback order used before
-// provider support, so existing installs route identically.
-const GEMINI_LITE = 'gemini-3.1-flash-lite';
-const GEMINI_FLASH = 'gemini-3.7-flash';
-const GEMINI_FLASH_LATEST = 'gemini-flash-latest';
+// Checked against Google's model and deprecation pages on 2026-12-22:
+// https://ai.google.dev/gemini-api/docs/deprecations
+// Live timing the same day: Helium took 4-73 s for tiny requests and
+// gemini-3.8-flash was overloaded, so the Flash-Lite models back everything.
+// Fallbacks name fixed models; an alias such as gemini-flash-latest could
+// resolve to the same overloaded model the chain is falling back from.
+const GEMINI_31_LITE = 'gemini-3.1-flash-lite'; // earliest shutdown 2027-05-07
+const GEMINI_35_LITE = 'gemini-3.5-flash-lite';
+const GEMINI_HELIUM = 'gemini-helium';
 
 type Presets = { roles: Record<AiRole, string[]>; embedding?: { model: string; dimensions?: number } };
 
 const PRESETS: Partial<Record<ProviderId, Presets>> = {
   google: {
     roles: {
-      fast: [GEMINI_LITE, GEMINI_FLASH, GEMINI_FLASH_LATEST],
-      standard: [GEMINI_FLASH, GEMINI_FLASH_LATEST, GEMINI_LITE],
-      reasoning: [GEMINI_FLASH, GEMINI_FLASH_LATEST, GEMINI_LITE],
+      fast: [GEMINI_31_LITE, GEMINI_35_LITE],
+      standard: [GEMINI_35_LITE, GEMINI_31_LITE],
+      reasoning: [GEMINI_HELIUM, GEMINI_35_LITE, GEMINI_31_LITE],
     },
     embedding: { model: 'gemini-embedding-001', dimensions: 768 },
   },
@@ -238,6 +242,12 @@ export const LEGACY_MODEL_ROLES = {
   'gemini-3.1-pro-preview': 'reasoning',
 } as const satisfies Record<string, AiRole>;
 export type PreferredModel = keyof typeof LEGACY_MODEL_ROLES;
+
+/**
+ * Retired by Google, which now redirects it to gemini-3.8-flash. Older web
+ * clients still send it with every Ask, so it selects nothing.
+ */
+export const RETIRED_GEMINI_MODEL = 'gemini-3.7-flash';
 
 export function isLegacyModel(value: unknown): value is keyof typeof LEGACY_MODEL_ROLES {
   return typeof value === 'string' && Object.hasOwn(LEGACY_MODEL_ROLES, value);

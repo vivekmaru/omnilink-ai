@@ -191,6 +191,13 @@ function outputFor<T>(schema: z.ZodType<T>) {
   return Output.object({ schema: schema as z.ZodType<Record<string, unknown>> });
 }
 
+/**
+ * Level to send when the caller gives none. Helium's own default is high,
+ * which is too slow and costly for plain summaries; medium matches the
+ * default of the Flash models it replaced.
+ */
+const DEFAULT_REASONING: Readonly<Record<string, ReasoningLevel>> = { 'gemini-helium': 'medium' };
+
 class SdkGenerator implements AiGenerator {
   private clients = new Map<ProviderId, ProviderClient>();
 
@@ -207,6 +214,7 @@ class SdkGenerator implements AiGenerator {
 
   async generate<T>({ model, prompt, system, schema, reasoning, timeoutMs }: GenerateRequest<T>): Promise<GenerateResult<T>> {
     const compatible = OPENAI_COMPATIBLE.has(model.provider);
+    const level = reasoning ?? (model.provider === 'google' ? DEFAULT_REASONING[model.model] : undefined);
     let instructions = system;
     if (schema && compatible) {
       // JSON mode only guarantees JSON, not this shape, so describe the shape.
@@ -223,7 +231,7 @@ class SdkGenerator implements AiGenerator {
         ...(instructions ? { system: instructions } : {}),
         ...(schema ? { output: outputFor(schema) } : {}),
         // Compatible servers vary in reasoning support; send nothing rather than risk a 400.
-        ...(reasoning && !compatible ? { reasoning } : {}),
+        ...(level && !compatible ? { reasoning: level } : {}),
         maxRetries: 0,
         timeout: timeoutMs ?? PROVIDER_TIMEOUT_MS,
       });

@@ -5,14 +5,15 @@
  *
  *   npm run check:ai
  *
- * It prints only pass/fail, the model used and a short error. It never prints
+ * It follows each role's fallback models as the app does. It prints only the
+ * result, model, time and a short error. It never prints
  * keys, prompts or replies. Each call is billed by the provider as usual.
  */
 import 'dotenv/config';
 import { z } from 'zod';
 import { AiConfigError, resolveAiConfig } from '../server/ai/config';
 import { createAiRuntime, describeProviderError, type GenerateRequest } from '../server/ai/providers';
-import { ROLE_TIMEOUT_MS, isTransientProviderError } from '../server/modelOrchestrator';
+import { attemptTimeoutMs, isTransientProviderError } from '../server/modelOrchestrator';
 import {
   AskAnswerSchema,
   AutoTagSchema,
@@ -47,30 +48,41 @@ async function main(): Promise<number> {
   const ai = createAiRuntime(config);
   let failures = 0;
   for (const check of CHECKS) {
-    const model = config.roles[check.role][0];
-    // The same thinking level and time limit the app uses for each role.
-    const reasoning = check.role === 'reasoning' ? 'high' : check.role === 'fast' ? 'minimal' : undefined;
-    const request: GenerateRequest<unknown> = { model, prompt: check.prompt, schema: check.schema, reasoning, timeoutMs: ROLE_TIMEOUT_MS[check.role] };
-    try {
-      let result;
+    const chain = config.roles[check.role];
+    let passed = false;
+    for (let i = 0; i < chain.length && !passed; i++) {
+      const model = chain[i];
+      const name = `${check.name.padEnd(12)} ${model.provider}:${model.model}`;
+      // The same thinking level and time limit the app uses at this step.
+      const request: GenerateRequest<unknown> = {
+        model,
+        prompt: check.prompt,
+        schema: check.schema,
+        reasoning: i > 0 ? undefined : check.role === 'reasoning' ? 'high' : check.role === 'fast' ? 'minimal' : undefined,
+        timeoutMs: attemptTimeoutMs(model.model, check.role, i < chain.length - 1),
+      };
+      const start = Date.now();
+      const seconds = () => `${((Date.now() - start) / 1000).toFixed(1)}s`;
       try {
-        result = await ai.generator.generate(request);
+        try {
+          await ai.generator.generate(request);
+        } catch (err) {
+          // Like the app: one retry after a rate limit or overload.
+          if (!isTransientProviderError(err)) throw err;
+          await new Promise((resolve) => setTimeout(resolve, 2_000));
+          await ai.generator.generate(request);
+        }
+        passed = true;
+        console.log(`PASS  ${name}  ${seconds()}${i > 0 ? '  (fallback)' : ''}`);
       } catch (err) {
-        // Like the app: one retry after a rate limit or overload.
-        if (!isTransientProviderError(err)) throw err;
-        await new Promise((resolve) => setTimeout(resolve, 2_000));
-        result = await ai.generator.generate(request);
+        // BUSY and SLOW are provider capacity, so try the next model as the
+        // app does. Anything else is a real failure and must not be hidden.
+        const label = isTransientProviderError(err) ? 'BUSY' : (err as Error)?.name === 'TimeoutError' ? 'SLOW' : 'FAIL';
+        console.log(`${label}  ${name}  ${seconds()}  ${describeProviderError(err)}`);
+        if (label === 'FAIL') break;
       }
-      const ok = result.data !== null;
-      if (!ok) failures++;
-      console.log(`${ok ? 'PASS' : 'FAIL'}  ${check.name.padEnd(12)} ${model.provider}:${model.model}`);
-    } catch (err) {
-      failures++;
-      // BUSY means the provider was overloaded or rate limited: try again later.
-      // The app would fall back to the next model in the role's chain.
-      const label = isTransientProviderError(err) ? 'BUSY' : 'FAIL';
-      console.log(`${label}  ${check.name.padEnd(12)} ${model.provider}:${model.model}  ${describeProviderError(err)}`);
     }
+    if (!passed) failures++;
   }
 
   if (ai.embedder) {
@@ -85,7 +97,7 @@ async function main(): Promise<number> {
     console.log(`SKIP  ${'embedding'.padEnd(12)} no embedding model configured (keyword vectors)`);
   }
 
-  console.log(failures === 0 ? 'All checks passed.' : `${failures} check(s) did not pass. BUSY results are provider capacity; run again later.`);
+  console.log(failures === 0 ? 'All checks passed.' : `${failures} check(s) did not pass. BUSY and SLOW are provider capacity; run again later.`);
   return failures === 0 ? 0 : 1;
 }
 
