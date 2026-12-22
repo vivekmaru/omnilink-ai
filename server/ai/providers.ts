@@ -9,7 +9,7 @@ import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
-import { APICallError, NoObjectGeneratedError, Output, embed, generateText } from 'ai';
+import { APICallError, NoObjectGeneratedError, NoOutputGeneratedError, Output, embed, generateText } from 'ai';
 import type { EmbeddingModel, LanguageModel } from 'ai';
 import { z } from 'zod';
 import type { AiConfig, EmbeddingConfig, ModelRef, ProviderId } from './config';
@@ -127,6 +127,18 @@ export class UnusableOutputError extends Error {
     this.name = 'UnusableOutputError';
     this.outputCharacters = outputCharacters;
   }
+}
+
+/**
+ * Whether a call that ended without a usable result was probably still
+ * processed and billed: it timed out or was aborted while the provider
+ * worked, or returned no output. A provider status (4xx, 429, 5xx) or a
+ * connection failure means the request was rejected or never arrived.
+ */
+export function wasProbablyBilled(err: unknown): boolean {
+  if (APICallError.isInstance(err)) return false;
+  const name = (err as { name?: string } | null)?.name;
+  return name === 'TimeoutError' || name === 'AbortError' || NoOutputGeneratedError.isInstance(err);
 }
 
 /** Strip a Markdown code fence that some models wrap around JSON. */

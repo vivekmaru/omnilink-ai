@@ -21,6 +21,7 @@ import { resolveAiConfig } from '../server/ai/config';
 import { createAiRuntime } from '../server/ai/providers';
 import { AutoTagSchema } from '../server/ai/schemas';
 import { MockLanguageModelV4 } from 'ai/test';
+import { APICallError } from 'ai';
 
 // The model catalog follows the configured provider; these tests use Google's preset.
 const googleConfig = resolveAiConfig({ GEMINI_API_KEY: 'fixture' });
@@ -288,5 +289,49 @@ describe('AI quota admission and accounting', () => {
     expect(completed).toHaveLength(1);
     expect(completed[0].outputTokens).toBe(Math.ceil(reply.length / 4));
     expect(db.getAiUsageBalance('workspace-1', since).used).toBeGreaterThan(0);
+  });
+
+  it('charges an attempt that timed out, but not one the provider rejected', async () => {
+    const db = database();
+    db.ensureWorkspace('workspace-1');
+    const config = resolveAiConfig({ OMNILINK_AI_PROVIDER: 'anthropic', ANTHROPIC_API_KEY: 'k' })!;
+    const timeout = Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+    const rejected = new APICallError({ message: 'invalid key', url: 'u', requestBodyValues: {}, statusCode: 401, isRetryable: false });
+    const errors = [timeout, rejected];
+    const ai = {
+      config,
+      embedder: null,
+      generator: { generate: vi.fn(async () => { throw errors.shift(); }) },
+    } as any;
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const permit = createServiceAiPermit(context, db, 'auto-tag', 'test', 100_000, 1);
+
+    // The reasoning chain is Sonnet then Haiku: the timeout falls back, the 401 ends the chain.
+    await runWithAiUsagePermit(permit, () =>
+      ModelOrchestrator.executeStructuredPrompt(ai, { taskType: 'deep_reasoning' }, 'Tag this bookmark', AutoTagSchema));
+
+    // Each attempt also leaves a released reservation row; compare the charges only.
+    const rows = db.getAiUsage('workspace-1').filter((row) => row.status !== 'released');
+    const byModel = Object.fromEntries(rows.map((row) => [row.model, row]));
+    expect(byModel['claude-sonnet-5-5']).toMatchObject({ status: 'completed', outputTokens: 8_000 });
+    expect(byModel['claude-haiku-5-5']).toMatchObject({ status: 'failed', outputTokens: 0 });
+    const since = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1)).toISOString();
+    expect(db.getAiUsageBalance('workspace-1', since).used).toBeGreaterThan(0);
+  });
+
+  it('charges an embedding call that timed out', async () => {
+    const db = database();
+    db.ensureWorkspace('workspace-1');
+    const engine = new HybridSearchEngine(db);
+    const timeout = Object.assign(new Error('aborted'), { name: 'TimeoutError' });
+    const embedder = { profile: 'openai:text-embedding-3-small', model: 'text-embedding-3-small', embed: vi.fn(async () => { throw timeout; }) };
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const permit = createServiceAiPermit(context, db, 'embedding-query', 'test', 1000, 1);
+
+    await runWithAiUsagePermit(permit, () => engine.generateEmbedding('a query worth embedding', embedder));
+
+    const charged = db.getAiUsage('workspace-1').filter((row) => row.status === 'completed');
+    expect(charged).toHaveLength(1);
+    expect(charged[0].model).toBe('text-embedding-3-small');
   });
 });

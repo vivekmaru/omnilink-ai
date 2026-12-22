@@ -10,7 +10,7 @@ import {
 } from '../src/types';
 import { AiQuotaExceededError, beginAiProviderAttempt, recordAiProviderAttempt } from './aiUsage';
 import { isLegacyModel, roleForPreferredModel, type AiConfig, type AiRole, type ModelRef, type PreferredModel } from './ai/config';
-import { UnusableOutputError, describeProviderError, type AiRuntime, type ReasoningLevel } from './ai/providers';
+import { UnusableOutputError, describeProviderError, wasProbablyBilled, type AiRuntime, type ReasoningLevel } from './ai/providers';
 
 const THINKING_TO_REASONING: Partial<Record<ModelThinkingLevel, ReasoningLevel>> = {
   HIGH: 'high',
@@ -46,6 +46,29 @@ export function isTransientProviderError(err: unknown): boolean {
   if (!APICallError.isInstance(err)) return false;
   // 529 is Anthropic's "overloaded".
   return err.statusCode === 429 || err.statusCode === 503 || err.statusCode === 529;
+}
+
+/**
+ * Reply size charged when a call may have been billed but no reply arrived.
+ * Conservative estimates, in characters (about 4 per token).
+ */
+const UNSEEN_REPLY_CHARACTERS: Record<AiRole, number> = { fast: 2_000, standard: 8_000, reasoning: 32_000 };
+
+/**
+ * Decide whether a failed attempt was probably billed by the provider, and
+ * how much reply to charge for it. Returns null when the provider rejected
+ * the request or it never arrived, which costs nothing.
+ *
+ * | Error                                  | Billed? | Charged reply            |
+ * | -------------------------------------- | ------- | ------------------------ |
+ * | Reply in the wrong format              | yes     | its actual length        |
+ * | Timeout or abort while waiting         | likely  | role estimate            |
+ * | Provider status (4xx, 429, 5xx)        | no      | none                     |
+ * | Connection failure (no status)         | no      | none                     |
+ */
+export function billedOutputCharacters(err: unknown, role: AiRole): number | null {
+  if (err instanceof UnusableOutputError) return err.outputCharacters;
+  return wasProbablyBilled(err) ? UNSEEN_REPLY_CHARACTERS[role] : null;
 }
 
 /**
@@ -363,13 +386,12 @@ export class ModelOrchestrator {
         } catch (err: any) {
           if (err instanceof AiQuotaExceededError) throw err;
           if (!providerCompleted) {
-            // A reply in the wrong format was still produced and billed.
-            const replied = err instanceof UnusableOutputError;
+            const billed = billedOutputCharacters(err, decision.role);
             recordAiProviderAttempt({
               model: currentModel,
               inputCharacters: prompt.length,
-              ...(replied ? { outputCharacters: err.outputCharacters } : {}),
-              status: replied ? 'completed' : 'failed',
+              ...(billed !== null ? { outputCharacters: billed } : {}),
+              status: billed !== null ? 'completed' : 'failed',
               attempt: i * 2 + attempt + 1,
               reservationId: attemptReservationId,
             });

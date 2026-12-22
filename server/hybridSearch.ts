@@ -3,7 +3,7 @@ import { LinkItem } from '../src/types';
 import { TERM_HASH_EMBEDDING_MODEL, termHashVector } from './termHash';
 import { GEMINI_EMBEDDING_PROFILE } from './ai/config';
 import { configuredAi } from './ai';
-import { describeProviderError, type AiEmbedder } from './ai/providers';
+import { describeProviderError, wasProbablyBilled, type AiEmbedder } from './ai/providers';
 
 export { TERM_HASH_EMBEDDING_MODEL };
 import { AiQuotaExceededError, beginAiProviderAttempt, recordAiProviderAttempt } from './aiUsage';
@@ -132,14 +132,17 @@ export class HybridSearchEngine {
       const attempt = { model: embedder.model, inputCharacters: text.length };
       const reservationId = beginAiProviderAttempt(attempt);
       let vector: number[] | undefined;
+      let billed = false;
       try {
         const values = await embedder.embed(text);
         if (Array.isArray(values) && values.length > 0) vector = values;
       } catch (err) {
         if (err instanceof AiQuotaExceededError) throw err;
+        // A timed-out call was probably still billed; charge its input.
+        billed = wasProbablyBilled(err);
         console.warn(`[HybridSearch] Provider embedding failed, falling back to term hash vector: ${describeProviderError(err)}`);
       } finally {
-        recordAiProviderAttempt({ ...attempt, status: vector ? 'completed' : 'failed', attempt: 1, reservationId });
+        recordAiProviderAttempt({ ...attempt, status: vector || billed ? 'completed' : 'failed', attempt: 1, reservationId });
       }
       if (vector) return { vector, model: embedder.profile };
     }
