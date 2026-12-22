@@ -1,7 +1,8 @@
 import { DATA_DIR } from './dataDirectory';
 import fs from 'fs';
 import path from 'path';
-import { GoogleGenAI, Type } from '@google/genai';
+import type { AiRuntime } from './ai/providers';
+import { RssSummarySchema } from './ai/schemas';
 import { RssFeed, RssFeedItem, RssDiscoveryResult, LinkItem, LinkSummary, PlatformType } from '../src/types';
 import { ModelOrchestrator } from './modelOrchestrator';
 import { AiQuotaExceededError } from './aiUsage';
@@ -644,7 +645,7 @@ export class RssFeedManager {
   static async syncFeed(
     feedId: string,
     existingLinks: LinkItem[],
-    genAiClient?: GoogleGenAI | null,
+    genAiClient?: AiRuntime | null,
     workspaceId: string = LOCAL_WORKSPACE_ID,
   ): Promise<{
     feed: RssFeed;
@@ -794,29 +795,9 @@ Guidelines:
 - Provide 3 actionable, high-signal bullet takeaways explaining what was built, learned, or argued.
 - Provide 4-6 specific, descriptive lowercase tags.`;
 
-            const schema = {
-              type: Type.OBJECT,
-              properties: {
-                tldr: { type: Type.STRING, description: '1-2 sentence punchy summary of article ideas' },
-                keyTakeaways: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: '3 key takeaways',
-                },
-                tags: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: '4-6 lowercase tags',
-                },
-              },
-              required: ['tldr', 'keyTakeaways'],
-            };
+            const schema = RssSummarySchema;
 
-            const orchRes = await ModelOrchestrator.executeStructuredPrompt<{
-              tldr: string;
-              keyTakeaways: string[];
-              tags?: string[];
-            }>(
+            const orchRes = await ModelOrchestrator.executeStructuredPrompt(
               genAiClient,
               {
                 taskType: 'rss_ingestion',
@@ -876,7 +857,7 @@ Guidelines:
   // Sync All Enabled Feeds
   static async syncAllEnabledFeeds(
     existingLinks: LinkItem[] | (() => LinkItem[]),
-    genAiClient?: GoogleGenAI | null,
+    genAiClient?: AiRuntime | null,
     workspaceId: string = LOCAL_WORKSPACE_ID,
     scheduledAt?: number,
   ): Promise<{

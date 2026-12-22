@@ -31,6 +31,15 @@
   <!-- Gemini API Key -->
   <Config Name="Gemini API Key" Target="GEMINI_API_KEY" Default="" Mode="" Description="Google Gemini API Key for AI link parsing, auto-tagging, and RAG Q&amp;A (get a free key at https://aistudio.google.com)" Type="Variable" Display="always" Required="false" Mask="true"/>
 
+  <!-- Other AI providers (see .env.example for per-role models) -->
+  <Config Name="AI Provider" Target="OMNILINK_AI_PROVIDER" Default="" Mode="" Description="google, openai, anthropic, ollama, openrouter or none. Leave empty to use Google when a Gemini key is set, otherwise no AI." Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="OpenAI API Key" Target="OPENAI_API_KEY" Default="" Mode="" Description="For the openai provider, or for OpenAI embeddings with another provider" Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="Anthropic API Key" Target="ANTHROPIC_API_KEY" Default="" Mode="" Description="For the anthropic provider" Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="OpenRouter API Key" Target="OPENROUTER_API_KEY" Default="" Mode="" Description="For the openrouter provider" Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="Ollama URL" Target="OLLAMA_BASE_URL" Default="" Mode="" Description="OpenAI-compatible Ollama endpoint, for example http://192.168.1.10:11434/v1" Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="AI Model" Target="OMNILINK_AI_MODEL" Default="" Mode="" Description="Model for every role. Required for ollama and openrouter; optional elsewhere" Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Embedding Model" Target="OMNILINK_EMBEDDING_MODEL" Default="" Mode="" Description="provider:model for semantic search, or none. Switching to another model re-indexes the library; none keeps the existing vectors" Type="Variable" Display="advanced" Required="false" Mask="false"/>
+
   <!-- Public Host / Domain URL -->
   <Config Name="App Public URL" Target="APP_URL" Default="http://[IP]:[PORT:3000]" Mode="" Description="Public base URL or domain (e.g., https://links.yourdomain.com) for Web Share Target and mobile shortcuts" Type="Variable" Display="always" Required="false" Mask="false">http://[IP]:[PORT:3000]</Config>
 

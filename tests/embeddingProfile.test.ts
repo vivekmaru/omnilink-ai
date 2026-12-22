@@ -8,7 +8,6 @@ import {
   GEMINI_EMBEDDING_MODEL,
   HybridSearchEngine,
   TERM_HASH_EMBEDDING_MODEL,
-  embeddingModelFor,
 } from '../server/hybridSearch';
 import { termHashVector } from '../server/termHash';
 import type { LinkItem } from '../src/types';
@@ -39,8 +38,8 @@ function makeLink(id: string): LinkItem {
   };
 }
 
-function provider(embedContent: ReturnType<typeof vi.fn>) {
-  return { models: { embedContent } } as any;
+function provider(embed: ReturnType<typeof vi.fn>) {
+  return { profile: GEMINI_EMBEDDING_MODEL, model: 'gemini-embedding-001', embed } as any;
 }
 
 afterEach(() => {
@@ -51,11 +50,6 @@ afterEach(() => {
 });
 
 describe('embedding model matching', () => {
-  it('picks the neural model only when a provider is configured', () => {
-    expect(embeddingModelFor(true)).toBe(GEMINI_EMBEDDING_MODEL);
-    expect(embeddingModelFor(false)).toBe(TERM_HASH_EMBEDDING_MODEL);
-  });
-
   it('does not score a term-hash query against neural vectors of the same length', async () => {
     const db = openTempDb();
     const engine = new HybridSearchEngine(db, () => GEMINI_EMBEDDING_MODEL);
@@ -108,10 +102,10 @@ describe('embedding model matching', () => {
     expect(db.getUnindexedLinkIds(LOCAL_WORKSPACE_ID)).toEqual([]);
     expect(db.getUnindexedLinkIds(LOCAL_WORKSPACE_ID, GEMINI_EMBEDDING_MODEL)).toEqual(['old']);
 
-    const embedContent = vi.fn().mockResolvedValue({ embeddings: [{ values: [0.5, 0.5, 0] }] });
-    const result = await engine.runBackgroundIndexing(provider(embedContent));
+    const embed = vi.fn().mockResolvedValue([0.5, 0.5, 0]);
+    const result = await engine.runBackgroundIndexing(provider(embed));
 
-    expect(embedContent).toHaveBeenCalledTimes(1);
+    expect(embed).toHaveBeenCalledTimes(1);
     expect(result).toEqual({ indexed: 1, total: 2 });
     expect(db.getEmbedding('old')?.model).toBe(GEMINI_EMBEDDING_MODEL);
     expect(db.getUnindexedLinkIds(LOCAL_WORKSPACE_ID, GEMINI_EMBEDDING_MODEL)).toEqual([]);
@@ -123,11 +117,11 @@ describe('embedding model matching', () => {
     for (const id of ['a', 'b', 'c', 'd', 'e', 'f']) db.insertLink(makeLink(id));
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.spyOn(console, 'log').mockImplementation(() => {});
-    const embedContent = vi.fn().mockRejectedValue(new Error('401'));
+    const embed = vi.fn().mockRejectedValue(new Error('401'));
 
-    const result = await engine.runBackgroundIndexing(provider(embedContent));
+    const result = await engine.runBackgroundIndexing(provider(embed));
 
-    expect(embedContent).toHaveBeenCalledTimes(HybridSearchEngine.MAX_CONSECUTIVE_INDEX_FAILURES);
+    expect(embed).toHaveBeenCalledTimes(HybridSearchEngine.MAX_CONSECUTIVE_INDEX_FAILURES);
     expect(result).toEqual({ indexed: 0, total: 6 });
   });
 

@@ -48,7 +48,7 @@ flowchart TD
 
 | Component | Category | Neural Network? | External API? | Purpose in OmniLink AI |
 | :--- | :--- | :--- | :--- | :--- |
-| **`gemini-3.7-flash`** | **Generative LLM** | Yes (Transformer) | Yes | Reads web pages, writes TL;DR summaries, extracts key takeaways, and synthesizes answers in *Ask Repository*. |
+| **`gemini-3.5-flash-lite`** and **`gemini-helium`** (Google defaults) | **Generative LLM** | Yes (Transformer) | Yes | Reads web pages, writes TL;DR summaries, extracts key takeaways, and synthesizes answers in *Ask Repository*. |
 | **`gemini-embedding-001`** | **Embedding Model** | Yes (Encoder) | Yes | Converts text into 768-dimensional mathematical coordinates for deep conceptual similarity. |
 | **`term-hash-v1`** | **Deterministic Algorithm** | **No** (Local Math) | **No** (0ms) | Generates local 768-dimensional normalized frequency vectors for installs without an embedding provider. Search compares them only with other `term-hash-v1` vectors. |
 | **`SQLite FTS5`** | **Inverted Index Engine** | **No** (BM25 Index) | **No** (Local SQLite) | Instant exact keyword, phrase, author, domain, and token prefix matching. |
@@ -111,7 +111,7 @@ $$\text{RRF}(d) = \left(\frac{1}{60 + \text{rank}_{\text{FTS}}(d)}\right) + \lef
 ### 1. One model per index
 Vectors from different models cannot be compared, even when they have the same length. OmniLink stores 768-dimensional vectors for both `gemini-embedding-001` and `term-hash-v1`, so length alone cannot tell them apart. Every search and indexing step therefore checks the model name stored with each vector.
 
-The active model is `gemini-embedding-001` when the process has a Gemini API key, and `term-hash-v1` otherwise. The web server and the MCP process both read `GEMINI_API_KEY`, then `GOOGLE_API_KEY`.
+The active model comes from `OMNILINK_EMBEDDING_MODEL`, or the configured provider's default: `gemini-embedding-001` (768 dimensions) for Google and `text-embedding-3-small` for OpenAI. Anthropic has no embedding model. With no embedding model, the active model is `term-hash-v1`. Rows store the model as a profile label: `gemini-embedding-001` for Google, so existing indexes stay valid, and `provider:model` for the others, for example `openai:text-embedding-3-small`. The web server and the MCP process read the same settings.
 
 ### 2. Model tagging in SQLite
 The `embeddings` table records the model that produced each vector:

@@ -3,26 +3,20 @@ import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mc
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { LOCAL_WORKSPACE_ID, omniDb } from './db.js';
-import { geminiApiKey, hybridSearchEngine } from './hybridSearch.js';
+import { hybridSearchEngine } from './hybridSearch.js';
+import { configuredAi } from './ai/index.js';
+import { ModelOrchestrator } from './modelOrchestrator.js';
 import { ReadabilityService } from './readabilityService.js';
-import { GoogleGenAI } from '@google/genai';
 import { LinkItem, LinkSummary, PlatformType } from '../src/types.js';
-import { AiQuotaExceededError, beginAiProviderAttempt, createServiceAiPermit, recordAiProviderAttempt, runWithAiUsagePermit } from './aiUsage.js';
+import { AiQuotaExceededError, createServiceAiPermit, runWithAiUsagePermit } from './aiUsage.js';
 import type { RequestContext } from './securityBoundary.js';
 import { loadRuntimeConfig } from './runtimeConfig.js';
 
 dotenv.config({ quiet: true });
 
-const GEMINI_HTTP_TIMEOUT_MS = 30_000;
-
-// Initialize Gemini Client if API key is provided
-function getGenAI(): GoogleGenAI | null {
-  const apiKey = geminiApiKey();
-  if (!apiKey) return null;
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: { timeout: GEMINI_HTTP_TIMEOUT_MS },
-  });
+// The same provider configuration as the web server (see server/ai).
+function getAi() {
+  return configuredAi();
 }
 
 const MCP_SERVICE_TOKEN_ENV = 'OMNILINK_SERVICE_TOKEN';
@@ -127,7 +121,7 @@ export function createOmniLinkMcpServer(options: OmniLinkMcpServerOptions = {}):
   // ==========================================
   server.tool(
     'search_repository',
-    'Search personal bookmarks and repositories using Hybrid Search (SQLite FTS5 BM25 + Gemini Dense Vector Embeddings + Reciprocal Rank Fusion).',
+    'Search personal bookmarks and repositories using Hybrid Search (SQLite FTS5 BM25 + Dense Vector Embeddings + Reciprocal Rank Fusion).',
     {
       query: z.string().describe('Search terms or semantic concept to look for in your bookmarks'),
       category: z.string().optional().describe('Filter results by category (e.g. "Dev & Tech", "AI & Machine Learning", "Design & UI")'),
@@ -138,8 +132,7 @@ export function createOmniLinkMcpServer(options: OmniLinkMcpServerOptions = {}):
     async ({ query, category, platform, readStatus, limit }) => {
       requireScope('repository:read');
       return withAi('embedding-query', query.length, async () => {
-      const genAi = getGenAI();
-      const results = await hybridSearchEngine.search(query, genAi, {
+      const results = await hybridSearchEngine.search(query, getAi()?.embedder ?? null, {
         category,
         platform,
         readStatus,
@@ -246,10 +239,9 @@ export function createOmniLinkMcpServer(options: OmniLinkMcpServerOptions = {}):
       // Multi-user MCP calls must not report success while a quota denial is
       // hidden in a detached indexing promise. Roll back the newly inserted
       // row if admission fails before the provider call.
-      const genAi = getGenAI();
       let indexed = false;
       try {
-        indexed = await hybridSearchEngine.indexLink(newLink, genAi, workspaceId);
+        indexed = await hybridSearchEngine.indexLink(newLink, getAi()?.embedder ?? null, workspaceId);
       } catch (error) {
         if (error instanceof AiQuotaExceededError) omniDb.deleteLink(newLink.id, workspaceId);
         throw error;
@@ -355,9 +347,9 @@ ${liveSnapshot.contentMarkdown}`,
     async ({ question, category }) => {
       requireScope('repository:read');
       requireScope('ai:execute');
-      const genAi = getGenAI();
+      const ai = getAi();
       return withAi('mcp-synthesis', question.length, async () => {
-      const matches = await hybridSearchEngine.search(question, genAi, {
+      const matches = await hybridSearchEngine.search(question, ai?.embedder ?? null, {
         category,
         limit: 6,
       }, workspaceId);
@@ -386,10 +378,8 @@ Notes: ${l.notes || 'N/A'}
 Excerpt: ${l.readerSnapshot?.excerpt || 'N/A'}`;
       }).join('\n\n---\n\n');
 
-      if (genAi) {
-        let attemptReservationId: string | undefined;
-        try {
-          const prompt = `You are OmniLink AI's knowledge synthesis engine. Answer the user's question accurately using ONLY the provided bookmarks from their personal library. Cite sources using [Source #] notation with corresponding URLs.
+      if (ai) {
+        const prompt = `You are OmniLink AI's knowledge synthesis engine. Answer the user's question accurately using ONLY the provided bookmarks from their personal library. Cite sources using [Source #] notation with corresponding URLs.
 
 User Question: ${question}
 
@@ -398,37 +388,29 @@ ${contextBlocks}
 
 Synthesize a comprehensive, well-structured answer:`;
 
-          attemptReservationId = beginAiProviderAttempt({ model: 'gemini-2.5-flash', inputCharacters: prompt.length });
-          const response = await (genAi as any).models.generateContent({
-            model: 'gemini-2.5-flash',
-            contents: prompt,
-          });
-          recordAiProviderAttempt({
-            model: 'gemini-2.5-flash',
-            inputCharacters: prompt.length,
-            outputCharacters: response?.text?.length || 0,
-            status: 'completed',
-            attempt: 1,
-            reservationId: attemptReservationId,
-          });
+        // The orchestrator records each attempt against the quota and
+        // rethrows quota denial; other failures return no text.
+        const result = await ModelOrchestrator.executeStructuredPrompt(ai, {
+          taskType: 'standard_extraction',
+          role: 'standard',
+          promptText: question,
+        }, prompt);
 
+        if (result.rawText) {
           return {
             content: [
               {
                 type: 'text',
-                text: `${response.text}\n\n---\n### 📚 Referenced Sources:\n` +
+                text: `${result.rawText}\n\n---\n### 📚 Referenced Sources:\n` +
                   matches.map((m, i) => `${i + 1}. **[${m.link.title}](${m.link.url})** (\`${m.link.category}\` - Score: ${m.rrfScore.toFixed(3)})`).join('\n'),
               },
             ],
           };
-        } catch (e: any) {
-          if (e instanceof AiQuotaExceededError) throw e;
-          recordAiProviderAttempt({ model: 'gemini-2.5-flash', inputCharacters: question.length, status: 'failed', attempt: 1, reservationId: attemptReservationId });
-          console.warn('[MCP Server] Gemini RAG synthesis error:', e);
         }
+        console.warn('[MCP Server] RAG synthesis failed; returning matching bookmarks instead:', result.error);
       }
 
-      // Fallback if no Gemini API Key
+      // Fallback when no provider is configured or every model failed
       return {
         content: [
           {

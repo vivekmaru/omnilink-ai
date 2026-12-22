@@ -5,7 +5,6 @@ import { once } from 'node:events';
 import Database from 'better-sqlite3';
 import express from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { GoogleGenAI } from '@google/genai';
 import { OmniLinkDB } from '../server/db';
 import { HybridSearchEngine } from '../server/hybridSearch';
 import {
@@ -83,13 +82,16 @@ describe('workspace AI reservation recovery', () => {
 
   it('keeps a pending embedding reserved after the HTTP response finishes', async () => {
     const app = express();
-    const provider = new GoogleGenAI({ apiKey: 'fixture' });
     let finish: () => void;
     const pending = new Promise<void>(resolve => { finish = resolve; });
-    vi.spyOn(provider.models, 'embedContent').mockImplementation(async () => {
-      await pending;
-      return { embeddings: [{ values: [1, 2] }] };
-    });
+    const provider = {
+      profile: 'gemini-embedding-001',
+      model: 'gemini-embedding-001',
+      embed: vi.fn(async () => {
+        await pending;
+        return [1, 2];
+      }),
+    };
     let embedding: Promise<number[]>;
     app.use((req, _res, next) => {
       req.securityContext = context;
@@ -157,8 +159,7 @@ describe('workspace AI reservation recovery', () => {
 
   it('releases the embedding hold when a provider returns no vector', async () => {
     const engine = new HybridSearchEngine(db);
-    const provider = new GoogleGenAI({ apiKey: 'fixture' });
-    vi.spyOn(provider.models, 'embedContent').mockResolvedValue({ embeddings: [] });
+    const provider = { profile: 'gemini-embedding-001', model: 'gemini-embedding-001', embed: vi.fn(async () => [] as number[]) };
     const permit = createServiceAiPermit(context, db, 'embedding-query', 'mcp', 10);
     const vector = await runWithAiUsagePermit(permit, () => engine.generateEmbedding('test', provider));
     expect(vector).toEqual(await engine.generateEmbedding('test', null));

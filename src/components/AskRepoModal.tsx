@@ -6,7 +6,7 @@ import {
   ArrowRight,
 } from 'lucide-react';
 import { ApiService } from '../services/api';
-import { AskRepoResponse, LinkItem, GeminiModelId } from '../types';
+import { AskRepoResponse, LinkItem } from '../types';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
 interface AskRepoModalProps {
@@ -26,7 +26,6 @@ export const AskRepoModal: React.FC<AskRepoModalProps> = ({
 }) => {
   const [question, setQuestion] = useState('');
   const [loading, setLoading] = useState(false);
-  const [selectedTier, setSelectedTier] = useState<GeminiModelId>('gemini-3.7-flash');
   const [response, setResponse] = useState<(AskRepoResponse & { orchestration?: any }) | null>(null);
   const [history, setHistory] = useState<{ q: string; a: AskRepoResponse; orch?: any }[]>([]);
 
@@ -45,7 +44,7 @@ export const AskRepoModal: React.FC<AskRepoModalProps> = ({
     setResponse(null);
 
     try {
-      const res = await ApiService.askRepository(queryText, selectedTier);
+      const res = await ApiService.askRepository(queryText);
       setResponse(res as any);
       setHistory((prev) => [{ q: queryText, a: res, orch: (res as any).orchestration }, ...prev]);
       setQuestion('');

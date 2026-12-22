@@ -1,3 +1,4 @@
+import { roleForPreferredModel } from './ai/config';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
@@ -224,7 +225,8 @@ function buildPermit(context: RequestContext, req: Request, operation: string, r
     actorId: context.actor.id,
     workspaceId: context.workspace.id,
     operation,
-    model: typeof req.body?.preferredModel === 'string' ? req.body.preferredModel : 'auto',
+    // Only a recognised preference is recorded; free text from the body is not.
+    model: roleForPreferredModel(req.body?.preferredModel) ? String(req.body.preferredModel) : 'auto',
     source: context.authMethod === 'service-token' ? 'api-service-token' : 'browser',
     requestId: req.get('x-request-id') || randomUUID(),
     unlimited: runtime.mode === 'local',
@@ -276,7 +278,8 @@ function estimateWeightedUnits(characters: number, model: string): number {
 
 function weightedTokens(tokens: number, model: string): number {
   const normalized = model.toLowerCase();
-  const weight = normalized.includes('pro') ? 3 : normalized.includes('flash-lite') ? 0.5 : 1;
+  // Helium costs about twice the Flash model that weight 1 was set for.
+  const weight = normalized.includes('pro') ? 3 : normalized === 'gemini-helium' ? 2 : normalized.includes('flash-lite') ? 0.5 : 1;
   return tokens * weight;
 }
 

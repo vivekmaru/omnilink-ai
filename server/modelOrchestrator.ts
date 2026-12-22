@@ -1,6 +1,6 @@
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { APICallError } from 'ai';
+import type { z } from 'zod';
 import {
-  GeminiModelId,
   ModelRouteDecision,
   ModelTaskType,
   ModelThinkingLevel,
@@ -9,9 +9,127 @@ import {
   PlatformType,
 } from '../src/types';
 import { AiQuotaExceededError, beginAiProviderAttempt, recordAiProviderAttempt } from './aiUsage';
+import { RETIRED_GEMINI_MODEL, isLegacyModel, roleForPreferredModel, type AiConfig, type AiRole, type ModelRef, type PreferredModel } from './ai/config';
+import { UnusableOutputError, describeProviderError, wasProbablyBilled, type AiRuntime, type ReasoningLevel } from './ai/providers';
+
+const THINKING_TO_REASONING: Partial<Record<ModelThinkingLevel, ReasoningLevel>> = {
+  HIGH: 'high',
+  LOW: 'low',
+  MINIMAL: 'minimal',
+};
+
+const ROLE_CARDS: Record<AiRole, { role: string; whenUsed: string; tier: ModelOrchestratorStats['activeModels'][number]['tier'] }> = {
+  fast: {
+    role: 'Quick metadata, tagging and batch RSS summaries',
+    whenUsed: 'URL previews, tag suggestions and background RSS feed summaries.',
+    tier: 'Fast Lite',
+  },
+  standard: {
+    role: 'Link extraction and summaries',
+    whenUsed: 'Single-link extraction, TL;DR summaries, key takeaways and MCP answers.',
+    tier: 'Balanced Flash',
+  },
+  reasoning: {
+    role: 'Ask and topic clusters',
+    whenUsed: 'Ask Repo answers and grouping the library into topic clusters.',
+    tier: 'Deep Reasoning Pro',
+  },
+};
+
+/**
+ * Whether a failed call is worth retrying once on the same model before
+ * falling back. Only rate limits and overload qualify, as before provider
+ * support. A timeout is not retried: the provider has usually finished and
+ * billed the call, and the same prompt is likely to time out again.
+ */
+export function isTransientProviderError(err: unknown): boolean {
+  if (!APICallError.isInstance(err)) return false;
+  // 529 is Anthropic's "overloaded".
+  return err.statusCode === 429 || err.statusCode === 503 || err.statusCode === 529;
+}
+
+/** USD per 1M tokens, from https://ai.google.dev/gemini-api/docs/pricing on 2026-12-22. */
+function geminiPrice(model: string, now: Date): { input: number; output: number } | null {
+  switch (model) {
+    case 'gemini-helium':
+      return { input: 1.5, output: 7.5 };
+    case 'gemini-3.8-flash':
+      // Introductory price until the end of 2026.
+      return now < new Date('2027-01-01T00:00:00Z') ? { input: 0.75, output: 3.75 } : { input: 1.5, output: 7.5 };
+    case 'gemini-3.5-flash-lite':
+      return { input: 0.3, output: 2.5 };
+    case 'gemini-3.1-flash-lite':
+      return { input: 0.25, output: 1.5 };
+    case 'gemini-3.1-pro-preview':
+      return { input: 2, output: 12 };
+    default:
+      return null;
+  }
+}
+
+/**
+ * Rough cost of one call from its text length, about 4 characters per token.
+ * Thinking tokens are billed as output but not visible here, so calls with
+ * high thinking cost more than this. Models without a listed price return 0.
+ */
+export function estimateCostUsd(model: string, inputChars: number, outputChars: number, now = new Date()): number {
+  const price = geminiPrice(model, now);
+  if (!price) return 0;
+  return (Math.ceil(inputChars / 4) * price.input + Math.ceil(outputChars / 4) * price.output) / 1_000_000;
+}
+
+/**
+ * Reply size charged when a call may have been billed but no reply arrived.
+ * Conservative estimates, in characters (about 4 per token).
+ */
+const UNSEEN_REPLY_CHARACTERS: Record<AiRole, number> = { fast: 2_000, standard: 8_000, reasoning: 32_000 };
+
+/**
+ * Decide whether a failed attempt was probably billed by the provider, and
+ * how much reply to charge for it. Returns null when the provider rejected
+ * the request or it never arrived, which costs nothing.
+ *
+ * | Error                                  | Billed? | Charged reply            |
+ * | -------------------------------------- | ------- | ------------------------ |
+ * | Reply in the wrong format              | yes     | its actual length        |
+ * | Timeout or abort while waiting         | likely  | role estimate            |
+ * | Provider status (4xx, 429, 5xx)        | no      | none                     |
+ * | Connection failure (no status)         | no      | none                     |
+ */
+export function billedOutputCharacters(err: unknown, role: AiRole): number | null {
+  if (err instanceof UnusableOutputError) return err.outputCharacters;
+  return wasProbablyBilled(err) ? UNSEEN_REPLY_CHARACTERS[role] : null;
+}
+
+/**
+ * Per-attempt limit by role. High thinking on reasoning models can take
+ * longer than 30 s (seen live: Ask on gemini-3.7-flash timed out at 30 s).
+ */
+export const ROLE_TIMEOUT_MS: Record<AiRole, number> = { fast: 30_000, standard: 30_000, reasoning: 60_000 };
+
+/**
+ * Overall budget for one request across retries and fallbacks. Each attempt
+ * gets the smaller of its role limit and the time left, so a request ends
+ * within this budget; an attempt is not started with under 5 s left.
+ */
+export const ORCHESTRATION_DEADLINE_MS = 90_000;
+const MIN_ATTEMPT_MS = 5_000;
+
+/**
+ * Shorter limits for models whose response time varies widely. They apply
+ * only while another model is left to try, so the user gets a quick fallback
+ * answer instead of a long wait.
+ */
+const MODEL_TIMEOUT_MS: Readonly<Record<string, number>> = { 'gemini-helium': 30_000 };
+
+/** The time limit for one attempt, before the overall budget is applied. */
+export function attemptTimeoutMs(model: string, role: AiRole, hasFallback: boolean): number {
+  const limit = ROLE_TIMEOUT_MS[role];
+  return hasFallback ? Math.min(limit, MODEL_TIMEOUT_MS[model] ?? limit) : limit;
+}
 
 // =========================================================================
-// OmniLink Intelligent Multi-Tier Gemini Model Orchestration & Router Engine
+// OmniLink multi-tier model routing across AI providers
 // =========================================================================
 
 export interface RouteRequestOptions {
@@ -23,15 +141,18 @@ export interface RouteRequestOptions {
   itemCount?: number;
   hasCodeSnippets?: boolean;
   isBatchOperation?: boolean;
-  preferredModel?: GeminiModelId;
+  /** A legacy Gemini model ID from the web UI. Other values are ignored. */
+  preferredModel?: PreferredModel | string;
+  /** Route to this role regardless of task scoring. */
+  role?: AiRole;
   forceThinking?: boolean;
 }
 
 export interface OrchestrationResult<T = any> {
   data: T | null;
   rawText: string | null;
-  executedModel: GeminiModelId;
-  requestedModel: GeminiModelId;
+  executedModel: string;
+  requestedModel: string;
   fallbackUsed: boolean;
   fallbackHops: number;
   latencyMs: number;
@@ -42,18 +163,47 @@ export interface OrchestrationResult<T = any> {
 export class ModelOrchestrator {
   private static telemetryLogs: OrchestrationExecutionTelemetry[] = [];
   private static readonly MAX_LOGS = 100;
-  private static modelStats: Record<string, { requests: number; errors: number; totalLatencyMs: number; fallbacks: number }> = {
-    'gemini-3.1-flash-lite': { requests: 0, errors: 0, totalLatencyMs: 0, fallbacks: 0 },
-    'gemini-3.7-flash': { requests: 0, errors: 0, totalLatencyMs: 0, fallbacks: 0 },
-    'gemini-flash-latest': { requests: 0, errors: 0, totalLatencyMs: 0, fallbacks: 0 },
-    'gemini-3.1-pro-preview': { requests: 0, errors: 0, totalLatencyMs: 0, fallbacks: 0 },
-  };
+  private static modelStats: Record<string, { requests: number; errors: number; totalLatencyMs: number; fallbacks: number }> = {};
 
   /**
-   * Analyze task context, input characteristics, and complexity score to determine
-   * the optimal Gemini model tier and thinking level.
+   * Pick the role, thinking level and fallback chain for a task. The task
+   * scoring below predates provider support and still decides between the
+   * fast and standard tiers; the configured models for that role do the work.
    */
-  static routeRequest(options: RouteRequestOptions): ModelRouteDecision {
+  static routeRequest(options: RouteRequestOptions, config: AiConfig | null = null): ModelRouteDecision {
+    return this.plan(options, config).decision;
+  }
+
+  private static plan(options: RouteRequestOptions, config: AiConfig | null): { decision: ModelRouteDecision; chain: ModelRef[] } {
+    const { preferredModel, role: forcedRole, ...rest } = options;
+    const scored = this.classify(rest);
+    // A legacy Gemini ID means "this exact Gemini model" on Google installs.
+    // On other providers, or once retired, the task picks its role instead.
+    const requestedRole = roleForPreferredModel(preferredModel);
+    const pinnedModel = isLegacyModel(preferredModel) && preferredModel !== RETIRED_GEMINI_MODEL
+      && requestedRole && config?.roles[requestedRole][0]?.provider === 'google' ? preferredModel : undefined;
+    const preferredRole = pinnedModel ? requestedRole : undefined;
+    const role: AiRole = forcedRole
+      ?? preferredRole
+      ?? (options.taskType === 'deep_reasoning' ? 'reasoning' : scored.complexityTier === 'Low (Lite)' ? 'fast' : 'standard');
+
+    let chain: ModelRef[] = config?.roles[role] ?? [];
+    if (pinnedModel && config?.roles[role][0]?.provider === 'google') {
+      chain = [{ provider: 'google', model: pinnedModel }, ...chain.filter((ref) => ref.model !== pinnedModel)];
+    }
+
+    const decision: ModelRouteDecision = {
+      ...scored,
+      role,
+      selectedModel: chain[0]?.model ?? 'unconfigured',
+      fallbackChain: chain.map((ref) => ref.model),
+      ...(preferredRole ? { reason: 'User manual override or explicit model preference requested.', isCustomOverride: true } : {}),
+    };
+    return { decision, chain };
+  }
+
+  /** Complexity scoring by task, platform and content size. */
+  private static classify(options: Omit<RouteRequestOptions, 'preferredModel' | 'role'>): Omit<ModelRouteDecision, 'role' | 'selectedModel' | 'fallbackChain'> {
     const {
       taskType,
       url = '',
@@ -63,21 +213,8 @@ export class ModelOrchestrator {
       itemCount = 1,
       hasCodeSnippets = false,
       isBatchOperation = false,
-      preferredModel,
       forceThinking = false,
     } = options;
-
-    if (preferredModel) {
-      return {
-        taskType,
-        selectedModel: preferredModel,
-        reason: 'User manual override or explicit model preference requested.',
-        complexityScore: 50,
-        complexityTier: 'Medium (Standard)',
-        fallbackChain: this.getFallbackChain(preferredModel),
-        isCustomOverride: true,
-      };
-    }
 
     // 1. Calculate Content & Structural Complexity Score (0 - 100)
     let score = 20;
@@ -117,44 +254,36 @@ export class ModelOrchestrator {
       case 'auto_tagging':
         return {
           taskType,
-          selectedModel: 'gemini-3.1-flash-lite',
           reason: 'Ultra-fast sub-second execution, lowest latency, and high cost-efficiency for quick metadata & real-time auto-tagging.',
           complexityScore: Math.min(score, 40),
           complexityTier: 'Low (Lite)',
           thinkingLevel: 'MINIMAL',
-          fallbackChain: ['gemini-3.1-flash-lite', 'gemini-3.7-flash', 'gemini-flash-latest'],
         };
 
       case 'rss_ingestion':
         if (isBatchOperation || score < 45) {
           return {
             taskType,
-            selectedModel: 'gemini-3.1-flash-lite',
             reason: 'High-throughput batch RSS feed parsing with ultra-fast latency.',
             complexityScore: score,
             complexityTier: 'Low (Lite)',
             thinkingLevel: 'MINIMAL',
-            fallbackChain: ['gemini-3.1-flash-lite', 'gemini-3.7-flash', 'gemini-flash-latest'],
           };
         }
         return {
           taskType,
-          selectedModel: 'gemini-3.7-flash',
           reason: 'Deep RSS article extraction requiring structured key takeaways and code formatting.',
           complexityScore: score,
           complexityTier: 'Medium (Standard)',
-          fallbackChain: ['gemini-3.7-flash', 'gemini-flash-latest', 'gemini-3.1-flash-lite'],
         };
 
       case 'deep_reasoning':
         return {
           taskType,
-          selectedModel: 'gemini-3.7-flash',
           reason: 'Multi-hop repository clustering and cross-citation conversational reasoning with ThinkingLevel.HIGH.',
           complexityScore: Math.max(score, 80),
           complexityTier: 'High (Deep Reasoning)',
           thinkingLevel: 'HIGH',
-          fallbackChain: ['gemini-3.7-flash', 'gemini-flash-latest', 'gemini-3.1-flash-lite'],
         };
 
       case 'standard_extraction':
@@ -162,62 +291,40 @@ export class ModelOrchestrator {
         if (score < 30 && !hasCodeSnippets) {
           return {
             taskType,
-            selectedModel: 'gemini-3.1-flash-lite',
             reason: 'Lightweight short content routed to Flash-Lite for instant response.',
             complexityScore: score,
             complexityTier: 'Low (Lite)',
             thinkingLevel: 'MINIMAL',
-            fallbackChain: ['gemini-3.1-flash-lite', 'gemini-3.7-flash', 'gemini-flash-latest'],
           };
         }
 
         return {
           taskType,
-          selectedModel: 'gemini-3.7-flash',
           reason: 'Superior balance of speed, extraction accuracy, and structured JSON formatting for link summaries.',
           complexityScore: score,
           complexityTier: 'Medium (Standard)',
           thinkingLevel: forceThinking ? 'HIGH' : undefined,
-          fallbackChain: ['gemini-3.7-flash', 'gemini-flash-latest', 'gemini-3.1-flash-lite'],
         };
     }
   }
 
   /**
-   * Returns an ordered fallback chain for any model
-   */
-  private static getFallbackChain(initialModel: GeminiModelId): GeminiModelId[] {
-    const chain: GeminiModelId[] = [initialModel];
-    const candidatePool: GeminiModelId[] = [
-      'gemini-3.7-flash',
-      'gemini-flash-latest',
-      'gemini-3.1-flash-lite',
-    ];
-
-    for (const m of candidatePool) {
-      if (!chain.includes(m)) {
-        chain.push(m);
-      }
-    }
-    return chain;
-  }
-
-  /**
-   * Execute a structured Gemini prompt with multi-tier routing, adaptive thinking level,
-   * exponential backoff, and automatic fallback.
+   * Run a prompt through the configured provider with routing, one retry on
+   * transient errors, and fallback down the role's model chain. Each attempt
+   * is admitted and recorded against the workspace AI quota.
    */
   static async executeStructuredPrompt<T = any>(
-    ai: GoogleGenAI | null,
+    ai: AiRuntime | null,
     options: RouteRequestOptions,
     prompt: string,
-    schemaConfig?: any,
+    schema?: z.ZodType<T>,
     systemInstruction?: string
   ): Promise<OrchestrationResult<T>> {
     const startTime = Date.now();
-    const decision = this.routeRequest(options);
+    const { decision, chain } = this.plan(options, ai?.config ?? null);
     const telemetryId = `orch-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
 
-    if (!ai) {
+    if (!ai || chain.length === 0) {
       const duration = Date.now() - startTime;
       this.recordTelemetry({
         id: telemetryId,
@@ -229,7 +336,7 @@ export class ModelOrchestrator {
         fallbackUsed: false,
         fallbackHops: 0,
         success: false,
-        error: 'Gemini API client not initialized or GEMINI_API_KEY missing.',
+        error: 'No AI provider is configured.',
         targetUrlOrPrompt: '[redacted]',
       });
 
@@ -241,55 +348,50 @@ export class ModelOrchestrator {
         fallbackUsed: false,
         fallbackHops: 0,
         latencyMs: duration,
-        error: 'Missing API Key',
+        error: 'No AI provider configured',
       };
     }
 
-    const fallbackChain = decision.fallbackChain;
+    // Thinking applies to the primary model only, as before provider support.
+    const reasoning = decision.thinkingLevel ? THINKING_TO_REASONING[decision.thinkingLevel] : undefined;
+    // Time limit and unseen-reply charge follow the thinking level. A pinned
+    // model can put Ask on the standard role while it still thinks at high.
+    const limitRole: AiRole = decision.thinkingLevel === 'HIGH' ? 'reasoning' : decision.role;
     let lastError: string | null = null;
     let fallbackHops = 0;
+    // The time budget can end the chain early, so track what actually ran.
+    let attemptedModel = chain[0].model;
 
-    for (let i = 0; i < fallbackChain.length; i++) {
-      const currentModel = fallbackChain[i];
+    for (let i = 0; i < chain.length; i++) {
+      if (ORCHESTRATION_DEADLINE_MS - (Date.now() - startTime) < MIN_ATTEMPT_MS) {
+        lastError = lastError ?? 'Deadline reached before trying every model.';
+        break;
+      }
+      const current = chain[i];
+      const currentModel = current.model;
       const isFallback = i > 0;
       if (isFallback) {
         fallbackHops++;
       }
 
-      // Max 2 retry attempts per model tier
+      // Max 2 attempts per model
       for (let attempt = 0; attempt < 2; attempt++) {
         let providerCompleted = false;
         let attemptReservationId: string | undefined;
+        const remainingMs = ORCHESTRATION_DEADLINE_MS - (Date.now() - startTime);
+        if (remainingMs < MIN_ATTEMPT_MS) break;
         try {
-          const configObj: any = {
-            ...(schemaConfig
-              ? {
-                  responseMimeType: 'application/json',
-                  responseSchema: schemaConfig,
-                }
-              : {}),
-            ...(systemInstruction ? { systemInstruction } : {}),
-          };
-
-          // Apply Thinking Level if applicable (Gemini 3 series)
-          if (decision.thinkingLevel && (currentModel === 'gemini-3.7-flash' || currentModel === 'gemini-3.1-flash-lite')) {
-            if (decision.thinkingLevel === 'HIGH' && currentModel === 'gemini-3.7-flash') {
-              configObj.thinkingConfig = { thinkingLevel: ThinkingLevel.HIGH };
-            } else if (decision.thinkingLevel === 'LOW') {
-              configObj.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-            } else if (decision.thinkingLevel === 'MINIMAL') {
-              configObj.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
-            }
-          }
-
           attemptReservationId = beginAiProviderAttempt({ model: currentModel, inputCharacters: prompt.length });
-          const response = await ai.models.generateContent({
-            model: currentModel,
-            contents: prompt,
-            config: configObj,
+          attemptedModel = currentModel;
+          const result = await ai.generator.generate<T>({
+            model: current,
+            prompt,
+            system: systemInstruction,
+            schema,
+            reasoning: i === 0 ? reasoning : undefined,
+            timeoutMs: Math.min(attemptTimeoutMs(currentModel, limitRole, i < chain.length - 1), remainingMs),
           });
-
-          const rawText = response?.text || null;
+          const rawText = result.text || null;
           providerCompleted = true;
           recordAiProviderAttempt({
             model: currentModel,
@@ -299,24 +401,10 @@ export class ModelOrchestrator {
             attempt: i * 2 + attempt + 1,
             reservationId: attemptReservationId,
           });
-          let parsedData: T | null = null;
-
-          if (rawText) {
-            if (schemaConfig) {
-              try {
-                parsedData = JSON.parse(rawText) as T;
-              } catch (parseErr) {
-                // If model returned slightly wrapped JSON or markdown block
-                const cleaned = rawText.replace(/^```json\s*/i, '').replace(/\s*```$/, '').trim();
-                parsedData = JSON.parse(cleaned) as T;
-              }
-            }
-          }
 
           const latencyMs = Date.now() - startTime;
-          const estimatedCost = ModelOrchestrator.calculateCost(currentModel, prompt.length, rawText?.length || 0);
+          const estimatedCost = estimateCostUsd(currentModel, prompt.length, rawText?.length || 0);
 
-          // Record success telemetry
           this.recordTelemetry({
             id: telemetryId,
             timestamp: new Date().toISOString(),
@@ -333,7 +421,7 @@ export class ModelOrchestrator {
           });
 
           return {
-            data: parsedData,
+            data: result.data,
             rawText,
             executedModel: currentModel,
             requestedModel: decision.selectedModel,
@@ -345,34 +433,27 @@ export class ModelOrchestrator {
         } catch (err: any) {
           if (err instanceof AiQuotaExceededError) throw err;
           if (!providerCompleted) {
+            const billed = billedOutputCharacters(err, limitRole);
             recordAiProviderAttempt({
               model: currentModel,
               inputCharacters: prompt.length,
-              status: 'failed',
+              ...(billed !== null ? { outputCharacters: billed } : {}),
+              status: billed !== null ? 'completed' : 'failed',
               attempt: i * 2 + attempt + 1,
               reservationId: attemptReservationId,
             });
           }
-          const errMsg = err?.message || String(err);
-          const errStatus = err?.status || err?.code || '';
+          // Never log the error object: it carries the prompt and raw reply.
+          const errMsg = describeProviderError(err);
           lastError = errMsg;
 
-          const isTransient =
-            errMsg.includes('503') ||
-            errMsg.includes('high demand') ||
-            errMsg.includes('UNAVAILABLE') ||
-            errMsg.includes('429') ||
-            errMsg.includes('RESOURCE_EXHAUSTED') ||
-            errStatus === 503 ||
-            errStatus === 429;
-
           console.warn(
-            `[Model Orchestrator] ${currentModel} (attempt ${attempt + 1}/${2}) for ${options.taskType}:`,
+            `[Model Orchestrator] ${current.provider}:${currentModel} (attempt ${attempt + 1}/2) for ${options.taskType}:`,
             errMsg
           );
 
-          if (isTransient && attempt === 0) {
-            // Exponential backoff with random jitter before retry
+          if (attempt === 0 && isTransientProviderError(err)) {
+            // Short jittered pause before one retry on the same model
             await new Promise((resolve) => setTimeout(resolve, 500 + Math.random() * 400));
             continue;
           }
@@ -389,7 +470,7 @@ export class ModelOrchestrator {
       timestamp: new Date().toISOString(),
       taskType: options.taskType,
       requestedModel: decision.selectedModel,
-      executedModel: fallbackChain[fallbackChain.length - 1],
+      executedModel: attemptedModel,
       latencyMs: totalLatency,
       fallbackUsed: true,
       fallbackHops,
@@ -403,36 +484,13 @@ export class ModelOrchestrator {
     return {
       data: null,
       rawText: null,
-      executedModel: fallbackChain[fallbackChain.length - 1],
+      executedModel: attemptedModel,
       requestedModel: decision.selectedModel,
       fallbackUsed: true,
       fallbackHops,
       latencyMs: totalLatency,
       error: lastError || 'Orchestration execution failed across all tiers.',
     };
-  }
-
-  /**
-   * Approximate cost in USD for a given Gemini call based on published Google GenAI token pricing
-   */
-  private static calculateCost(model: GeminiModelId, inputChars: number, outputChars: number): number {
-    const inputTokens = Math.ceil(inputChars / 4);
-    const outputTokens = Math.ceil(outputChars / 4);
-
-    switch (model) {
-      case 'gemini-3.1-flash-lite':
-        // Input: $0.075 / 1M tokens, Output: $0.30 / 1M tokens
-        return (inputTokens * 0.075 + outputTokens * 0.30) / 1_000_000;
-      case 'gemini-3.7-flash':
-      case 'gemini-flash-latest':
-        // Input: $0.15 / 1M tokens, Output: $0.60 / 1M tokens
-        return (inputTokens * 0.15 + outputTokens * 0.60) / 1_000_000;
-      case 'gemini-3.1-pro-preview':
-        // Input: $1.25 / 1M tokens, Output: $5.00 / 1M tokens
-        return (inputTokens * 1.25 + outputTokens * 5.00) / 1_000_000;
-      default:
-        return 0.0002;
-    }
   }
 
   /**
@@ -444,8 +502,8 @@ export class ModelOrchestrator {
       this.telemetryLogs.pop();
     }
 
-    const stat = this.modelStats[entry.executedModel];
-    if (stat) {
+    const stat = (this.modelStats[entry.executedModel] ??= { requests: 0, errors: 0, totalLatencyMs: 0, fallbacks: 0 });
+    {
       stat.requests++;
       stat.totalLatencyMs += entry.latencyMs;
       if (!entry.success) stat.errors++;
@@ -456,7 +514,7 @@ export class ModelOrchestrator {
   /**
    * Fetch current system metrics, active tiers, and recent execution trace logs
    */
-  static getStats(): ModelOrchestratorStats {
+  static getStats(config: AiConfig | null = null): ModelOrchestratorStats {
     let totalReqs = 0;
     let totalLatency = 0;
     let totalFails = 0;
@@ -480,80 +538,25 @@ export class ModelOrchestrator {
       taskBreakdown[log.taskType] = (taskBreakdown[log.taskType] || 0) + 1;
     }
 
-    const activeModels: ModelOrchestratorStats['activeModels'] = [
-      {
-        id: 'gemini-3.1-flash-lite',
-        name: 'Gemini 3.1 Flash Lite',
-        role: 'Quick Metadata, Real-Time Tagging & Batch RSS Ingestion',
-        whenUsed: 'Triggered for instant URL previews, real-time tag auto-suggestions, and high-throughput RSS background feed parsing.',
-        tier: 'Fast Lite',
-        status: (this.modelStats['gemini-3.1-flash-lite']?.errors || 0) > 3 ? 'degraded' : 'healthy',
-        usageCount: modelBreakdown['gemini-3.1-flash-lite'] || 0,
-        estimatedCostUsd: modelCostBreakdown['gemini-3.1-flash-lite'] || 0,
-        costPer1kTokens: '$0.0001 / 1k tokens',
-        avgLatencyMs:
-          (this.modelStats['gemini-3.1-flash-lite']?.requests || 0) > 0
-            ? Math.round(
-                this.modelStats['gemini-3.1-flash-lite'].totalLatencyMs /
-                  this.modelStats['gemini-3.1-flash-lite'].requests
-              )
-            : 320,
-      },
-      {
-        id: 'gemini-3.7-flash',
-        name: 'Gemini 3.7 Flash',
-        role: 'Standard Link Extraction, Summaries & Deep Thinking RAG',
-        whenUsed: 'Triggered for single link deep extraction, structured TL;DR summaries, key takeaway bullets, code blocks, and Ask Repo conversational queries.',
-        tier: 'Balanced Flash',
-        status: (this.modelStats['gemini-3.7-flash']?.errors || 0) > 3 ? 'degraded' : 'healthy',
-        usageCount: modelBreakdown['gemini-3.7-flash'] || 0,
-        estimatedCostUsd: modelCostBreakdown['gemini-3.7-flash'] || 0,
-        costPer1kTokens: '$0.00025 / 1k tokens',
-        avgLatencyMs:
-          (this.modelStats['gemini-3.7-flash']?.requests || 0) > 0
-            ? Math.round(
-                this.modelStats['gemini-3.7-flash'].totalLatencyMs /
-                  this.modelStats['gemini-3.7-flash'].requests
-              )
-            : 740,
-      },
-      {
-        id: 'gemini-flash-latest',
-        name: 'Gemini Flash Latest',
-        role: 'High-Demand & Failover Secondary Tier',
-        whenUsed: 'Triggered automatically as a resilient secondary fallback when primary Flash instances encounter temporary rate limits or 503 load.',
-        tier: 'Balanced Flash',
-        status: 'standby',
-        usageCount: modelBreakdown['gemini-flash-latest'] || 0,
-        estimatedCostUsd: modelCostBreakdown['gemini-flash-latest'] || 0,
-        costPer1kTokens: '$0.00025 / 1k tokens',
-        avgLatencyMs:
-          (this.modelStats['gemini-flash-latest']?.requests || 0) > 0
-            ? Math.round(
-                this.modelStats['gemini-flash-latest'].totalLatencyMs /
-                  this.modelStats['gemini-flash-latest'].requests
-              )
-            : 680,
-      },
-      {
-        id: 'gemini-3.1-pro-preview',
-        name: 'Gemini 3.1 Pro Preview',
-        role: 'Advanced Multi-Document Synthesis & Mathematical Logic',
-        whenUsed: 'Triggered for complex multi-repository clustering, research paper cross-citation extraction, and advanced reasoning tasks.',
-        tier: 'Deep Reasoning Pro',
-        status: 'healthy',
-        usageCount: modelBreakdown['gemini-3.1-pro-preview'] || 0,
-        estimatedCostUsd: modelCostBreakdown['gemini-3.1-pro-preview'] || 0,
-        costPer1kTokens: '$0.0025 / 1k tokens',
-        avgLatencyMs:
-          (this.modelStats['gemini-3.1-pro-preview']?.requests || 0) > 0
-            ? Math.round(
-                this.modelStats['gemini-3.1-pro-preview'].totalLatencyMs /
-                  this.modelStats['gemini-3.1-pro-preview'].requests
-              )
-            : 1420,
-      },
-    ];
+    const activeModels: ModelOrchestratorStats['activeModels'] = [];
+    const seen = new Set<string>();
+    for (const role of ['fast', 'standard', 'reasoning'] as const) {
+      const primary = config?.roles[role][0];
+      if (!primary || seen.has(primary.model)) continue;
+      seen.add(primary.model);
+      const stat = this.modelStats[primary.model];
+      activeModels.push({
+        id: primary.model,
+        name: `${primary.model} (${primary.provider})`,
+        role: ROLE_CARDS[role].role,
+        whenUsed: ROLE_CARDS[role].whenUsed,
+        tier: ROLE_CARDS[role].tier,
+        status: (stat?.errors || 0) > 3 ? 'degraded' : 'healthy',
+        usageCount: modelBreakdown[primary.model] || 0,
+        estimatedCostUsd: modelCostBreakdown[primary.model] || 0,
+        avgLatencyMs: stat && stat.requests > 0 ? Math.round(stat.totalLatencyMs / stat.requests) : 0,
+      });
+    }
 
     return {
       totalRequests: totalReqs,

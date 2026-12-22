@@ -14,10 +14,14 @@ const RAW_FETCH_ALLOWLIST: Record<string, number> = {
   'server/outboundUrlPolicy.ts': 1,
 };
 
+// Every AI provider client is built in one module, with a timeout and no
+// SDK retries (the orchestrator owns retries so each attempt is metered).
 const NETWORK_SDK_ALLOWLIST: Record<string, number> = {
-  'server.ts': 1,
-  'server/mcpServer.ts': 1,
+  'server/ai/providers.ts': 4,
 };
+const PROVIDER_CLIENT_PATTERN =
+  /\bnew\s+GoogleGenAI\s*\(|\bcreate(?:GoogleGenerativeAI|Google|OpenAI|Anthropic|OpenAICompatible|Gateway)\s*\(/g;
+const PROVIDER_PACKAGE_PATTERN = /from\s+['"](?:@ai-sdk\/[^'"]+|@google\/genai|@openrouter\/[^'"]+|ollama[^'"]*)['"]/g;
 
 function typescriptFiles(directory: string): string[] {
   return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
@@ -47,10 +51,20 @@ describe('server outbound network inventory', () => {
     const counts: Record<string, number> = {};
 
     for (const file of files) {
-      const count = [...fs.readFileSync(file, 'utf8').matchAll(/\bnew\s+GoogleGenAI\s*\(/g)].length;
+      const count = [...fs.readFileSync(file, 'utf8').matchAll(PROVIDER_CLIENT_PATTERN)].length;
       if (count > 0) counts[path.relative(root, file)] = count;
     }
 
     expect(counts).toEqual(NETWORK_SDK_ALLOWLIST);
+  });
+
+  it('imports provider SDK packages only in the provider module', () => {
+    const root = process.cwd();
+    const files = [path.join(root, 'server.ts'), ...typescriptFiles(path.join(root, 'server'))];
+    const importers = files
+      .filter((file) => fs.readFileSync(file, 'utf8').match(PROVIDER_PACKAGE_PATTERN) !== null)
+      .map((file) => path.relative(root, file));
+
+    expect(importers).toEqual(['server/ai/providers.ts']);
   });
 });

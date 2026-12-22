@@ -17,6 +17,14 @@ import { classifyEndpointPolicy, type RequestContext } from '../server/securityB
 import { HybridSearchEngine } from '../server/hybridSearch';
 import { getPersistedOrchestratorStats } from '../server/orchestratorStats';
 import { ModelOrchestrator } from '../server/modelOrchestrator';
+import { resolveAiConfig } from '../server/ai/config';
+import { createAiRuntime } from '../server/ai/providers';
+import { AutoTagSchema } from '../server/ai/schemas';
+import { MockLanguageModelV4 } from 'ai/test';
+import { APICallError } from 'ai';
+
+// The model catalog follows the configured provider; these tests use Google's preset.
+const googleConfig = resolveAiConfig({ GEMINI_API_KEY: 'fixture' });
 
 const cleanups: Array<() => void> = [];
 function database(): OmniLinkDB {
@@ -175,7 +183,7 @@ describe('AI quota admission and accounting', () => {
     const db = database();
     const workspaceId = 'workspace-1';
     db.ensureWorkspace(workspaceId);
-    const model = 'gemini-3.7-flash';
+    const model = 'gemini-helium';
     const base = {
       workspaceId, model, operation: 'qa', actorId: 'service-1', source: 'test',
       inputTokens: 12, outputTokens: 3, weightedUnits: 15, createdAt: '2026-12-01T00:00:00.000Z',
@@ -186,7 +194,7 @@ describe('AI quota admission and accounting', () => {
     db.recordAiUsage({ ...base, id: 'reserved', status: 'reserved' });
     db.recordAiUsage({ ...base, id: 'future', status: 'completed', createdAt: '2027-01-01T00:00:00.000Z' });
     const ledger = vi.spyOn(db, 'getAiUsage');
-    const stats = getPersistedOrchestratorStats(db, workspaceId, ModelOrchestrator.getStats(), new Date('2026-12-12T00:00:00.000Z'));
+    const stats = getPersistedOrchestratorStats(db, workspaceId, ModelOrchestrator.getStats(googleConfig), new Date('2026-12-12T00:00:00.000Z'));
     expect(ledger).not.toHaveBeenCalled();
     expect(stats).toMatchObject({ totalRequests: 40, failureCount: 20, successCount: 20,
       modelBreakdown: { [model]: 40 }, taskBreakdown: { qa: 40 } });
@@ -214,7 +222,7 @@ describe('AI quota admission and accounting', () => {
     expect(db.getAiUsageTotal('workspace-1', since)).toBe(10);
     expect(db.getAiUsageBalance('workspace-1', since)).toEqual({ used: 10, reserved: 10 });
     expect(db.getAiUsageCommittedTotal('workspace-1', since)).toBe(20);
-    const catalog = ModelOrchestrator.getStats();
+    const catalog = ModelOrchestrator.getStats(googleConfig);
     // Seed shared telemetry to prove neither populated nor empty workspaces expose it.
     catalog.totalRequests = 99;
     catalog.totalEstimatedCostUsd = 12;
@@ -238,11 +246,11 @@ describe('AI quota admission and accounting', () => {
     const db = database();
     db.ensureWorkspace('workspace-1');
     const engine = new HybridSearchEngine(db);
-    const provider = { models: { embedContent: vi.fn() } } as any;
+    const provider = { profile: 'gemini-embedding-001', model: 'gemini-embedding-001', embed: vi.fn() };
     const permit = createServiceAiPermit(context, db, 'embedding-query', 'test', 1, 1);
     await expect(runWithAiUsagePermit(permit, () => engine.search('query requiring tokens', provider, {}, 'workspace-1')))
       .rejects.toBeInstanceOf(AiQuotaExceededError);
-    expect(provider.models.embedContent).not.toHaveBeenCalled();
+    expect(provider.embed).not.toHaveBeenCalled();
 
     const indexingPermit = createServiceAiPermit(context, db, 'embedding-indexing', 'test', 1, 1);
     await expect(runWithAiUsagePermit(indexingPermit, () => engine.indexLink({
@@ -251,6 +259,95 @@ describe('AI quota admission and accounting', () => {
       isArchived: false, readStatus: 'unread', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
       readingTimeMinutes: 1, aiScore: 1,
     } as any, provider, 'workspace-1'))).rejects.toBeInstanceOf(AiQuotaExceededError);
-    expect(provider.models.embedContent).not.toHaveBeenCalled();
+    expect(provider.embed).not.toHaveBeenCalled();
+  });
+
+  it('charges a reply that arrives in the wrong format before falling back', async () => {
+    const db = database();
+    db.ensureWorkspace('workspace-1');
+    const config = resolveAiConfig({ OMNILINK_AI_PROVIDER: 'anthropic', ANTHROPIC_API_KEY: 'k' })!;
+    const reply = 'Sure! Here are some tags: rust, async.';
+    const model = new MockLanguageModelV4({
+      doGenerate: {
+        content: [{ type: 'text', text: reply }],
+        finishReason: { unified: 'stop', raw: 'stop' },
+        usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } },
+        warnings: [],
+      } as any,
+    });
+    const ai = createAiRuntime(config, () => ({ languageModel: () => model }));
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const permit = createServiceAiPermit(context, db, 'auto-tag', 'test', 1000, 1);
+
+    const result = await runWithAiUsagePermit(permit, () =>
+      ModelOrchestrator.executeStructuredPrompt(ai, { taskType: 'auto_tagging' }, 'Tag this bookmark', AutoTagSchema));
+
+    expect(result.data).toBeNull();
+    const since = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1)).toISOString();
+    // One completed attempt per model in the fast chain (Haiku only), charged for prompt and reply.
+    const completed = db.getAiUsage('workspace-1').filter((row) => row.status === 'completed');
+    expect(completed).toHaveLength(1);
+    expect(completed[0].outputTokens).toBe(Math.ceil(reply.length / 4));
+    expect(db.getAiUsageBalance('workspace-1', since).used).toBeGreaterThan(0);
+  });
+
+  it('charges an attempt that timed out, but not one the provider rejected', async () => {
+    const db = database();
+    db.ensureWorkspace('workspace-1');
+    const config = resolveAiConfig({ OMNILINK_AI_PROVIDER: 'anthropic', ANTHROPIC_API_KEY: 'k' })!;
+    const timeout = Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+    const rejected = new APICallError({ message: 'invalid key', url: 'u', requestBodyValues: {}, statusCode: 401, isRetryable: false });
+    const errors = [timeout, rejected];
+    const ai = {
+      config,
+      embedder: null,
+      generator: { generate: vi.fn(async () => { throw errors.shift(); }) },
+    } as any;
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const permit = createServiceAiPermit(context, db, 'auto-tag', 'test', 100_000, 1);
+
+    // The reasoning chain is Sonnet then Haiku: the timeout falls back, the 401 ends the chain.
+    await runWithAiUsagePermit(permit, () =>
+      ModelOrchestrator.executeStructuredPrompt(ai, { taskType: 'deep_reasoning' }, 'Tag this bookmark', AutoTagSchema));
+
+    // Each attempt also leaves a released reservation row; compare the charges only.
+    const rows = db.getAiUsage('workspace-1').filter((row) => row.status !== 'released');
+    const byModel = Object.fromEntries(rows.map((row) => [row.model, row]));
+    expect(byModel['claude-sonnet-5-6']).toMatchObject({ status: 'completed', outputTokens: 8_000 });
+    expect(byModel['claude-haiku-5-5']).toMatchObject({ status: 'failed', outputTokens: 0 });
+    const since = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1)).toISOString();
+    expect(db.getAiUsageBalance('workspace-1', since).used).toBeGreaterThan(0);
+  });
+
+  it('charges an embedding call that timed out', async () => {
+    const db = database();
+    db.ensureWorkspace('workspace-1');
+    const engine = new HybridSearchEngine(db);
+    const timeout = Object.assign(new Error('aborted'), { name: 'TimeoutError' });
+    const embedder = { profile: 'openai:text-embedding-3-small', model: 'text-embedding-3-small', embed: vi.fn(async () => { throw timeout; }) };
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const permit = createServiceAiPermit(context, db, 'embedding-query', 'test', 1000, 1);
+
+    await runWithAiUsagePermit(permit, () => engine.generateEmbedding('a query worth embedding', embedder));
+
+    const charged = db.getAiUsage('workspace-1').filter((row) => row.status === 'completed');
+    expect(charged).toHaveLength(1);
+    expect(charged[0].model).toBe('text-embedding-3-small');
+  });
+
+  it('weights the default Gemini models by their relative price', async () => {
+    const db = database();
+    db.ensureWorkspace('workspace-1');
+    const permit = createServiceAiPermit(context, db, 'weights', 'test', 100_000, 1);
+    await runWithAiUsagePermit(permit, async () => {
+      for (const model of ['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']) {
+        const reservationId = beginAiProviderAttempt({ model, inputCharacters: 400 });
+        recordAiProviderAttempt({ model, inputCharacters: 400, status: 'completed', attempt: 1, reservationId });
+      }
+    });
+
+    const units = Object.fromEntries(db.getAiUsage('workspace-1')
+      .filter((row) => row.status === 'completed').map((row) => [row.model, row.weightedUnits]));
+    expect(units).toEqual({ 'gemini-helium': 200, 'gemini-3.5-flash-lite': 50, 'gemini-3.1-flash-lite': 50 });
   });
 });
