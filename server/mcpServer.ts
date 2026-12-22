@@ -4,7 +4,8 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { LOCAL_WORKSPACE_ID, omniDb } from './db.js';
 import { hybridSearchEngine } from './hybridSearch.js';
-import { configuredAi } from './ai/index.js';
+import { configuredAi, setAiSettingsSource } from './ai/index.js';
+import { loadAiSettings } from './aiSettingsRoutes.js';
 import { ModelOrchestrator } from './modelOrchestrator.js';
 import { ReadabilityService } from './readabilityService.js';
 import { LinkItem, LinkSummary, PlatformType } from '../src/types.js';
@@ -61,6 +62,8 @@ function detectPlatform(url: string): PlatformType {
 export function createOmniLinkMcpServer(options: OmniLinkMcpServerOptions = {}): McpServer {
   const mode = (process.env.OMNILINK_MODE ?? 'local').trim().toLowerCase();
   if (mode === 'multi-user') loadRuntimeConfig(process.env);
+  // Follow choices saved in the web app's settings screen, without a restart.
+  else setAiSettingsSource(() => loadAiSettings(omniDb));
   const serviceToken = options.serviceToken === undefined
     ? resolveMcpServiceToken()
     : (typeof options.serviceToken === 'string' ? options.serviceToken.trim() || null : null);

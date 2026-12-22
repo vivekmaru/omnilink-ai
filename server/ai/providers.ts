@@ -106,10 +106,12 @@ export function buildClient(provider: ProviderId, config: AiConfig, fetchImpl?: 
  * bookmark text and prompts, so never log the error object itself.
  */
 export function describeProviderError(err: unknown): string {
+  // Addresses are dropped because OLLAMA_BASE_URL may contain a password.
+  const text = (message: string) => message.replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, '[address]').slice(0, 300);
   if (APICallError.isInstance(err)) {
-    return `${err.name} (status ${err.statusCode ?? 'none'}): ${err.message.slice(0, 300)}`;
+    return `${err.name} (status ${err.statusCode ?? 'none'}): ${text(err.message)}`;
   }
-  if (err instanceof Error) return `${err.name}: ${err.message.slice(0, 300)}`;
+  if (err instanceof Error) return `${err.name}: ${text(err.message)}`;
   return 'Unknown provider error';
 }
 
@@ -127,6 +129,23 @@ export class UnusableOutputError extends Error {
     this.name = 'UnusableOutputError';
     this.outputCharacters = outputCharacters;
   }
+}
+
+/** A provider failure in plain words for the settings screen, without provider text. */
+export function explainProviderError(err: unknown): string {
+  if (err instanceof UnusableOutputError) return err.message;
+  if (APICallError.isInstance(err)) {
+    const status = err.statusCode;
+    if (status === undefined) return 'Couldn’t connect to the provider.';
+    if (status === 401 || status === 403) return `The provider rejected the key (${status}).`;
+    if (status === 404) return 'The provider doesn’t have this model (404).';
+    if (status === 429) return 'The provider’s rate limit or credit is used up (429).';
+    if (status >= 500) return `The provider is overloaded or down (${status}).`;
+    return `The provider refused the request (${status}). The server log has the reason.`;
+  }
+  const name = (err as { name?: string } | null)?.name;
+  if (name === 'TimeoutError' || name === 'AbortError') return 'No answer within the time limit.';
+  return 'The call failed. The server log has the reason.';
 }
 
 /**

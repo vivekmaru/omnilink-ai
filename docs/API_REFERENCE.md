@@ -191,7 +191,28 @@ Inspect real-time vector embedding index telemetry.
   ```
 
 ### `POST /api/ai/embeddings/reindex`
-Trigger background re-indexing of all bookmarks missing dense vector embeddings.
+Index every bookmark that has no vector from the current embedding model. The response waits for the run to end. Send `{"background": true}` to get `202` at once and poll `GET /api/ai/embeddings/status`, where `indexing` is true during a run.
+
+### `GET /api/settings/ai`
+The provider, models and embedding model in use, which fields an environment variable fixes (`locked`), which providers have a key, and a `revision` to send back when saving. Keys and server addresses are never returned. Multi-user servers return only `{ "editable": false }`.
+
+### `PUT /api/settings/ai`
+Save a choice. Local mode only; multi-user servers return `403` and use the environment. Requires `Content-Type: application/json`.
+- **Request Body**:
+  ```json
+  {
+    "revision": "3f1c9a0b7d2e4c55",
+    "provider": "anthropic",
+    "models": { "fast": "", "standard": "", "reasoning": "claude-sonnet-5-6" },
+    "embedding": "google:gemini-embedding-001"
+  }
+  ```
+- `provider` is `google`, `openai`, `anthropic`, `ollama`, `openrouter` or `none`. An empty model uses the provider's default. `embedding` is `provider:model` or `none`.
+- `revision` must match the latest `GET`; otherwise the settings changed in the meantime and the answer is `409`.
+- A choice that cannot work, such as a provider without a key, returns `400` and changes nothing. Changing to another embedding model starts re-indexing.
+
+### `POST /api/settings/ai/test`
+Takes the same body without `revision`, saves nothing, and makes one small call to each distinct model. Your provider may charge for them. Returns `results` with `target`, `model`, `ok`, `seconds` and `error`.
 
 ---
 

@@ -1,17 +1,21 @@
 /**
  * Live check of the configured AI provider: one structured call per response
- * schema and one embedding. It reads the same environment as the server, so
- * run it with the settings you deploy:
+ * schema and one embedding. It uses the same environment and saved settings as
+ * the server, so run it from the folder the server runs in:
  *
  *   npm run check:ai
  *
  * It follows each role's fallback models as the app does. It prints only the
- * result, model, time and a short error. It never prints
- * keys, prompts or replies. Each call is billed by the provider as usual.
+ * result, model, time and a short error, never keys, prompts or replies. Each
+ * call is billed by the provider as usual.
  */
 import 'dotenv/config';
 import { z } from 'zod';
+import Database from 'better-sqlite3';
+import fs from 'node:fs';
+import path from 'node:path';
 import { AiConfigError, resolveAiConfig } from '../server/ai/config';
+import { parseStoredSettings, withSavedSettings, type AiSettings } from '../server/ai/settings';
 import { createAiRuntime, describeProviderError, type GenerateRequest } from '../server/ai/providers';
 import { attemptTimeoutMs, isTransientProviderError } from '../server/modelOrchestrator';
 import {
@@ -32,10 +36,25 @@ const CHECKS: Array<{ name: string; role: 'fast' | 'standard' | 'reasoning'; sch
   { name: 'ask', role: 'reasoning', schema: AskAnswerSchema, prompt: `Using only this bookmark, answer: what does it cover?\n[ID: a] ${SAMPLE}` },
 ];
 
+/** Choices saved in the settings screen, read without creating or changing the database. */
+function savedSettings(): AiSettings | null {
+  const file = path.join(process.cwd(), 'data', 'omnilink.db');
+  if (process.env.OMNILINK_MODE?.trim().toLowerCase() === 'multi-user' || !fs.existsSync(file)) return null;
+  const db = new Database(file, { readonly: true });
+  try {
+    const row = db.prepare("SELECT value FROM app_settings WHERE key = 'ai'").get() as { value: string } | undefined;
+    return parseStoredSettings(row?.value ?? null);
+  } catch {
+    return null; // A database from before saved settings existed.
+  } finally {
+    db.close();
+  }
+}
+
 async function main(): Promise<number> {
   let config;
   try {
-    config = resolveAiConfig(process.env);
+    config = resolveAiConfig(withSavedSettings(process.env, savedSettings()));
   } catch (err) {
     console.error(`Configuration error: ${err instanceof AiConfigError ? err.message : String(err)}`);
     return 1;

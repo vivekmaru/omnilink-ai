@@ -26,6 +26,8 @@ describe('AI models settings', () => {
     container = document.body.appendChild(document.createElement('div'));
     root = createRoot(container);
     vi.spyOn(ApiService, 'getAiUsage').mockResolvedValue({ used: 0, limit: null, remaining: null });
+    // The settings form has its own tests; keep it to one line here.
+    vi.spyOn(ApiService, 'getAiSettings').mockResolvedValue({ editable: false } as any);
   });
 
   afterEach(() => {

@@ -84,6 +84,10 @@ export function classifyEndpointPolicy(req: Request): EndpointPolicy {
   if (path.startsWith('/api/ai/')) {
     return path.includes('/embeddings/reindex') ? 'repository:admin' : 'ai:execute';
   }
+  // Before the generic rules: changing the AI provider is an owner decision.
+  if (path.startsWith('/api/settings/')) {
+    return req.method === 'GET' || req.method === 'HEAD' ? 'repository:read' : 'repository:admin';
+  }
   if (path.startsWith('/api/auth/tokens')) return 'repository:admin';
   if (path === '/api/auth/session' || path === '/auth/session') return 'repository:read';
   if (path === '/auth/logout' || path === '/api/auth/logout') return 'repository:read';

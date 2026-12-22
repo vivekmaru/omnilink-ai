@@ -162,7 +162,7 @@ export interface RssFeed {
   description?: string;
   category: string;
   defaultTags: string[];
-  autoAiExtract: boolean;  // Automatically trigger Gemini TL;DR on incoming items
+  autoAiExtract: boolean;  // Automatically trigger AI TL;DR on incoming items
   pollIntervalMinutes: number;
   enabled: boolean;
   faviconUrl?: string;
@@ -311,12 +311,54 @@ export interface HybridSearchResponse {
   results: HybridSearchMatch[];
 }
 
+export type AiProviderId = 'google' | 'openai' | 'anthropic' | 'ollama' | 'openrouter';
+
+/** What the AI settings screen saves. Keys are never part of it. */
+export interface AiSettingsChoice {
+  provider: AiProviderId | 'none';
+  /** Empty means the provider's default model for that job. */
+  models: Record<AiRole, string>;
+  /** "provider:model", or "none" for keyword matching. */
+  embedding: string;
+}
+
+export interface AiSettingsView extends AiSettingsChoice {
+  editable: true;
+  /** Sent back on save, so an outdated page cannot undo a newer choice. */
+  revision: string;
+  /** Environment variable that fixes each field, when one is set. */
+  locked: { provider?: string; models: Partial<Record<AiRole, string>>; embedding?: string };
+  providers: {
+    id: AiProviderId;
+    ready: boolean;
+    keyVariable: string | null;
+    defaults: Record<AiRole, string> | null;
+    embedding: string | null;
+  }[];
+  active: { roles: Record<AiRole, string[]>; embedding: string | null } | null;
+  error: string | null;
+  warning: string | null;
+}
+
+/** On a shared server only the administrator sees and sets the provider. */
+export type AiSettingsResponse = AiSettingsView | { editable: false };
+
+export interface AiTestResult {
+  target: 'text' | 'embedding';
+  model: string;
+  ok: boolean;
+  seconds: number;
+  error?: string;
+}
+
 export interface EmbeddingsStatusResponse {
   total: number;
   indexed: number;
   unindexed: number;
   percentage: number;
   model: string;
+  /** A background run is in progress. Missing on older servers. */
+  indexing?: boolean;
 }
 
 

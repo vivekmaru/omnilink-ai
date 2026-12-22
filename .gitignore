@@ -46,6 +46,9 @@ scratch/
 .antigravity/
 .impeccable/
 
+# Per-session working notes
+docs/checkpoints/
+
 # Operating System & IDE Files
 .DS_Store
 .DS_Store?

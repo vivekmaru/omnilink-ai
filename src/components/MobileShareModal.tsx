@@ -229,7 +229,7 @@ export const MobileShareModal: React.FC<MobileShareModalProps> = ({
                   <div className="p-3.5 rounded-lg bg-black/[0.02] dark:bg-white/[0.02] border border-black/10 dark:border-white/10 flex items-start gap-3">
                     <span className="w-5 h-5 rounded-full bg-accent/15 text-accent font-bold text-xs flex items-center justify-center shrink-0 mt-0.5">3</span>
                     <div>
-                      <strong>Background Extraction:</strong> The Web Share Target extracts the URL, runs Gemini Flash categorization, and syncs to your repository instantly.
+                      <strong>Background Extraction:</strong> The Web Share Target extracts the URL, adds tags and a category, and syncs to your repository instantly.
                     </div>
                   </div>
                 </div>

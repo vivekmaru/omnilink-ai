@@ -67,7 +67,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
             </h3>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Gemini 3.7 Flash analyzes links, summaries, and code snippets to discover high-level knowledge domains.
+            AI groups your links into topics using their titles, summaries and code snippets.
           </p>
         </div>
 
@@ -92,7 +92,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
         >
           <div className="w-8 h-8 border-2 border-accent/30 border-t-accent rounded-full animate-spin mx-auto mb-4" />
           <div className="text-base font-semibold text-slate-900 dark:text-ink">
-            Synthesizing Knowledge Domains with Gemini 3.7 Flash...
+            Grouping your links into topics…
           </div>
           <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">
             Correlating Reddit discussions, GitHub repos, reels, and research papers
@@ -116,7 +116,7 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
               No Semantic Clusters Generated Yet
             </h4>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Click below to let Gemini analyze your repository and cluster items into intelligent thematic graphs.
+              Group your saved links into topics with AI.
             </p>
           </div>
           <button

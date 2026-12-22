@@ -265,6 +265,13 @@ export class OmniLinkDB {
       INSERT OR IGNORE INTO workspaces (id, name, created_at, updated_at)
       VALUES ('local-default', 'Local workspace', datetime('now'), datetime('now'));
 
+      -- App-wide choices made in the settings screen. Never holds secrets.
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS local_library_bootstrap (
         id INTEGER PRIMARY KEY CHECK (id = 1)
       );
@@ -1433,6 +1440,18 @@ export class OmniLinkDB {
       WHERE id = ? AND user_id = ? AND workspace_id = ? AND revoked_at IS NULL
     `).run(new Date().toISOString(), id, userId, workspaceId);
     return info.changes > 0;
+  }
+
+  getAppSetting(key: string): string | null {
+    const row = this.db.prepare<[string], { value: string }>('SELECT value FROM app_settings WHERE key = ?').get(key);
+    return row?.value ?? null;
+  }
+
+  setAppSetting(key: string, value: string): void {
+    this.db.prepare(`
+      INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    `).run(key, value, new Date().toISOString());
   }
 
   recordAiUsage(input: Omit<AiUsageRecord, 'createdAt'> & { createdAt?: string }): AiUsageRecord {

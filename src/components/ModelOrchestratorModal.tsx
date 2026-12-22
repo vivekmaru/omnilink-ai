@@ -6,6 +6,7 @@ import {
   ModelTaskType,
 } from '../types';
 import { ApiService } from '../services/api';
+import { AiSettingsForm } from './AiSettingsForm';
 
 interface ModelOrchestratorModalProps {
   isOpen: boolean;
@@ -110,8 +111,8 @@ export const ModelOrchestratorModal: React.FC<ModelOrchestratorModalProps> = ({
     { id: 'simulator', label: 'Simulator' },
   ] as const;
 
+  // Only for models with a known price; others show no estimate at all.
   const formatCost = (cost: number) => {
-    if (!cost || cost === 0) return '$0.0000';
     if (cost < 0.0001) return '< $0.0001';
     return `$${cost.toFixed(4)}`;
   };
@@ -193,7 +194,9 @@ export const ModelOrchestratorModal: React.FC<ModelOrchestratorModalProps> = ({
                   {!persistedAttempts && (
                     <>
                       <div><dt className="text-[var(--ink-muted)]">Average time</dt><dd className="font-semibold">{stats.avgLatencyMs} ms</dd></div>
-                      <div><dt className="text-[var(--ink-muted)]">Estimated cost</dt><dd className="font-semibold">{formatCost(stats.totalEstimatedCostUsd)}</dd></div>
+                      {stats.totalEstimatedCostUsd > 0 && (
+                        <div><dt className="text-[var(--ink-muted)]">Estimated cost</dt><dd className="font-semibold">{formatCost(stats.totalEstimatedCostUsd)}</dd></div>
+                      )}
                     </>
                   )}
                 </dl>
@@ -215,8 +218,10 @@ export const ModelOrchestratorModal: React.FC<ModelOrchestratorModalProps> = ({
             ))}
           </div>
 
+          {activeTab === 'models' && <AiSettingsForm onSaved={() => void fetchStats()} />}
+
           {activeTab === 'models' && stats && (
-            <ul className="divide-y divide-ink/10">
+            <ul aria-label="Current models" className="divide-y divide-ink/10">
               {stats.activeModels.map(model => (
                 <li key={model.id} className="py-4">
                   <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
@@ -224,14 +229,15 @@ export const ModelOrchestratorModal: React.FC<ModelOrchestratorModalProps> = ({
                     {model.usageCount > 0 && (
                       <span className="tabular-nums text-accent">
                         {model.usageCount.toLocaleString()} {persistedAttempts ? 'attempt' : 'call'}{model.usageCount === 1 ? '' : 's'}
-                        {!persistedAttempts && <> · {model.avgLatencyMs} ms avg · {formatCost(model.estimatedCostUsd)} est.</>}
+                        {!persistedAttempts && <> · {model.avgLatencyMs} ms avg</>}
+                        {!persistedAttempts && model.estimatedCostUsd > 0 && <> · {formatCost(model.estimatedCostUsd)} est.</>}
                       </span>
                     )}
                   </div>
                   <p className="mt-1 leading-relaxed text-[var(--ink-muted)]">{model.role}</p>
                 </li>
               ))}
-              {!stats.activeModels.length && <li className="py-4">No models listed.</li>}
+              {!stats.activeModels.length && <li className="py-4 text-[var(--ink-muted)]">No AI models in use.</li>}
             </ul>
           )}
 
@@ -251,7 +257,7 @@ export const ModelOrchestratorModal: React.FC<ModelOrchestratorModalProps> = ({
                   </div>
                   {!persistedAttempts && (
                     <p className="tabular-nums text-[var(--ink-muted)]">
-                      {log.latencyMs} ms{log.estimatedCostUsd != null && ' · ' + formatCost(log.estimatedCostUsd) + ' est.'}
+                      {log.latencyMs} ms{!!log.estimatedCostUsd && ' · ' + formatCost(log.estimatedCostUsd) + ' est.'}
                     </p>
                   )}
                 </li>
