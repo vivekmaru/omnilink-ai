@@ -49,7 +49,8 @@ omnilink-ai/
 │   ├── securityBoundary.ts     # Endpoint policies and workspace context
 │   ├── db.ts                   # SQLite schema, migrations, and workspace queries
 │   ├── hybridSearch.ts         # Embeddings, cosine similarity, and rank fusion
-│   ├── modelOrchestrator.ts    # Gemini model selection and fallbacks
+│   ├── ai/                     # Provider config, AI SDK clients and response schemas
+│   ├── modelOrchestrator.ts    # Role routing, retries and fallbacks across providers
 │   ├── aiUsage.ts              # Workspace AI admission and usage tracking
 │   ├── readabilityService.ts   # Article extraction and Markdown snapshots
 │   ├── outboundUrlPolicy.ts    # Shared controls for outbound fetches

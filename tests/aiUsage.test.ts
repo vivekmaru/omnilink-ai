@@ -17,6 +17,10 @@ import { classifyEndpointPolicy, type RequestContext } from '../server/securityB
 import { HybridSearchEngine } from '../server/hybridSearch';
 import { getPersistedOrchestratorStats } from '../server/orchestratorStats';
 import { ModelOrchestrator } from '../server/modelOrchestrator';
+import { resolveAiConfig } from '../server/ai/config';
+
+// The model catalog follows the configured provider; these tests use Google's preset.
+const googleConfig = resolveAiConfig({ GEMINI_API_KEY: 'fixture' });
 
 const cleanups: Array<() => void> = [];
 function database(): OmniLinkDB {
@@ -186,7 +190,7 @@ describe('AI quota admission and accounting', () => {
     db.recordAiUsage({ ...base, id: 'reserved', status: 'reserved' });
     db.recordAiUsage({ ...base, id: 'future', status: 'completed', createdAt: '2027-01-01T00:00:00.000Z' });
     const ledger = vi.spyOn(db, 'getAiUsage');
-    const stats = getPersistedOrchestratorStats(db, workspaceId, ModelOrchestrator.getStats(), new Date('2026-12-12T00:00:00.000Z'));
+    const stats = getPersistedOrchestratorStats(db, workspaceId, ModelOrchestrator.getStats(googleConfig), new Date('2026-12-12T00:00:00.000Z'));
     expect(ledger).not.toHaveBeenCalled();
     expect(stats).toMatchObject({ totalRequests: 40, failureCount: 20, successCount: 20,
       modelBreakdown: { [model]: 40 }, taskBreakdown: { qa: 40 } });
@@ -214,7 +218,7 @@ describe('AI quota admission and accounting', () => {
     expect(db.getAiUsageTotal('workspace-1', since)).toBe(10);
     expect(db.getAiUsageBalance('workspace-1', since)).toEqual({ used: 10, reserved: 10 });
     expect(db.getAiUsageCommittedTotal('workspace-1', since)).toBe(20);
-    const catalog = ModelOrchestrator.getStats();
+    const catalog = ModelOrchestrator.getStats(googleConfig);
     // Seed shared telemetry to prove neither populated nor empty workspaces expose it.
     catalog.totalRequests = 99;
     catalog.totalEstimatedCostUsd = 12;
@@ -238,11 +242,11 @@ describe('AI quota admission and accounting', () => {
     const db = database();
     db.ensureWorkspace('workspace-1');
     const engine = new HybridSearchEngine(db);
-    const provider = { models: { embedContent: vi.fn() } } as any;
+    const provider = { profile: 'gemini-embedding-001', model: 'gemini-embedding-001', embed: vi.fn() };
     const permit = createServiceAiPermit(context, db, 'embedding-query', 'test', 1, 1);
     await expect(runWithAiUsagePermit(permit, () => engine.search('query requiring tokens', provider, {}, 'workspace-1')))
       .rejects.toBeInstanceOf(AiQuotaExceededError);
-    expect(provider.models.embedContent).not.toHaveBeenCalled();
+    expect(provider.embed).not.toHaveBeenCalled();
 
     const indexingPermit = createServiceAiPermit(context, db, 'embedding-indexing', 'test', 1, 1);
     await expect(runWithAiUsagePermit(indexingPermit, () => engine.indexLink({
@@ -251,6 +255,6 @@ describe('AI quota admission and accounting', () => {
       isArchived: false, readStatus: 'unread', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
       readingTimeMinutes: 1, aiScore: 1,
     } as any, provider, 'workspace-1'))).rejects.toBeInstanceOf(AiQuotaExceededError);
-    expect(provider.models.embedContent).not.toHaveBeenCalled();
+    expect(provider.embed).not.toHaveBeenCalled();
   });
 });

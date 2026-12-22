@@ -1,7 +1,9 @@
-import { GoogleGenAI } from '@google/genai';
 import { LOCAL_WORKSPACE_ID, OmniLinkDB, omniDb } from './db';
 import { LinkItem } from '../src/types';
 import { TERM_HASH_EMBEDDING_MODEL, termHashVector } from './termHash';
+import { GEMINI_EMBEDDING_PROFILE } from './ai/config';
+import { configuredAi } from './ai';
+import { describeProviderError, type AiEmbedder } from './ai/providers';
 
 export { TERM_HASH_EMBEDDING_MODEL };
 import { AiQuotaExceededError, beginAiProviderAttempt, recordAiProviderAttempt } from './aiUsage';
@@ -22,7 +24,7 @@ export interface HybridSearchOptions {
   minScore?: number;
 }
 
-export const GEMINI_EMBEDDING_MODEL = 'gemini-embedding-001';
+export const GEMINI_EMBEDDING_MODEL = GEMINI_EMBEDDING_PROFILE;
 
 /** A vector and the name of the model that actually produced it. */
 export interface EmbeddingResult {
@@ -35,13 +37,9 @@ export interface EmbeddingResult {
  * different models are not comparable, so search, indexing and coverage
  * counts all key off this one value.
  */
-/** The Gemini key, read the same way by the web server and the MCP process. */
-export function geminiApiKey(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  return env.GEMINI_API_KEY || env.GOOGLE_API_KEY || undefined;
-}
-
-export function embeddingModelFor(providerConfigured: boolean): string {
-  return providerConfigured ? GEMINI_EMBEDDING_MODEL : TERM_HASH_EMBEDDING_MODEL;
+/** The embedding profile the library should be indexed with in this process. */
+export function activeEmbeddingProfile(): string {
+  return configuredAi()?.embedder?.profile ?? TERM_HASH_EMBEDDING_MODEL;
 }
 
 export class HybridSearchEngine {
@@ -52,7 +50,7 @@ export class HybridSearchEngine {
 
   constructor(
     db: OmniLinkDB = omniDb,
-    resolveActiveModel: () => string = () => embeddingModelFor(Boolean(geminiApiKey())),
+    resolveActiveModel: () => string = activeEmbeddingProfile,
   ) {
     this.db = db;
     this.resolveActiveModel = resolveActiveModel;
@@ -118,38 +116,32 @@ export class HybridSearchEngine {
     return score;
   }
 
-  async generateEmbedding(text: string, genAi: GoogleGenAI | null): Promise<number[]> {
-    return (await this.embedText(text, genAi)).vector;
+  async generateEmbedding(text: string, embedder: AiEmbedder | null): Promise<number[]> {
+    return (await this.embedText(text, embedder)).vector;
   }
 
-  // Embed with gemini-embedding-001 (768-d MRL), falling back to term hashing.
+  // Embed with the configured provider, falling back to term hashing.
   // The result names the model that produced the vector, which differs from
   // the requested one whenever the provider call fails.
-  async embedText(text: string, genAi: GoogleGenAI | null): Promise<EmbeddingResult> {
+  async embedText(text: string, embedder: AiEmbedder | null): Promise<EmbeddingResult> {
     if (!text || !text.trim()) {
-      return { vector: new Array(768).fill(0), model: genAi ? GEMINI_EMBEDDING_MODEL : TERM_HASH_EMBEDDING_MODEL };
+      return { vector: new Array(768).fill(0), model: embedder ? embedder.profile : TERM_HASH_EMBEDDING_MODEL };
     }
 
-    if (genAi) {
-      const attempt = { model: GEMINI_EMBEDDING_MODEL, inputCharacters: text.length };
+    if (embedder) {
+      const attempt = { model: embedder.model, inputCharacters: text.length };
       const reservationId = beginAiProviderAttempt(attempt);
       let vector: number[] | undefined;
       try {
-        type Vector = { values?: number[] };
-        const response: { embeddings?: Vector[]; embedding?: Vector } = await genAi.models.embedContent({
-          model: attempt.model,
-          contents: text,
-          config: { outputDimensionality: 768 },
-        });
-        const values = response?.embeddings?.[0]?.values ?? response?.embedding?.values;
+        const values = await embedder.embed(text);
         if (Array.isArray(values) && values.length > 0) vector = values;
       } catch (err) {
         if (err instanceof AiQuotaExceededError) throw err;
-        console.warn('[HybridSearch] Gemini embedding failed, falling back to term hash vector:', err);
+        console.warn(`[HybridSearch] Provider embedding failed, falling back to term hash vector: ${describeProviderError(err)}`);
       } finally {
         recordAiProviderAttempt({ ...attempt, status: vector ? 'completed' : 'failed', attempt: 1, reservationId });
       }
-      if (vector) return { vector, model: GEMINI_EMBEDDING_MODEL };
+      if (vector) return { vector, model: embedder.profile };
     }
 
     // Fallback deterministic pseudo-vector (768-d term frequency hashing) for offline operation
@@ -164,10 +156,10 @@ export class HybridSearchEngine {
   // Index single link embedding in database. A vector from any model other
   // than the active one is discarded: search would never compare against it,
   // and leaving the row missing lets the next background run retry.
-  async indexLink(link: LinkItem, genAi: GoogleGenAI | null, workspaceId: string = LOCAL_WORKSPACE_ID): Promise<boolean> {
+  async indexLink(link: LinkItem, embedder: AiEmbedder | null, workspaceId: string = LOCAL_WORKSPACE_ID): Promise<boolean> {
     try {
       const text = HybridSearchEngine.formatLinkForEmbedding(link);
-      const { vector, model } = await this.embedText(text, genAi);
+      const { vector, model } = await this.embedText(text, embedder);
       if (model !== this.activeEmbeddingModel()) return false;
       this.db.storeEmbedding(link.id, vector, model, text, workspaceId, link.url);
       return true;
@@ -181,7 +173,7 @@ export class HybridSearchEngine {
   // Run background indexing for bookmarks with no vector from the active model.
   // After a model change this re-embeds the library; INSERT OR REPLACE keeps
   // one vector per bookmark, so old-model rows are replaced as it goes.
-  async runBackgroundIndexing(genAi: GoogleGenAI | null, workspaceId: string = LOCAL_WORKSPACE_ID): Promise<{ indexed: number; total: number }> {
+  async runBackgroundIndexing(embedder: AiEmbedder | null, workspaceId: string = LOCAL_WORKSPACE_ID): Promise<{ indexed: number; total: number }> {
     if (this.isIndexing) {
       return { indexed: 0, total: this.db.count(workspaceId) };
     }
@@ -197,7 +189,7 @@ export class HybridSearchEngine {
       for (let i = 0; i < unindexedIds.length; i++) {
         const link = this.db.getLinkById(unindexedIds[i], workspaceId);
         if (!link) continue;
-        if (await this.indexLink(link, genAi, workspaceId)) {
+        if (await this.indexLink(link, embedder, workspaceId)) {
           count++;
           consecutiveFailures = 0;
         } else if (++consecutiveFailures >= HybridSearchEngine.MAX_CONSECUTIVE_INDEX_FAILURES) {
@@ -222,10 +214,10 @@ export class HybridSearchEngine {
     return { indexed: count, total: this.db.count(workspaceId) };
   }
 
-  // HYBRID SEARCH: BM25 Lexical (FTS5) + Dense Vector Semantic (gemini-embedding-001) + Reciprocal Rank Fusion (RRF)
+  // HYBRID SEARCH: BM25 Lexical (FTS5) + Dense Vector Semantic (configured embedding model) + Reciprocal Rank Fusion (RRF)
   async search(
     query: string,
-    genAi: GoogleGenAI | null,
+    embedder: AiEmbedder | null,
     options: HybridSearchOptions = {},
     workspaceId: string = LOCAL_WORKSPACE_ID,
   ): Promise<HybridSearchResult[]> {
@@ -260,7 +252,7 @@ export class HybridSearchEngine {
       // Only compare against vectors from the model that embedded the query.
       // A hash vector scored against neural vectors of the same length gives
       // plausible-looking but meaningless similarities.
-      const query = await this.embedText(trimmedQuery, genAi);
+      const query = await this.embedText(trimmedQuery, embedder);
       queryEmbedding = new Float32Array(query.vector);
 
       const allEmbeddings = this.db.getAllEmbeddings(workspaceId, query.model);

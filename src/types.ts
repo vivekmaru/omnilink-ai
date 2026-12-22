@@ -240,14 +240,17 @@ export type GeminiModelId =
 
 export type ModelThinkingLevel = 'HIGH' | 'LOW' | 'MINIMAL' | 'NONE';
 
+export type AiRole = 'fast' | 'standard' | 'reasoning';
+
 export interface ModelRouteDecision {
   taskType: ModelTaskType;
-  selectedModel: GeminiModelId;
+  role: AiRole;
+  selectedModel: string;
   reason: string;
   thinkingLevel?: ModelThinkingLevel;
   complexityScore: number; // 0-100
   complexityTier: 'Low (Lite)' | 'Medium (Standard)' | 'High (Deep Reasoning)' | 'Ultra (Pro Synthesis)';
-  fallbackChain: GeminiModelId[];
+  fallbackChain: string[];
   isCustomOverride?: boolean;
 }
 
@@ -255,8 +258,8 @@ export interface OrchestrationExecutionTelemetry {
   id: string;
   timestamp: string;
   taskType: ModelTaskType;
-  requestedModel: GeminiModelId;
-  executedModel: GeminiModelId;
+  requestedModel: string;
+  executedModel: string;
   latencyMs: number;
   fallbackUsed: boolean;
   fallbackHops: number;
@@ -279,7 +282,7 @@ export interface ModelOrchestratorStats {
   modelBreakdown: Record<string, number>;
   taskBreakdown: Record<string, number>;
   activeModels: {
-    id: GeminiModelId;
+    id: string;
     name: string;
     role: string;
     whenUsed: string;

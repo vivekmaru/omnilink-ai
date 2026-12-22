@@ -56,9 +56,14 @@ export const MergeLinkSchema = z.object({
   autoAiExtract: z.boolean().optional(),
 });
 
+// Legacy Gemini IDs the web UI still sends.
+const PreferredModelSchema = z.enum([
+  'gemini-3.1-flash-lite', 'gemini-3.7-flash', 'gemini-flash-latest', 'gemini-3.1-pro-preview',
+]);
+
 export const AskRepoSchema = z.object({
   question: z.string().trim().min(1, 'Question text cannot be empty.').max(2000),
-  preferredModel: z.string().optional(),
+  preferredModel: PreferredModelSchema.optional(),
 });
 
 export const HybridSearchSchema = z.object({

@@ -7,15 +7,16 @@ import { parseBackup } from './server/backup';
 import path from 'path';
 import fs from 'fs';
 import { createServer as createViteServer } from 'vite';
-import { GoogleGenAI, Type } from '@google/genai';
 import dotenv from 'dotenv';
 import { RssFeedManager, CURATED_DEV_FEEDS } from './server/rssService';
 import { ModelOrchestrator } from './server/modelOrchestrator';
-import type { GeminiModelId, LinkItem, LinkSummary, PlatformType } from './src/types';
+import type { LinkItem, LinkSummary, PlatformType } from './src/types';
 import { analyzeAndSuggestTags } from './src/services/autoTagging';
 import { normalizeUrl, checkDuplicateInLinks } from './src/utils/url';
 import { DuplicateRestoreUrlError, LOCAL_WORKSPACE_ID, omniDb } from './server/db';
-import { geminiApiKey, hybridSearchEngine } from './server/hybridSearch';
+import { hybridSearchEngine } from './server/hybridSearch';
+import { configuredAi, configuredAiError, type AiEmbedder, type AiRuntime } from './server/ai';
+import { AskAnswerSchema, AutoTagSchema, ClusterListSchema, ExtractionSchema } from './server/ai/schemas';
 import { getPersistedOrchestratorStats } from './server/orchestratorStats';
 import { isWeakExtractedTitle, titleFromUrl } from './server/linkPreview';
 import { ReadabilityService } from './server/readabilityService';
@@ -41,7 +42,6 @@ import { AiQuotaExceededError, createAiAdmissionMiddleware, currentAiUsagePermit
 
 dotenv.config();
 
-const GEMINI_HTTP_TIMEOUT_MS = 30_000;
 const app = express();
 const runtimeConfig = loadRuntimeConfig();
 const authStackPromise = createAuthStack(runtimeConfig, omniDb);
@@ -102,29 +102,16 @@ app.get(['/health', '/api/health'], (req, res) => {
   }
 });
 
-// Lazy Google GenAI Client
-let genAiClient: GoogleGenAI | null = null;
-function getGenAI(): GoogleGenAI | null {
+// AI provider runtime, built once from the environment (see server/ai).
+function getAi(): AiRuntime | null {
   // Repository-only operations (including legacy GET quick share) can use
   // local fallbacks, but must never invoke a paid provider without admission.
   if (runtimeConfig.mode === 'multi-user' && !currentAiUsagePermit()) return null;
-  // Same variables as the MCP process, so both index with the same model.
-  const apiKey = geminiApiKey();
-  if (!apiKey) {
-    return null;
-  }
-  if (!genAiClient) {
-    genAiClient = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        timeout: GEMINI_HTTP_TIMEOUT_MS,
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
-  }
-  return genAiClient;
+  return configuredAi();
+}
+
+function getEmbedder(): AiEmbedder | null {
+  return getAi()?.embedder ?? null;
 }
 
 // Data Directory & Persistence
@@ -526,9 +513,9 @@ app.post('/api/links', validateBody(CreateLinkSchema), async (req, res) => {
     // If auto AI extract is enabled
     if (autoAiExtract !== false) {
       try {
-        const ai = getGenAI();
+        const ai = getAi();
         if (ai) {
-          const aiData = await extractWithGemini(url, title, notes, platform);
+          const aiData = await extractWithAi(url, title, notes, platform);
           if (aiData) {
             // A title explicitly supplied by the user is authoritative.
             extractedTitle = title?.trim() || aiData.title || extractedTitle;
@@ -538,7 +525,6 @@ app.post('/api/links', validateBody(CreateLinkSchema), async (req, res) => {
             extractedSummary = aiData.summary || extractedSummary;
             readingTime = aiData.readingTimeMinutes || readingTime;
             aiScore = aiData.aiScore || aiScore;
-            thumbnailUrl = aiData.thumbnailUrl || thumbnailUrl;
           }
         }
       } catch (aiErr) {
@@ -576,7 +562,7 @@ app.post('/api/links', validateBody(CreateLinkSchema), async (req, res) => {
     // embedding can be indexed later when the user explicitly requests AI
     // enrichment (or when a background job has quota admission).
     if (autoAiExtract !== false) {
-      hybridSearchEngine.indexLink(newLink, getGenAI(), workspaceId).catch((err) => {
+      hybridSearchEngine.indexLink(newLink, getEmbedder(), workspaceId).catch((err) => {
         console.warn('[HybridSearch] Background embedding generation notice:', err);
       });
     }
@@ -661,9 +647,9 @@ app.post('/api/share/quick', async (req, res) => {
 
     // Fast AI Extraction
     try {
-      const ai = getGenAI();
+      const ai = getAi();
       if (ai) {
-        const aiData = await extractWithGemini(url, title, notes, platform);
+        const aiData = await extractWithAi(url, title, notes, platform);
         if (aiData) {
           extractedTitle = title?.trim() || aiData.title || extractedTitle;
           extractedCategory = aiData.category || extractedCategory;
@@ -672,7 +658,6 @@ app.post('/api/share/quick', async (req, res) => {
           extractedSummary = aiData.summary || extractedSummary;
           readingTime = aiData.readingTimeMinutes || readingTime;
           aiScore = aiData.aiScore || aiScore;
-          thumbnailUrl = aiData.thumbnailUrl || thumbnailUrl;
         }
       }
     } catch (e) {
@@ -706,7 +691,7 @@ app.post('/api/share/quick', async (req, res) => {
     saveLinks(workspaceId);
 
     // Trigger background vector indexing & full article snapshot
-    hybridSearchEngine.indexLink(newLink, getGenAI(), workspaceId).catch(() => {});
+    hybridSearchEngine.indexLink(newLink, getEmbedder(), workspaceId).catch(() => {});
     ReadabilityService.extractFromUrl(newLink.url).then((snapshot) => {
       if (snapshot) {
         omniDb.updateLink(newLink.id, { readerSnapshot: snapshot }, workspaceId, newLink.url);
@@ -777,7 +762,7 @@ app.get('/api/share/quick', async (req, res) => {
 
   omniDb.insertLink(newLink, workspaceId);
   saveLinks(workspaceId);
-  hybridSearchEngine.indexLink(newLink, getGenAI(), workspaceId).catch(() => {});
+  hybridSearchEngine.indexLink(newLink, getEmbedder(), workspaceId).catch(() => {});
 
   res.status(201).json({ success: true, message: `Saved: "${newLink.title}"`, link: newLink });
 });
@@ -795,7 +780,7 @@ app.put('/api/links/:id', validateBody(UpdateLinkSchema), (req, res) => {
   saveLinks(workspaceId);
 
   // Re-index updated text embedding in background
-  hybridSearchEngine.indexLink(updated, getGenAI(), workspaceId).catch((err) => {
+  hybridSearchEngine.indexLink(updated, getEmbedder(), workspaceId).catch((err) => {
     console.warn('[HybridSearch] Background update embedding notice:', err);
   });
 
@@ -996,12 +981,12 @@ app.post('/api/links/merge/:id', validateBody(MergeLinkSchema), async (req, res)
     let updatedSummary = existing.summary;
     let updatedAiScore = existing.aiScore;
 
-    // Optional re-extract with Gemini if requested
+    // Optional re-extract with the configured AI provider if requested
     if (autoAiExtract) {
       try {
-        const ai = getGenAI();
+        const ai = getAi();
         if (ai) {
-          const aiData = await extractWithGemini(existing.url, mergedTitle, mergedNotes, existing.platform);
+          const aiData = await extractWithAi(existing.url, mergedTitle, mergedNotes, existing.platform);
           if (aiData) {
             if (aiData.summary) updatedSummary = aiData.summary;
             if (aiData.aiScore) updatedAiScore = aiData.aiScore;
@@ -1033,7 +1018,7 @@ app.post('/api/links/merge/:id', validateBody(MergeLinkSchema), async (req, res)
     saveLinks(workspaceId);
 
     // Re-index embedding in background
-    hybridSearchEngine.indexLink(updatedLink, getGenAI(), workspaceId).catch((err) => {
+    hybridSearchEngine.indexLink(updatedLink, getEmbedder(), workspaceId).catch((err) => {
       console.warn('[HybridSearch] Background merge embedding notice:', err);
     });
 
@@ -1114,8 +1099,8 @@ app.post('/api/links/suggest-tags', async (req, res) => {
       notes: notes || '',
     });
 
-    // 2. High-speed AI auto-tagging via Gemini 3.1 Flash Lite
-    const genAi = getGenAI();
+    // 2. AI auto-tagging on the fast role
+    const genAi = getAi();
     let aiTags: string[] = [];
     let aiCategory: string | undefined;
 
@@ -1129,31 +1114,9 @@ Detected Platform: ${detectedPlatform}
 
 Allowed Categories: Dev & Tech, AI & Machine Learning, Design & UI, Reddit Discussions, Instagram & Social, Tutorials & Guides, Research & Papers, Productivity, Other`;
 
-      const schema = {
-        type: Type.OBJECT,
-        properties: {
-          tags: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description: '4-6 lowercase specific tags',
-          },
-          category: {
-            type: Type.STRING,
-            description: 'One of the allowed categories',
-          },
-          reason: {
-            type: Type.STRING,
-            description: 'Brief reason for classification',
-          },
-        },
-        required: ['tags', 'category'],
-      };
+      const schema = AutoTagSchema;
 
-      const orchResult = await ModelOrchestrator.executeStructuredPrompt<{
-        tags: string[];
-        category: string;
-        reason?: string;
-      }>(
+      const orchResult = await ModelOrchestrator.executeStructuredPrompt(
         genAi,
         {
           taskType: 'auto_tagging',
@@ -1180,7 +1143,7 @@ Allowed Categories: Dev & Tech, AI & Machine Learning, Design & UI, Reddit Discu
           tag,
           confidence: 94,
           matchedIn: 'ai',
-          reason: 'Generated by Gemini 3.1 Flash Lite model orchestration',
+          reason: 'Generated by the configured AI model',
         });
       }
     }
@@ -1188,7 +1151,7 @@ Allowed Categories: Dev & Tech, AI & Machine Learning, Design & UI, Reddit Discu
     res.json({
       suggestedTags: mergedTags.slice(0, 10),
       suggestedCategory: aiCategory
-        ? { category: aiCategory, confidence: 95, reason: 'AI Categorized by Gemini 3.1 Flash Lite' }
+        ? { category: aiCategory, confidence: 95, reason: 'Categorized by the configured AI model' }
         : heuristicResults.suggestedCategory,
       extractedKeywords: heuristicResults.extractedKeywords,
       autoDetectedTitle: heuristicResults.autoDetectedTitle,
@@ -1205,7 +1168,7 @@ Allowed Categories: Dev & Tech, AI & Machine Learning, Design & UI, Reddit Discu
 // GET /api/ai/orchestrator-stats - Real-time Model Routing & Telemetry Stats
 app.get('/api/ai/orchestrator-stats', (req, res) => {
   try {
-    const liveStats = ModelOrchestrator.getStats();
+    const liveStats = ModelOrchestrator.getStats(configuredAi()?.config ?? null);
     // Local mode does not record quota attempts. Multi-user telemetry must
     // always come from the current workspace, including an empty history.
     const stats = runtimeConfig.mode === 'local'
@@ -1251,20 +1214,20 @@ app.post('/api/ai/route-preview', (req, res) => {
       contentLength,
       itemCount,
       preferredModel,
-    });
+    }, configuredAi()?.config ?? null);
     res.json({ success: true, decision });
   } catch (err: any) {
     res.status(500).json({ error: err.message || 'Failed to preview route' });
   }
 });
 
-// --- Helper: Gemini Extraction Engine with Multi-Tier Model Orchestrator ---
-async function extractWithGemini(
+// --- Helper: AI extraction through the multi-tier model orchestrator ---
+async function extractWithAi(
   url: string,
   userTitle?: string,
   userNotes?: string,
   platform?: PlatformType,
-  preferredModel?: GeminiModelId
+  preferredModel?: string
 ) {
   // Clean any Hacker News metadata boilerplate from userNotes or userTitle
   let cleanNotes = userNotes || '';
@@ -1334,52 +1297,12 @@ Strict Quality Requirements:
 
 Return strictly valid JSON matching the schema.`;
 
-  const schema = {
-    type: Type.OBJECT,
-    properties: {
-      title: { type: Type.STRING, description: 'Clean, accurate, informative title' },
-      author: { type: Type.STRING, description: 'Author, handle, or creator name if discernable' },
-      category: {
-        type: Type.STRING,
-        description: 'One of: Dev & Tech, AI & Machine Learning, Design & UI, Reddit Discussions, Instagram & Social, Tutorials & Guides, Research & Papers, Productivity, Other',
-      },
-      tags: {
-        type: Type.ARRAY,
-        items: { type: Type.STRING },
-        description: '5-8 lowercase specific tags',
-      },
-      summary: {
-        type: Type.OBJECT,
-        properties: {
-          tldr: { type: Type.STRING, description: 'A punchy 1-2 sentence core summary of actual ideas and conclusions' },
-          keyTakeaways: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description: '3-5 crisp bullet points of concrete insights, citing specific tools and arguments',
-          },
-          codeSnippets: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description: 'Code snippets, CLI commands, or configs mentioned',
-          },
-          quotes: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description: 'Memorable quotes or key sentences',
-          },
-        },
-        required: ['tldr', 'keyTakeaways'],
-      },
-      readingTimeMinutes: { type: Type.INTEGER, description: 'Estimated time to consume in minutes (1-60)' },
-      aiScore: { type: Type.INTEGER, description: 'Relevance and knowledge density score (50-100)' },
-    },
-    required: ['title', 'category', 'tags', 'summary'],
-  };
+  const schema = ExtractionSchema;
 
-  const genAi = getGenAI();
+  const genAi = getAi();
   const rawTextLength = (cleanTitle || '').length + (cleanNotes || '').length + articleText.length + url.length;
 
-  const orchResult = await ModelOrchestrator.executeStructuredPrompt<any>(
+  const orchResult = await ModelOrchestrator.executeStructuredPrompt(
     genAi,
     {
       taskType: 'standard_extraction',
@@ -1423,7 +1346,7 @@ app.post('/api/ai/extract', async (req, res) => {
     }
 
     const platform = detectPlatform(url);
-    const aiData = await extractWithGemini(url, title, notes, platform, preferredModel);
+    const aiData = await extractWithAi(url, title, notes, platform, preferredModel);
 
     // If linkId is provided, auto-update the database item in SQLite
     if (linkId && aiData) {
@@ -1445,7 +1368,7 @@ app.post('/api/ai/extract', async (req, res) => {
         }
         saveLinks(workspaceId);
         if (updated) {
-          hybridSearchEngine.indexLink(updated, getGenAI(), workspaceId).catch(() => {});
+          hybridSearchEngine.indexLink(updated, getEmbedder(), workspaceId).catch(() => {});
         }
       }
     }
@@ -1460,7 +1383,7 @@ app.post('/api/ai/extract', async (req, res) => {
   }
 });
 
-// POST /api/ai/cluster - Semantic Topic Grouping of all repository links via Thinking Gemini 3.7
+// POST /api/ai/cluster - Semantic Topic Grouping of all repository links on the reasoning role
 app.post('/api/ai/cluster', async (req, res) => {
   try {
     const workspaceLinks = linksFor(req);
@@ -1490,32 +1413,12 @@ For each cluster, provide:
 Repository links to cluster:
 ${JSON.stringify(linkSummaries, null, 2)}`;
 
-    const schema = {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          id: { type: Type.STRING },
-          title: { type: Type.STRING },
-          description: { type: Type.STRING },
-          themeColor: { type: Type.STRING },
-          tags: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-          },
-          linkIds: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-          },
-        },
-        required: ['id', 'title', 'description', 'linkIds'],
-      },
-    };
+    const schema = ClusterListSchema;
 
-    const genAi = getGenAI();
+    const genAi = getAi();
     let clusters: any[] = [];
 
-    const orchResult = await ModelOrchestrator.executeStructuredPrompt<any[]>(
+    const orchResult = await ModelOrchestrator.executeStructuredPrompt(
       genAi,
       {
         taskType: 'deep_reasoning',
@@ -1556,10 +1459,10 @@ app.post('/api/ai/ask', validateBody(AskRepoSchema), async (req, res) => {
     const { question, preferredModel } = req.body;
     const workspaceId = workspaceFor(req);
 
-    const genAi = getGenAI();
+    const genAi = getAi();
 
-    // Stage 1 & 2: Hybrid Retrieval (SQLite FTS5 BM25 + Gemini gemini-embedding-001 dense vectors + RRF)
-    const hybridMatches = await hybridSearchEngine.search(question, genAi, { limit: 8 }, workspaceId);
+    // Stage 1 & 2: Hybrid Retrieval (SQLite FTS5 BM25 + configured embedding model + RRF)
+    const hybridMatches = await hybridSearchEngine.search(question, genAi?.embedder ?? null, { limit: 8 }, workspaceId);
     const relevantLinks = hybridMatches.length > 0
       ? hybridMatches.map((m) => m.link)
       : omniDb.getAllLinks(workspaceId).slice(0, 10);
@@ -1590,29 +1493,9 @@ Instructions:
 3. Synthesize multiple links, compare concepts, or extract code snippets and key takeaways.
 4. Also provide 2-3 follow-up exploration suggestions.`;
 
-    const schema = {
-      type: Type.OBJECT,
-      properties: {
-        answer: { type: Type.STRING, description: 'Markdown formatted detailed answer with citations' },
-        referencedLinkIds: {
-          type: Type.ARRAY,
-          items: { type: Type.STRING },
-          description: 'Exact IDs of links referenced in the answer',
-        },
-        suggestions: {
-          type: Type.ARRAY,
-          items: { type: Type.STRING },
-          description: '2-3 follow-up questions or actions',
-        },
-      },
-      required: ['answer', 'referencedLinkIds', 'suggestions'],
-    };
+    const schema = AskAnswerSchema;
 
-    const orchResult = await ModelOrchestrator.executeStructuredPrompt<{
-      answer: string;
-      referencedLinkIds: string[];
-      suggestions: string[];
-    }>(
+    const orchResult = await ModelOrchestrator.executeStructuredPrompt(
       genAi,
       {
         taskType: 'deep_reasoning',
@@ -1663,8 +1546,8 @@ Instructions:
 app.post('/api/ai/search/hybrid', validateBody(HybridSearchSchema), async (req, res) => {
   try {
     const { query, category, platform, readStatus, limit, minScore } = req.body;
-    const genAi = getGenAI();
-    const results = await hybridSearchEngine.search(query || '', genAi, {
+    const genAi = getAi();
+    const results = await hybridSearchEngine.search(query || '', genAi?.embedder ?? null, {
       limit: Number(limit) || 15,
       category,
       platform,
@@ -1682,8 +1565,8 @@ app.post('/api/ai/search/hybrid', validateBody(HybridSearchSchema), async (req, 
 // POST /api/ai/embeddings/reindex - Trigger full vector re-indexing
 app.post('/api/ai/embeddings/reindex', async (req, res) => {
   try {
-    const genAi = getGenAI();
-    const result = await hybridSearchEngine.runBackgroundIndexing(genAi, workspaceFor(req));
+    const genAi = getAi();
+    const result = await hybridSearchEngine.runBackgroundIndexing(genAi?.embedder ?? null, workspaceFor(req));
     res.json({ success: true, ...result });
   } catch (err: any) {
     if (respondToAiQuotaError(err, res)) return;
@@ -1704,7 +1587,7 @@ app.get('/api/ai/embeddings/status', (req, res) => {
     indexed,
     unindexed,
     percentage: total > 0 ? Math.round((indexed / total) * 100) : 100,
-    model: `${activeModel} (768-d)`,
+    model: activeModel,
   });
 });
 
@@ -1832,12 +1715,12 @@ app.post('/api/rss/feeds', validateBody(AddRssFeedSchema), async (req, res) => {
     let newItemsCount = 0;
     if (initialSync !== false) {
       try {
-        const syncResult = await RssFeedManager.syncFeed(createdFeed.id, omniDb.getAllLinks(workspaceId), getGenAI(), workspaceId);
+        const syncResult = await RssFeedManager.syncFeed(createdFeed.id, omniDb.getAllLinks(workspaceId), getAi(), workspaceId);
         if (syncResult.newLinks.length > 0) {
           omniDb.bulkInsert(syncResult.newLinks, workspaceId);
           saveLinks(workspaceId);
           newItemsCount = syncResult.newLinks.length;
-          hybridSearchEngine.runBackgroundIndexing(getGenAI(), workspaceId).catch(() => {});
+          hybridSearchEngine.runBackgroundIndexing(getEmbedder(), workspaceId).catch(() => {});
         }
       } catch (syncErr) {
         if (syncErr instanceof AiQuotaExceededError) throw syncErr;
@@ -1918,12 +1801,12 @@ app.post('/api/rss/feeds/:id/sync', async (req, res) => {
   try {
     const { id } = req.params;
     const workspaceId = workspaceFor(req);
-    const result = await RssFeedManager.syncFeed(id, omniDb.getAllLinks(workspaceId), getGenAI(), workspaceId);
+    const result = await RssFeedManager.syncFeed(id, omniDb.getAllLinks(workspaceId), getAi(), workspaceId);
     
     if (result.newLinks.length > 0) {
       omniDb.bulkInsert(result.newLinks, workspaceId);
       saveLinks(workspaceId);
-      hybridSearchEngine.runBackgroundIndexing(getGenAI(), workspaceId).catch(() => {});
+      hybridSearchEngine.runBackgroundIndexing(getEmbedder(), workspaceId).catch(() => {});
     }
 
     res.json({
@@ -1944,12 +1827,12 @@ app.post('/api/rss/feeds/:id/sync', async (req, res) => {
 app.post('/api/rss/sync', async (req, res) => {
   try {
     const workspaceId = workspaceFor(req);
-    const result = await RssFeedManager.syncAllEnabledFeeds(omniDb.getAllLinks(workspaceId), getGenAI(), workspaceId);
+    const result = await RssFeedManager.syncAllEnabledFeeds(omniDb.getAllLinks(workspaceId), getAi(), workspaceId);
     
     if (result.newLinks.length > 0) {
       omniDb.bulkInsert(result.newLinks, workspaceId);
       saveLinks(workspaceId);
-      hybridSearchEngine.runBackgroundIndexing(getGenAI(), workspaceId).catch(() => {});
+      hybridSearchEngine.runBackgroundIndexing(getEmbedder(), workspaceId).catch(() => {});
     }
 
     res.json({
@@ -2005,7 +1888,7 @@ app.post('/api/rss/opml/import', async (req, res) => {
 
     if (initialSync !== false && importResult.importedCount > 0) {
       try {
-        const syncRes = await RssFeedManager.syncAllEnabledFeeds(omniDb.getAllLinks(workspaceId), getGenAI(), workspaceId);
+        const syncRes = await RssFeedManager.syncAllEnabledFeeds(omniDb.getAllLinks(workspaceId), getAi(), workspaceId);
         if (syncRes.newLinks.length > 0) {
           omniDb.bulkInsert(syncRes.newLinks, workspaceId);
           saveLinks(workspaceId);
@@ -2362,6 +2245,12 @@ async function start() {
     const unsafeWarning = describeUnsafeRemoteWarning(runtimeConfig);
     if (unsafeWarning) console.warn(unsafeWarning);
     console.log(`SQLite Database active at data/omnilink.db (${omniDb.count()} links)`);
+    const ai = configuredAi();
+    console.log(ai
+      ? `AI provider: ${ai.config.provider} (fast ${ai.config.roles.fast[0].model}, standard ${ai.config.roles.standard[0].model}, reasoning ${ai.config.roles.reasoning[0].model}; embeddings ${ai.embedder?.profile ?? 'term-hash-v1'})`
+      : configuredAiError()
+        ? `AI disabled by a configuration error: ${configuredAiError()}`
+        : 'No AI provider configured; AI features use their non-AI fallbacks.');
 
     // These legacy startup jobs run without a request actor. Keep them local
     // until the multi-user scheduler can supply a workspace context and quota
@@ -2369,7 +2258,7 @@ async function start() {
     if (runtimeConfig.mode === 'local') {
       // Launch non-blocking background vector embedding indexer
       setTimeout(() => {
-        hybridSearchEngine.runBackgroundIndexing(getGenAI()).catch((err) => {
+        hybridSearchEngine.runBackgroundIndexing(getEmbedder()).catch((err) => {
           console.warn('[HybridSearch] Initial indexing background notice:', err);
         });
       }, 1500);
@@ -2383,11 +2272,11 @@ async function start() {
         );
         if (brokenLinks.length > 0) {
           console.log(`[AutoHeal] Found ${brokenLinks.length} items with raw HN boilerplate. Starting AI re-extraction...`);
-          const ai = getGenAI();
+          const ai = getAi();
           for (const bl of brokenLinks) {
             try {
               if (ai) {
-                const aiRes = await extractWithGemini(bl.url, bl.title, '', bl.platform);
+                const aiRes = await extractWithAi(bl.url, bl.title, '', bl.platform);
                 if (aiRes && aiRes.summary) {
                   omniDb.updateLink(bl.id, {
                     title: aiRes.title || bl.title,
@@ -2427,13 +2316,13 @@ async function start() {
         polling = true;
         try {
           const syncResult = await RssFeedManager.syncAllEnabledFeeds(
-            () => omniDb.getAllLinks(), getGenAI(), LOCAL_WORKSPACE_ID, Date.now(),
+            () => omniDb.getAllLinks(), getAi(), LOCAL_WORKSPACE_ID, Date.now(),
           );
           if (syncResult.newLinks.length > 0) {
             omniDb.bulkInsert(syncResult.newLinks);
             saveLinks();
             console.log(`[RSS Background Sync] Ingested ${syncResult.newLinks.length} new items into unread list.`);
-            hybridSearchEngine.runBackgroundIndexing(getGenAI()).catch(() => {});
+            hybridSearchEngine.runBackgroundIndexing(getEmbedder()).catch(() => {});
           }
         } catch (err: any) {
           console.warn('[RSS Background Sync] Polling error:', err.message);

@@ -19,8 +19,8 @@ flowchart TD
     Repository --> SQLite["SQLite WAL · links, FTS5, embeddings, identities and AI usage"]
     Repository --> Search["Hybrid search · BM25, vector similarity and rank fusion"]
     Search --> SQLite
-    Search --> Embeddings["Gemini embeddings or deterministic term hashing"]
-    Repository --> AI["Gemini generation and feature-specific fallbacks"]
+    Search --> Embeddings["Provider embeddings or deterministic term hashing"]
+    Repository --> AI["Configured AI provider and feature-specific fallbacks"]
     Repository --> Reader["Reader extraction and saved snapshots"]
     Reader --> SQLite
     HttpContext --> Rss["RSS discovery and sync"]
@@ -40,11 +40,11 @@ The database lives at `data/omnilink.db` relative to the process working directo
 
 [server/hybridSearch.ts](server/hybridSearch.ts) takes the top 30 FTS5 matches by BM25 rank and compares a query vector against the workspace's stored vectors using cosine similarity. The vector branch keeps up to 30 matches with similarity greater than 0.1. Reciprocal Rank Fusion adds `1 / (60 + rank)` for each list containing a bookmark. Category, platform, and reading status filters apply before the final results are returned.
 
-Gemini's `gemini-embedding-001` produces 768-dimensional vectors. The search engine uses deterministic term hashing when Gemini is unavailable. See the [hybrid search and embeddings guide](docs/HYBRID_SEARCH_AND_EMBEDDINGS.md) for the retrieval design.
+The configured embedding model produces the vectors, for example Gemini's 768-dimensional `gemini-embedding-001`. Search only compares vectors from the same model, and uses deterministic term hashing when no embedding model is configured. See the [hybrid search and embeddings guide](docs/HYBRID_SEARCH_AND_EMBEDDINGS.md) for the retrieval design.
 
 ## HTTP and MCP
 
-[server.ts](server.ts) registers the Express routes for bookmarks, bulk actions, reader snapshots, RSS, import, and AI. [server/modelOrchestrator.ts](server/modelOrchestrator.ts) routes web AI operations that use tiered Gemini models. Features such as metadata extraction and repository answers can use heuristic fallbacks.
+[server.ts](server.ts) registers the Express routes for bookmarks, bulk actions, reader snapshots, RSS, import, and AI. [server/modelOrchestrator.ts](server/modelOrchestrator.ts) routes each AI operation to a role (fast, standard or reasoning) and calls that role's configured models through [server/ai](server/ai/), which supports Google, OpenAI, Anthropic, Ollama and OpenRouter. Features such as metadata extraction and repository answers can use heuristic fallbacks.
 
 The web app loads `/api/links?isArchived=all&view=library`. SQLite projects metadata and an opaque `readerVersion` for saved articles. Opening an article reads only that bookmark from `/api/links/:id/saved-reader`. The browser keeps opened bodies alongside the workspace listing when storage permits. Local ETags distinguish the compact list from complete downloads.
 
@@ -64,7 +64,7 @@ The [Manifest V3 extension](extension/manifest.json) has a popup for the active 
 
 Local mode provides a single `local-default` workspace and binds to loopback by default. In multi-user mode, [server/auth/http.ts](server/auth/http.ts) accepts browser sessions established by password or OIDC login and scoped bearer tokens for service clients. The server derives the workspace from the credential and uses [endpoint policy](server/securityBoundary.ts) to check the session member's role or the token's scope. The HTTP auth stack also checks the origin of session-authenticated write requests.
 
-Multi-user MCP requires a service token at startup. It checks the token's workspace, scope and validity on each invocation. [server/aiUsage.ts](server/aiUsage.ts) applies workspace AI quotas and records provider attempts for the HTTP and MCP paths that call Gemini.
+Multi-user MCP requires a service token at startup. It checks the token's workspace, scope and validity on each invocation. [server/aiUsage.ts](server/aiUsage.ts) applies workspace AI quotas and records provider attempts for the HTTP and MCP paths that call an AI provider.
 
 HTTP and MCP share SQLite quota reservations. [The database](server/db.ts) transfers the initial request reservation to the first provider attempt inside one immediate transaction. Each attempt renews independently every minute, including background embedding work that outlives an HTTP response. Balances ignore holds after five minutes without renewal. The next admission in that workspace marks expired rows released. Old databases use the creation timestamp until a hold is renewed. Completed usage stays charged to the month in which it was recorded.
 

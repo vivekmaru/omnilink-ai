@@ -23,9 +23,11 @@ Outbound transport metrics and reader/RSS fetch logs do not record full target U
 | OIDC discovery | Trusted deployment configuration | Direct injected fetch to preserve HTTPS provider and loopback development support; redirects rejected; 5 s timeout; 256 KiB body cap | JSON only |
 | OIDC JWKS | Trusted discovery/configuration through `jose` | `jose` remote-key cache; 5 s timeout; signing algorithm allowlist and issuer/audience verification | JWK set handled by `jose` |
 | OIDC token exchange | Trusted discovered provider endpoint | Direct fetch to preserve loopback development support; redirects rejected; 10 s timeout; 256 KiB body cap | JSON only |
-| Gemini generation and embeddings | Google GenAI SDK endpoint | SDK-managed TLS/auth; explicit 30 s HTTP timeout; AI admission and usage accounting | SDK-managed responses |
+| AI generation and embeddings | The configured provider: Google, OpenAI, Anthropic, OpenRouter, or an operator-set Ollama URL | AI SDK clients built only in `server/ai/providers.ts`; 30 s timeout per call; SDK retries off so each attempt passes AI admission and usage accounting | Responses validated against Zod schemas |
 
-`tests/outboundInventory.test.ts` fails if a new raw `fetch()` call is added outside the reviewed OIDC token exchange and the guarded transport. Provider SDK network calls must be added to this table and given an explicit timeout before use.
+`tests/outboundInventory.test.ts` fails if a new raw `fetch()` call is added outside the reviewed OIDC token exchange and the guarded transport. It also fails if an AI provider client is created, or a provider SDK package imported, outside `server/ai/providers.ts`. Provider SDK network calls must be added to this table and given an explicit timeout before use.
+
+`OLLAMA_BASE_URL` is operator configuration and bypasses `safeFetch`, so a LAN Ollama server works. A hosted deployment must not accept a provider URL from users without passing it through the outbound URL policy.
 
 ## Parser boundary
 
