@@ -185,7 +185,7 @@ describe('orchestrator routing across providers', () => {
     const anthropic = resolveAiConfig({ OMNILINK_AI_PROVIDER: 'anthropic', ANTHROPIC_API_KEY: 'a' })!;
     // Older web clients always send gemini-3.7-flash; Ask must still use the reasoning role.
     const legacy = ModelOrchestrator.routeRequest({ taskType: 'deep_reasoning', preferredModel: 'gemini-3.7-flash' }, anthropic);
-    expect(legacy).toMatchObject({ role: 'reasoning', selectedModel: 'claude-sonnet-5-5' });
+    expect(legacy).toMatchObject({ role: 'reasoning', selectedModel: 'claude-sonnet-5-6' });
     // Clients cannot pick a role by name.
     const role = ModelOrchestrator.routeRequest({ taskType: 'auto_tagging', preferredModel: 'reasoning' }, anthropic);
     expect(role).toMatchObject({ role: 'fast' });
@@ -202,7 +202,7 @@ describe('orchestrator routing across providers', () => {
       };
       const sonnet = new MockLanguageModelV4({ doGenerate: async () => overloaded() });
       const haiku = new MockLanguageModelV4({ doGenerate: textResult('{"answer":"a","referencedLinkIds":[],"suggestions":[]}') });
-      const ai = runtimeWith(anthropic, { 'claude-sonnet-5-5': sonnet, 'claude-haiku-5-5': haiku });
+      const ai = runtimeWith(anthropic, { 'claude-sonnet-5-6': sonnet, 'claude-haiku-5-5': haiku });
       vi.spyOn(console, 'warn').mockImplementation(() => {});
 
       const pending = ModelOrchestrator.executeStructuredPrompt(ai, { taskType: 'deep_reasoning' }, 'q', AskAnswerSchema);
@@ -321,6 +321,27 @@ describe('orchestrator routing across providers', () => {
 
   it('keeps the full reasoning limit when there is nothing to fall back to', () => {
     expect(attemptTimeoutMs('gemini-helium', 'reasoning', false)).toBe(ROLE_TIMEOUT_MS.reasoning);
-    expect(attemptTimeoutMs('claude-sonnet-5-5', 'reasoning', true)).toBe(ROLE_TIMEOUT_MS.reasoning);
+    expect(attemptTimeoutMs('claude-sonnet-5-6', 'reasoning', true)).toBe(ROLE_TIMEOUT_MS.reasoning);
+  });
+
+  it('reports the model that last ran when the time budget ends the chain early', async () => {
+    vi.useFakeTimers();
+    try {
+      const google = resolveAiConfig({ GEMINI_API_KEY: 'k' })!;
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      // Each attempt uses up its whole limit: 30 s for Helium, 60 s for the next.
+      const generate = vi.fn(async ({ timeoutMs }: { timeoutMs: number }) => {
+        vi.advanceTimersByTime(timeoutMs);
+        throw Object.assign(new Error('timed out'), { name: 'TimeoutError' });
+      });
+
+      const result = await ModelOrchestrator.executeStructuredPrompt(
+        { config: google, generator: { generate }, embedder: null } as any, { taskType: 'deep_reasoning' }, 'q');
+
+      expect(generate).toHaveBeenCalledTimes(2);
+      expect(result).toMatchObject({ data: null, executedModel: 'gemini-3.5-flash-lite' });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

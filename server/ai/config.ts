@@ -84,8 +84,8 @@ const PRESETS: Partial<Record<ProviderId, Presets>> = {
   anthropic: {
     roles: {
       fast: ['claude-haiku-5-5'],
-      standard: ['claude-haiku-5-5', 'claude-sonnet-5-5'],
-      reasoning: ['claude-sonnet-5-5', 'claude-haiku-5-5'],
+      standard: ['claude-haiku-5-5', 'claude-sonnet-5-6'],
+      reasoning: ['claude-sonnet-5-6', 'claude-haiku-5-5'],
     },
   },
   // Ollama and OpenRouter serve whatever models the operator chooses, so

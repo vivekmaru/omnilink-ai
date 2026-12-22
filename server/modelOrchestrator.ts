@@ -359,6 +359,8 @@ export class ModelOrchestrator {
     const limitRole: AiRole = decision.thinkingLevel === 'HIGH' ? 'reasoning' : decision.role;
     let lastError: string | null = null;
     let fallbackHops = 0;
+    // The time budget can end the chain early, so track what actually ran.
+    let attemptedModel = chain[0].model;
 
     for (let i = 0; i < chain.length; i++) {
       if (ORCHESTRATION_DEADLINE_MS - (Date.now() - startTime) < MIN_ATTEMPT_MS) {
@@ -380,6 +382,7 @@ export class ModelOrchestrator {
         if (remainingMs < MIN_ATTEMPT_MS) break;
         try {
           attemptReservationId = beginAiProviderAttempt({ model: currentModel, inputCharacters: prompt.length });
+          attemptedModel = currentModel;
           const result = await ai.generator.generate<T>({
             model: current,
             prompt,
@@ -461,14 +464,13 @@ export class ModelOrchestrator {
       }
     }
 
-    const lastModel = chain[chain.length - 1].model;
     const totalLatency = Date.now() - startTime;
     this.recordTelemetry({
       id: telemetryId,
       timestamp: new Date().toISOString(),
       taskType: options.taskType,
       requestedModel: decision.selectedModel,
-      executedModel: lastModel,
+      executedModel: attemptedModel,
       latencyMs: totalLatency,
       fallbackUsed: true,
       fallbackHops,
@@ -482,7 +484,7 @@ export class ModelOrchestrator {
     return {
       data: null,
       rawText: null,
-      executedModel: lastModel,
+      executedModel: attemptedModel,
       requestedModel: decision.selectedModel,
       fallbackUsed: true,
       fallbackHops,

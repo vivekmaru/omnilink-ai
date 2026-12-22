@@ -52,7 +52,7 @@ describe('requests built by the real provider clients', () => {
   it('Anthropic: native structured output alongside thinking', async () => {
     const { url, body } = await send(resolveAiConfig({ OMNILINK_AI_PROVIDER: 'anthropic', ANTHROPIC_API_KEY: 'k' })!);
     expect(url).toContain('/messages');
-    expect(body.model).toBe('claude-sonnet-5-5');
+    expect(body.model).toBe('claude-sonnet-5-6');
     expect(JSON.stringify(body)).toContain('tags');
     expect(body.tool_choice).toBeUndefined();
   });

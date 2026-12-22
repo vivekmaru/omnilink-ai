@@ -313,7 +313,7 @@ describe('AI quota admission and accounting', () => {
     // Each attempt also leaves a released reservation row; compare the charges only.
     const rows = db.getAiUsage('workspace-1').filter((row) => row.status !== 'released');
     const byModel = Object.fromEntries(rows.map((row) => [row.model, row]));
-    expect(byModel['claude-sonnet-5-5']).toMatchObject({ status: 'completed', outputTokens: 8_000 });
+    expect(byModel['claude-sonnet-5-6']).toMatchObject({ status: 'completed', outputTokens: 8_000 });
     expect(byModel['claude-haiku-5-5']).toMatchObject({ status: 'failed', outputTokens: 0 });
     const since = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1)).toISOString();
     expect(db.getAiUsageBalance('workspace-1', since).used).toBeGreaterThan(0);
