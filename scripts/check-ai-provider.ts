@@ -11,7 +11,7 @@
 import 'dotenv/config';
 import { z } from 'zod';
 import { AiConfigError, resolveAiConfig } from '../server/ai/config';
-import { createAiRuntime, describeProviderError } from '../server/ai/providers';
+import { createAiRuntime, describeProviderError, type GenerateRequest } from '../server/ai/providers';
 import { ROLE_TIMEOUT_MS, isTransientProviderError } from '../server/modelOrchestrator';
 import {
   AskAnswerSchema,
@@ -50,7 +50,7 @@ async function main(): Promise<number> {
     const model = config.roles[check.role][0];
     // The same thinking level and time limit the app uses for each role.
     const reasoning = check.role === 'reasoning' ? 'high' : check.role === 'fast' ? 'minimal' : undefined;
-    const request = { model, prompt: check.prompt, schema: check.schema, reasoning, timeoutMs: ROLE_TIMEOUT_MS[check.role] };
+    const request: GenerateRequest<unknown> = { model, prompt: check.prompt, schema: check.schema, reasoning, timeoutMs: ROLE_TIMEOUT_MS[check.role] };
     try {
       let result;
       try {
