@@ -22,7 +22,7 @@ import {
   type ProviderId,
 } from './config';
 
-// Model IDs as providers write them: "llama3.2:3b", "anthropic/claude-haiku-5-5".
+// Model IDs as providers write them: "llama3.2:3b", "anthropic/claude-haiku-5.5".
 const ModelName = z.string().trim().max(200).regex(/^[A-Za-z0-9._:/@+-]*$/, 'Model names cannot contain spaces.');
 
 export const AiSettingsSchema = z.strictObject({

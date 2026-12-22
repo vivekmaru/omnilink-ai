@@ -12,10 +12,7 @@
 services:
   omnilink-ai:
     image: ghcr.io/vivekmaru/omnilink-ai:latest
-    # Or build locally on Unraid:
-    # build:
-    #   context: .
-    #   dockerfile: Dockerfile
+    # To build it yourself, see Method 3 in docs/UNRAID_DEPLOYMENT_GUIDE.md.
     container_name: omnilink-ai
     restart: unless-stopped
     ports:
@@ -35,7 +32,6 @@ services:
       - OMNILINK_AI_MODEL_STANDARD=${OMNILINK_AI_MODEL_STANDARD:-}
       - OMNILINK_AI_MODEL_REASONING=${OMNILINK_AI_MODEL_REASONING:-}
       - OMNILINK_EMBEDDING_MODEL=${OMNILINK_EMBEDDING_MODEL:-}
-      - APP_URL=${APP_URL:-http://localhost:3000}
       # Local is the safe default. Set multi-user and provide the complete
       # OIDC/session/quota contract before publishing through a proxy.
       - OMNILINK_MODE=${OMNILINK_MODE:-local}
@@ -55,7 +51,6 @@ services:
       - OMNILINK_SESSION_SECRET=${OMNILINK_SESSION_SECRET:-}
       - OMNILINK_SESSION_STORE=${OMNILINK_SESSION_STORE:-sqlite}
       - OMNILINK_AI_QUOTA_MONTHLY_UNITS=${OMNILINK_AI_QUOTA_MONTHLY_UNITS:-}
-      - AUTO_BACKUP_DAYS=7
     volumes:
       - /mnt/user/appdata/omnilink/data:/app/data
     healthcheck:

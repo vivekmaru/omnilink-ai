@@ -49,8 +49,9 @@ export function isTransientProviderError(err: unknown): boolean {
 }
 
 /**
- * USD per 1M tokens on 2026-12-22, from https://ai.google.dev/gemini-api/docs/pricing
- * and https://platform.claude.com/docs/en/about-claude/pricing.
+ * USD per 1M tokens on 2026-12-23, from https://ai.google.dev/gemini-api/docs/pricing,
+ * https://platform.claude.com/docs/en/about-claude/pricing and
+ * https://developers.openai.com/api/docs/pricing.
  */
 function modelPrice(model: string, now: Date): { input: number; output: number } | null {
   switch (model) {
@@ -68,6 +69,12 @@ function modelPrice(model: string, now: Date): { input: number; output: number }
     case 'claude-haiku-5-5':
       return { input: 0.1, output: 0.5 };
     case 'claude-sonnet-5-6':
+      return { input: 2, output: 10 };
+    case 'gpt-6-luna':
+      return { input: 0.1, output: 0.5 };
+    case 'gpt-6.1-terra':
+      return { input: 1, output: 5 };
+    case 'gpt-6.2-sol':
       return { input: 2, output: 10 };
     default:
       return null;

@@ -5,6 +5,7 @@ import { z } from 'zod';
 import {
   AiConfigError,
   parseModelRef,
+  providerPreset,
   resolveAiConfig,
   roleForPreferredModel,
   type AiConfig,
@@ -83,7 +84,7 @@ describe('AI configuration', () => {
   });
 
   it('parses provider prefixes only for known providers', () => {
-    expect(parseModelRef('openrouter:anthropic/claude-haiku-5-5', 'google')).toEqual({ provider: 'openrouter', model: 'anthropic/claude-haiku-5-5' });
+    expect(parseModelRef('openrouter:anthropic/claude-haiku-5.5', 'google')).toEqual({ provider: 'openrouter', model: 'anthropic/claude-haiku-5.5' });
     expect(parseModelRef('qwen3:8b', 'ollama')).toEqual({ provider: 'ollama', model: 'qwen3:8b' });
     expect(() => resolveAiConfig({ OMNILINK_AI_PROVIDER: 'mistral' })).toThrow(AiConfigError);
   });
@@ -302,6 +303,11 @@ describe('orchestrator routing across providers', () => {
     expect(estimateCostUsd('gemini-3.1-flash-lite', million, million, december)).toBeCloseTo(1.75);
     expect(estimateCostUsd('claude-haiku-5-5', million, million, december)).toBeCloseTo(0.6);
     expect(estimateCostUsd('claude-sonnet-5-6', million, million, december)).toBeCloseTo(12);
+    for (const provider of ['google', 'openai', 'anthropic'] as const) {
+      for (const model of Object.values(providerPreset(provider)!.roles).flat()) {
+        expect(estimateCostUsd(model, million, million, december), model).toBeGreaterThan(0);
+      }
+    }
     // No price known: show nothing rather than a false $0.
     expect(estimateCostUsd('llama3.2:3b', million, million, december)).toBeUndefined();
   });

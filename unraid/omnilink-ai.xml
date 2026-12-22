@@ -40,13 +40,13 @@
   <Config Name="AI Model" Target="OMNILINK_AI_MODEL" Default="" Mode="" Description="Model for every role. Required for ollama and openrouter; optional elsewhere" Type="Variable" Display="advanced" Required="false" Mask="false"/>
   <Config Name="Embedding Model" Target="OMNILINK_EMBEDDING_MODEL" Default="" Mode="" Description="provider:model for semantic search, or none. Switching to another model re-indexes the library; none keeps the existing vectors" Type="Variable" Display="advanced" Required="false" Mask="false"/>
 
-  <!-- Public Host / Domain URL -->
-  <Config Name="App Public URL" Target="APP_URL" Default="http://[IP]:[PORT:3000]" Mode="" Description="Public base URL or domain (e.g., https://links.yourdomain.com) for Web Share Target and mobile shortcuts" Type="Variable" Display="always" Required="false" Mask="false">http://[IP]:[PORT:3000]</Config>
-
   <!-- Runtime safety: local is the safe default; multi-user is required for public hosting -->
   <Config Name="OmniLink Mode" Target="OMNILINK_MODE" Default="local" Mode="" Description="Use local for loopback-only login-free mode, or multi-user only with complete OIDC and quota configuration" Type="Variable" Display="always" Required="true" Mask="false">local</Config>
-  <Config Name="Bind Host" Target="OMNILINK_HOST" Default="127.0.0.1" Mode="" Description="Listener bind address. Use 0.0.0.0 only when OMNILINK_MODE=multi-user is configured" Type="Variable" Display="advanced" Required="true" Mask="false">127.0.0.1</Config>
+  <Config Name="Bind Host" Target="OMNILINK_HOST" Default="127.0.0.1" Mode="" Description="Listener bind address. 0.0.0.0 makes the Unraid address work; it needs multi-user mode or the no-login setting below" Type="Variable" Display="always" Required="true" Mask="false">127.0.0.1</Config>
+  <Config Name="Allow Home Network Without Login" Target="OMNILINK_UNSAFE_ALLOW_REMOTE_NO_AUTH" Default="false" Mode="" Description="true lets everyone on your network read, change and delete your library. Never use with a public address" Type="Variable" Display="always" Required="false" Mask="false">false</Config>
   <Config Name="Application Origin" Target="OMNILINK_APP_ORIGIN" Default="" Mode="" Description="Exact HTTPS browser origin, for example https://omnilink.example.com" Type="Variable" Display="advanced" Required="false" Mask="false"/>
+
+  <Config Name="Trusted Proxies" Target="OMNILINK_TRUST_PROXY" Default="" Mode="" Description="Number of reverse proxies in front of OmniLink, for example 1" Type="Variable" Display="advanced" Required="false" Mask="false"/>
 
   <!-- Managed OIDC configuration -->
   <Config Name="Auth Provider" Target="OMNILINK_AUTH_PROVIDER" Default="oidc" Mode="" Description="Multi-user login: oidc for an external identity provider, or password for built-in email and password accounts" Type="Variable" Display="advanced" Required="false" Mask="false">oidc</Config>
@@ -67,7 +67,4 @@
 
   <!-- Advanced: Internal Container Port -->
   <Config Name="Internal Port" Target="PORT" Default="3000" Mode="" Description="Internal application listening port" Type="Variable" Display="advanced" Required="false" Mask="false">3000</Config>
-
-  <!-- Advanced: Auto-Backup Retention (Days) -->
-  <Config Name="Auto Backup Interval" Target="AUTO_BACKUP_DAYS" Default="7" Mode="" Description="Interval (in days) for automatic SQLite database backups in /app/data/backups" Type="Variable" Display="advanced" Required="false" Mask="false">7</Config>
 </Container>

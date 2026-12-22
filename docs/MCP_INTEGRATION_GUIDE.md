@@ -38,6 +38,10 @@ Add the `omnilink` server definition to `mcpServers`:
 
 > **Note**: Replace the path and placeholders with values from your installation. Local mode needs neither a service token nor a quota. A multi-user MCP process also inherits the complete Phase 1B OIDC/application-origin environment contract; the shortened JSON above shows only the MCP-specific additions. Its revocable token needs `repository:read` for retrieval, `repository:write` for saves, and `ai:execute` for synthesis or embedding queries. The raw token is shown only when created and must be supplied through `OMNILINK_SERVICE_TOKEN`, never a command-line URL.
 
+**AI:** the MCP server uses the provider and models chosen in OmniLink's settings, but reads API keys from its own environment. It picks up the `.env` file only when started from the OmniLink folder, so either start it with `npm --prefix`, as in the [README](../README.md), or add the key to `env` as above. The library is also found relative to that folder. See [Choosing an AI provider](AI_PROVIDERS.md).
+
+**Docker:** the image contains only the web app. To use MCP with it, run the server from a clone of the repository whose `data` folder is the one your container uses.
+
 Restart Claude Desktop. You will see a hammer icon (`🛠️`) indicating that OmniLink tools and resources are active.
 
 ---
@@ -72,7 +76,7 @@ npx tsx server/mcpServer.ts
 
 | Tool Name | Description | Key Parameters |
 | :--- | :--- | :--- |
-| `search_repository` | Performs **Hybrid Search** (SQLite FTS5 BM25 + Gemini Dense Vector Embeddings + RRF Fusion). | `query` (required), `category`, `platform`, `readStatus`, `limit` |
+| `search_repository` | Performs **Hybrid Search** (SQLite FTS5 BM25 + Dense Vector Embeddings + RRF Fusion). | `query` (required), `category`, `platform`, `readStatus`, `limit` |
 | `save_bookmark` | Saves a URL to OmniLink with automated AI categorization, summary, and vector indexing. | `url` (required), `title`, `notes`, `tags`, `category` |
 | `get_article_snapshot` | Retrieves the distraction-free, clean Markdown article snapshot cached in SQLite. | `id_or_url` (required) |
 | `ask_repository` | Grounded conversational RAG question-answering with source citations. | `question` (required), `category` |
