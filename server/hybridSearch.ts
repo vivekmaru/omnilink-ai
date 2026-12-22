@@ -3,7 +3,7 @@ import { LinkItem } from '../src/types';
 import { TERM_HASH_EMBEDDING_MODEL, termHashVector } from './termHash';
 import { GEMINI_EMBEDDING_PROFILE } from './ai/config';
 import { configuredAi } from './ai';
-import { describeProviderError, wasProbablyBilled, type AiEmbedder } from './ai/providers';
+import { EMBEDDING_BATCH, describeProviderError, isTimeout, wasProbablyBilled, type AiEmbedder } from './ai/providers';
 
 export { TERM_HASH_EMBEDDING_MODEL };
 import { AiQuotaExceededError, beginAiProviderAttempt, recordAiProviderAttempt } from './aiUsage';
@@ -42,12 +42,29 @@ export function activeEmbeddingProfile(): string {
   return configuredAi()?.embedder?.profile ?? TERM_HASH_EMBEDDING_MODEL;
 }
 
+interface IndexItem {
+  link: LinkItem;
+  text: string;
+}
+
+interface BatchLimit {
+  links: number;
+  characters: number;
+}
+
+function isVector(value: number[] | undefined): boolean {
+  return Array.isArray(value) && value.length > 0;
+}
+
 export class HybridSearchEngine {
   private db: OmniLinkDB;
   private isIndexing: boolean = false;
   private currentRun: Promise<void> = Promise.resolve();
   private resolveActiveModel: () => string;
+  /** Shrinks after a timeout. Kept between runs, so a slow provider is not asked for a full batch each time. */
+  private batchLimit: BatchLimit = { ...EMBEDDING_BATCH };
   static readonly MAX_CONSECUTIVE_INDEX_FAILURES = 3;
+  private static readonly MAX_EDIT_RETRIES = 2;
 
   constructor(
     db: OmniLinkDB = omniDb,
@@ -130,26 +147,42 @@ export class HybridSearchEngine {
     }
 
     if (embedder) {
-      const attempt = { model: embedder.model, inputCharacters: text.length };
-      const reservationId = beginAiProviderAttempt(attempt);
-      let vector: number[] | undefined;
-      let billed = false;
-      try {
-        const values = await embedder.embed(text);
-        if (Array.isArray(values) && values.length > 0) vector = values;
-      } catch (err) {
-        if (err instanceof AiQuotaExceededError) throw err;
-        // A timed-out call was probably still billed; charge its input.
-        billed = wasProbablyBilled(err);
-        console.warn(`[HybridSearch] Provider embedding failed, falling back to term hash vector: ${describeProviderError(err)}`);
-      } finally {
-        recordAiProviderAttempt({ ...attempt, status: vector ? 'completed' : billed ? 'failed_billed' : 'failed', attempt: 1, reservationId });
+      const { value, error } = await this.metered(embedder, text.length, () => embedder.embed(text), isVector);
+      if (value) return { vector: value, model: embedder.profile };
+      if (error) {
+        console.warn(`[HybridSearch] Provider embedding failed, falling back to term hash vector: ${describeProviderError(error)}`);
       }
-      if (vector) return { vector, model: embedder.profile };
     }
 
     // Fallback deterministic pseudo-vector (768-d term frequency hashing) for offline operation
     return { vector: this.generateDeterministicHashVector(text, 768), model: TERM_HASH_EMBEDDING_MODEL };
+  }
+
+  /** Admit, make and record one provider call. A failed or unusable reply gives no value. */
+  private async metered<T>(
+    embedder: AiEmbedder,
+    inputCharacters: number,
+    call: () => Promise<T>,
+    usable: (value: T) => boolean,
+  ): Promise<{ value?: T; error?: unknown }> {
+    const attempt = { model: embedder.model, inputCharacters };
+    const reservationId = beginAiProviderAttempt(attempt);
+    let value: T | undefined;
+    let error: unknown;
+    let replied = false;
+    try {
+      const reply = await call();
+      replied = true;
+      if (usable(reply)) value = reply;
+    } catch (err) {
+      if (err instanceof AiQuotaExceededError) throw err;
+      error = err;
+    } finally {
+      // A timed-out call or an unusable reply was probably still billed; charge its input.
+      const status = value !== undefined ? 'completed' : replied || wasProbablyBilled(error) ? 'failed_billed' : 'failed';
+      recordAiProviderAttempt({ ...attempt, status, attempt: 1, reservationId });
+    }
+    return { value, error };
   }
 
   // Deterministic term frequency hashing vector (Offline / No API Key fallback)
@@ -161,17 +194,97 @@ export class HybridSearchEngine {
   // than the active one is discarded: search would never compare against it,
   // and leaving the row missing lets the next background run retry.
   async indexLink(link: LinkItem, embedder: AiEmbedder | null, workspaceId: string = LOCAL_WORKSPACE_ID): Promise<boolean> {
+    let result = await this.embedAndStore(link, embedder, workspaceId);
+    // The link changed during the call. Bulk changes do not index links, and
+    // an older vector would count as indexed, so embed the new text here.
+    for (let retry = 0; result === 'outdated' && retry < HybridSearchEngine.MAX_EDIT_RETRIES; retry++) {
+      const current = this.db.getLinkById(link.id, workspaceId);
+      if (!current) return false;
+      try {
+        result = await this.embedAndStore(current, embedder, workspaceId);
+      } catch (err) {
+        // Callers undo a new bookmark when the quota refuses its first call.
+        // By now someone has edited it, so it must stay.
+        if (err instanceof AiQuotaExceededError) return false;
+        throw err;
+      }
+    }
+    return result === 'stored';
+  }
+
+  private async embedAndStore(link: LinkItem, embedder: AiEmbedder | null, workspaceId: string): Promise<'stored' | 'outdated' | 'failed'> {
     try {
       const text = HybridSearchEngine.formatLinkForEmbedding(link);
       const { vector, model } = await this.embedText(text, embedder);
-      if (model !== this.activeEmbeddingModel()) return false;
-      this.db.storeEmbedding(link.id, vector, model, text, workspaceId, link.url);
-      return true;
+      if (model !== this.activeEmbeddingModel()) return 'failed';
+      return this.storeIfCurrent({ link, text }, vector, model, workspaceId) ? 'stored' : 'outdated';
     } catch (err) {
       if (err instanceof AiQuotaExceededError) throw err;
       console.warn(`[HybridSearch] Failed to index link ${link.id}:`, err);
-      return false;
+      return 'failed';
     }
+  }
+
+  /** Store a vector unless its link was edited or deleted while the vector was being made. */
+  private storeIfCurrent({ link, text }: IndexItem, vector: number[], model: string, workspaceId: string): boolean {
+    const current = this.db.getLinkById(link.id, workspaceId);
+    if (!current || current.url !== link.url || HybridSearchEngine.formatLinkForEmbedding(current) !== text) return false;
+    this.db.storeEmbedding(link.id, vector, model, text, workspaceId, link.url);
+    return true;
+  }
+
+  /**
+   * Links with their text, read as they are needed and grouped to fit one
+   * provider call. `limit` is read for each link, so it can shrink mid-run.
+   */
+  private *batches(ids: string[], workspaceId: string, limit: BatchLimit): Generator<IndexItem[]> {
+    let batch: IndexItem[] = [];
+    let characters = 0;
+    for (const id of ids) {
+      const link = this.db.getLinkById(id, workspaceId);
+      if (!link) continue;
+      const text = HybridSearchEngine.formatLinkForEmbedding(link);
+      if (batch.length > 0 && (batch.length >= limit.links || characters + text.length > limit.characters)) {
+        yield batch;
+        batch = [];
+        characters = 0;
+      }
+      batch.push({ link, text });
+      characters += text.length;
+    }
+    if (batch.length > 0) yield batch;
+  }
+
+  /** Index one batch with a single provider call. Gives the links it did not store, or why the call failed. */
+  private async indexBatch(batch: IndexItem[], embedder: AiEmbedder, workspaceId: string): Promise<IndexItem[] | 'failed' | 'timed out'> {
+    const texts = batch.map(({ text }) => text);
+    let vectors: number[][] | undefined;
+    let error: unknown;
+    try {
+      ({ value: vectors, error } = await this.metered(
+        embedder,
+        texts.reduce((sum, text) => sum + text.length, 0),
+        () => embedder.embedMany(texts),
+        (reply) => reply.length === texts.length && reply.every(isVector),
+      ));
+    } catch (err) {
+      // The quota has no room for the whole batch, but may fit some of its links.
+      if (err instanceof AiQuotaExceededError) return 'failed';
+      throw err;
+    }
+    if (!vectors) {
+      console.warn(`[HybridSearch] Embedding ${batch.length} bookmarks in one call failed, trying them one by one: ${error ? describeProviderError(error) : 'incomplete reply'}`);
+      return isTimeout(error) ? 'timed out' : 'failed';
+    }
+    if (embedder.profile !== this.activeEmbeddingModel()) return batch;
+    return batch.filter((item, index) => {
+      try {
+        return !this.storeIfCurrent(item, vectors[index], embedder.profile, workspaceId);
+      } catch (err) {
+        console.warn(`[HybridSearch] Failed to index link ${item.link.id}:`, err);
+        return true;
+      }
+    });
   }
 
   get indexing(): boolean {
@@ -196,29 +309,68 @@ export class HybridSearchEngine {
     this.isIndexing = true;
     let count = 0;
     let consecutiveFailures = 0;
+    let gaveUp = false;
+    let timedOut = false;
     try {
       const activeModel = this.activeEmbeddingModel();
       const unindexedIds = this.db.getUnindexedLinkIds(workspaceId, activeModel);
       console.log(`[HybridSearch] Found ${unindexedIds.length} bookmarks without ${activeModel} embeddings. Starting background indexing...`);
-      for (let i = 0; i < unindexedIds.length; i++) {
-        // Stop paying for vectors the library no longer wants.
-        if (this.activeEmbeddingModel() !== activeModel) break;
-        const link = this.db.getLinkById(unindexedIds[i], workspaceId);
-        if (!link) continue;
-        if (await this.indexLink(link, embedder, workspaceId)) {
-          count++;
-          consecutiveFailures = 0;
-        } else if (++consecutiveFailures >= HybridSearchEngine.MAX_CONSECUTIVE_INDEX_FAILURES) {
-          // A bad key or an outage would otherwise cost one failed call per
-          // bookmark on every run. Stop; the next run starts over.
-          console.warn(`[HybridSearch] Stopping background indexing after ${consecutiveFailures} consecutive failures.`);
-          break;
+      // Stop paying for vectors the library no longer wants.
+      const outdated = () => this.activeEmbeddingModel() !== activeModel;
+      const limit = this.batchLimit;
+      const changed = new Set<string>();
+      let triedAlone = 0;
+
+      const indexAll = async (ids: string[]): Promise<void> => {
+        for (const batch of this.batches(ids, workspaceId, limit)) {
+          if (outdated()) return;
+          if (embedder && batch.length > 1) {
+            const result = await this.indexBatch(batch, embedder, workspaceId);
+            if (Array.isArray(result)) {
+              count += batch.length - result.length;
+              result.forEach(({ link }) => changed.add(link.id));
+              consecutiveFailures = 0;
+              continue;
+            }
+            // Too much for this provider in one call, so ask for less from here on.
+            if (result === 'timed out') {
+              timedOut = true;
+              limit.links = Math.ceil(limit.links / 2);
+              limit.characters = Math.ceil(limit.characters / 2);
+            }
+          }
+          // One text can make a provider refuse the whole batch, so a failed
+          // batch never holds up its links: each gets its own call.
+          for (const { link: { id } } of batch) {
+            if (outdated()) return;
+            const link = this.db.getLinkById(id, workspaceId);
+            if (!link) continue;
+            const result = await this.embedAndStore(link, embedder, workspaceId);
+            if (result === 'stored') count++;
+            if (result === 'outdated') changed.add(id);
+            if (result !== 'failed') {
+              consecutiveFailures = 0;
+            } else if (++consecutiveFailures >= HybridSearchEngine.MAX_CONSECUTIVE_INDEX_FAILURES) {
+              // A bad key or an outage would otherwise cost a failed call per
+              // bookmark on every run. The next run starts over.
+              console.warn(`[HybridSearch] Stopping background indexing after ${consecutiveFailures} consecutive failures.`);
+              gaveUp = true;
+              return;
+            }
+            // Let requests through while hashing locally. Counted across the
+            // run, because a batch of long links can hold fewer than five.
+            if (++triedAlone % 5 === 0) await new Promise((r) => setTimeout(r, 100));
+          }
         }
-        // Non-blocking yield
-        if ((i + 1) % 5 === 0) {
-          await new Promise((r) => setTimeout(r, 100));
-        }
+      };
+
+      await indexAll(unindexedIds);
+      // Bulk tag and category changes do not index the links they touch, so a
+      // link changed mid-run may still have no vector. Try those once more.
+      if (!gaveUp && changed.size > 0) {
+        await indexAll(this.db.getUnindexedLinkIds(workspaceId, activeModel).filter((id) => changed.has(id)));
       }
+      if (!gaveUp && !timedOut) this.batchLimit = { ...EMBEDDING_BATCH };
       console.log(`[HybridSearch] Background indexing finished. Indexed ${count} of ${unindexedIds.length} bookmarks.`);
     } catch (err) {
       if (err instanceof AiQuotaExceededError) throw err;

@@ -12,6 +12,7 @@ import { OmniLinkDB } from '../server/db';
 import { HybridSearchEngine } from '../server/hybridSearch';
 import { classifyEndpointPolicy } from '../server/securityBoundary';
 import type { LinkItem } from '../src/types';
+import { fakeEmbedder } from './fakeEmbedder';
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -273,7 +274,7 @@ describe('re-indexing after a model change', () => {
     db.insertLink(link('a'));
     const engine = new HybridSearchEngine(db, () => 'm');
     vi.spyOn(db, 'getUnindexedLinkIds').mockImplementationOnce(() => { throw new Error('database is locked'); });
-    const embedder = { profile: 'm', model: 'm', embed: async () => [1] };
+    const embedder = fakeEmbedder('m', async () => [1]);
     await engine.runBackgroundIndexing(embedder);
     await engine.whenIdle();
     expect(await engine.runBackgroundIndexing(embedder)).toEqual({ indexed: 1, total: 1 });
@@ -288,13 +289,13 @@ describe('re-indexing after a model change', () => {
     const oldEmbed = vi.fn(async () => { active = 'new'; return [1]; });
     const newEmbed = vi.fn(async () => [2]);
 
-    const first = engine.runBackgroundIndexing({ profile: 'old', model: 'old', embed: oldEmbed });
+    const first = engine.runBackgroundIndexing(fakeEmbedder('old', oldEmbed));
     expect(engine.indexing).toBe(true);
     await engine.whenIdle();
-    await engine.runBackgroundIndexing({ profile: 'new', model: 'new', embed: newEmbed });
+    await engine.runBackgroundIndexing(fakeEmbedder('new', newEmbed));
     await first;
 
-    expect(oldEmbed).toHaveBeenCalledTimes(1);
+    // The batch in flight finishes, but nothing from the old model is stored.
     expect(newEmbed).toHaveBeenCalledTimes(3);
     expect(db.getUnindexedLinkIds('local-default', 'new')).toEqual([]);
     expect(engine.indexing).toBe(false);

@@ -15,6 +15,7 @@ import {
 import type { RuntimeConfig } from '../server/runtimeConfig';
 import { classifyEndpointPolicy, type RequestContext } from '../server/securityBoundary';
 import { HybridSearchEngine } from '../server/hybridSearch';
+import { fakeEmbedder } from './fakeEmbedder';
 import { getPersistedOrchestratorStats } from '../server/orchestratorStats';
 import { ModelOrchestrator } from '../server/modelOrchestrator';
 import { resolveAiConfig } from '../server/ai/config';
@@ -246,7 +247,7 @@ describe('AI quota admission and accounting', () => {
     const db = database();
     db.ensureWorkspace('workspace-1');
     const engine = new HybridSearchEngine(db);
-    const provider = { profile: 'gemini-embedding-001', model: 'gemini-embedding-001', embed: vi.fn() };
+    const provider = fakeEmbedder('gemini-embedding-001', vi.fn(), vi.fn());
     const permit = createServiceAiPermit(context, db, 'embedding-query', 'test', 1, 1);
     await expect(runWithAiUsagePermit(permit, () => engine.search('query requiring tokens', provider, {}, 'workspace-1')))
       .rejects.toBeInstanceOf(AiQuotaExceededError);
@@ -324,7 +325,7 @@ describe('AI quota admission and accounting', () => {
     db.ensureWorkspace('workspace-1');
     const engine = new HybridSearchEngine(db);
     const timeout = Object.assign(new Error('aborted'), { name: 'TimeoutError' });
-    const embedder = { profile: 'openai:text-embedding-3-small', model: 'text-embedding-3-small', embed: vi.fn(async () => { throw timeout; }) };
+    const embedder = fakeEmbedder('openai:text-embedding-3-small', async () => { throw timeout; });
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const permit = createServiceAiPermit(context, db, 'embedding-query', 'test', 1000, 1);
 

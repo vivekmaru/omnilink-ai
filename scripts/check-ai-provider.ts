@@ -106,7 +106,9 @@ async function main(): Promise<number> {
 
   if (ai.embedder) {
     try {
-      const vector = await ai.embedder.embed(SAMPLE);
+      // Two texts in one call, as re-indexing sends them.
+      const [vector, second] = await ai.embedder.embedMany([SAMPLE, 'Title: Sourdough basics']);
+      if (!vector?.length || second?.length !== vector.length) throw new Error('The batch reply was incomplete.');
       console.log(`PASS  ${'embedding'.padEnd(12)} ${ai.embedder.profile} (${vector.length} dimensions)`);
     } catch (err) {
       failures++;
