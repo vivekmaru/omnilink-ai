@@ -200,7 +200,14 @@ export class HybridSearchEngine {
     for (let retry = 0; result === 'outdated' && retry < HybridSearchEngine.MAX_EDIT_RETRIES; retry++) {
       const current = this.db.getLinkById(link.id, workspaceId);
       if (!current) return false;
-      result = await this.embedAndStore(current, embedder, workspaceId);
+      try {
+        result = await this.embedAndStore(current, embedder, workspaceId);
+      } catch (err) {
+        // Callers undo a new bookmark when the quota refuses its first call.
+        // By now someone has edited it, so it must stay.
+        if (err instanceof AiQuotaExceededError) return false;
+        throw err;
+      }
     }
     return result === 'stored';
   }

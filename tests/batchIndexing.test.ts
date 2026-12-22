@@ -269,4 +269,19 @@ describe('batched indexing', () => {
     expect(db.getUnindexedLinkIds('w', 'm')).toHaveLength(6);
     expect(engine.indexing).toBe(false);
   });
+
+  it('reports a quota refusal only for the first call, so an edited bookmark is not undone', async () => {
+    db.ensureWorkspace('w');
+    add(1, '', 'w');
+    const context = { actor: { id: 's', kind: 'service' }, workspace: { id: 'w', role: 'owner' }, authMethod: 'service-token', mode: 'multi-user' } as const;
+    const link = db.getLinkById('l0', 'w')!;
+    const units = Math.ceil(HybridSearchEngine.formatLinkForEmbedding(link).length / 4);
+    const embed = vi.fn(async () => { db.updateLink('l0', { notes: 'edited' }, 'w'); return [1]; });
+    const run = (quota: number) => runWithAiUsagePermit(createServiceAiPermit(context, db, 'embedding-indexing', 'test', quota, 1),
+      () => engine.indexLink(link, fakeEmbedder('m', embed), 'w'));
+    await expect(run(units - 1)).rejects.toThrow(AiQuotaExceededError);
+    expect(embed).not.toHaveBeenCalled();
+    expect(await run(units)).toBe(false);
+    expect(embed).toHaveBeenCalledTimes(1);
+  });
 });
