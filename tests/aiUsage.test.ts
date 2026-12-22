@@ -334,4 +334,20 @@ describe('AI quota admission and accounting', () => {
     expect(charged).toHaveLength(1);
     expect(charged[0].model).toBe('text-embedding-3-small');
   });
+
+  it('weights the default Gemini models by their relative price', async () => {
+    const db = database();
+    db.ensureWorkspace('workspace-1');
+    const permit = createServiceAiPermit(context, db, 'weights', 'test', 100_000, 1);
+    await runWithAiUsagePermit(permit, async () => {
+      for (const model of ['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']) {
+        const reservationId = beginAiProviderAttempt({ model, inputCharacters: 400 });
+        recordAiProviderAttempt({ model, inputCharacters: 400, status: 'completed', attempt: 1, reservationId });
+      }
+    });
+
+    const units = Object.fromEntries(db.getAiUsage('workspace-1')
+      .filter((row) => row.status === 'completed').map((row) => [row.model, row.weightedUnits]));
+    expect(units).toEqual({ 'gemini-helium': 200, 'gemini-3.5-flash-lite': 50, 'gemini-3.1-flash-lite': 50 });
+  });
 });

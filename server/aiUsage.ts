@@ -278,7 +278,8 @@ function estimateWeightedUnits(characters: number, model: string): number {
 
 function weightedTokens(tokens: number, model: string): number {
   const normalized = model.toLowerCase();
-  const weight = normalized.includes('pro') ? 3 : normalized.includes('flash-lite') ? 0.5 : 1;
+  // Helium costs about twice the Flash model that weight 1 was set for.
+  const weight = normalized.includes('pro') ? 3 : normalized === 'gemini-helium' ? 2 : normalized.includes('flash-lite') ? 0.5 : 1;
   return tokens * weight;
 }
 
