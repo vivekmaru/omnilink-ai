@@ -12,6 +12,7 @@ import 'dotenv/config';
 import { z } from 'zod';
 import { AiConfigError, resolveAiConfig } from '../server/ai/config';
 import { createAiRuntime, describeProviderError } from '../server/ai/providers';
+import { ROLE_TIMEOUT_MS } from '../server/modelOrchestrator';
 import {
   AskAnswerSchema,
   AutoTagSchema,
@@ -47,9 +48,12 @@ async function main(): Promise<number> {
   let failures = 0;
   for (const check of CHECKS) {
     const model = config.roles[check.role][0];
-    const reasoning = check.role === 'reasoning' ? 'high' : 'minimal';
+    // The same thinking level and time limit the app uses for each role.
+    const reasoning = check.role === 'reasoning' ? 'high' : check.role === 'fast' ? 'minimal' : undefined;
     try {
-      const result = await ai.generator.generate({ model, prompt: check.prompt, schema: check.schema, reasoning });
+      const result = await ai.generator.generate({
+        model, prompt: check.prompt, schema: check.schema, reasoning, timeoutMs: ROLE_TIMEOUT_MS[check.role],
+      });
       const ok = result.data !== null;
       if (!ok) failures++;
       console.log(`${ok ? 'PASS' : 'FAIL'}  ${check.name.padEnd(12)} ${model.provider}:${model.model}`);

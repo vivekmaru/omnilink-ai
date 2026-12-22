@@ -26,6 +26,8 @@ export interface GenerateRequest<T> {
   /** With a schema the reply is parsed and validated; without one it is plain text. */
   schema?: z.ZodType<T>;
   reasoning?: ReasoningLevel;
+  /** Per-call limit; defaults to PROVIDER_TIMEOUT_MS. */
+  timeoutMs?: number;
 }
 
 export interface GenerateResult<T> {
@@ -111,6 +113,22 @@ export function describeProviderError(err: unknown): string {
   return 'Unknown provider error';
 }
 
+/**
+ * The provider replied, but the reply did not match the schema. The call was
+ * still made and billed, so the orchestrator charges it as completed before
+ * falling back. `outputCharacters` is the reply length; the text itself is
+ * not kept so it cannot reach a log.
+ */
+export class UnusableOutputError extends Error {
+  readonly outputCharacters: number;
+
+  constructor(outputCharacters: number) {
+    super('The model replied, but not in the expected format.');
+    this.name = 'UnusableOutputError';
+    this.outputCharacters = outputCharacters;
+  }
+}
+
 /** Strip a Markdown code fence that some models wrap around JSON. */
 export function stripJsonFence(text: string): string {
   return text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
@@ -175,7 +193,7 @@ class SdkGenerator implements AiGenerator {
     return client;
   }
 
-  async generate<T>({ model, prompt, system, schema, reasoning }: GenerateRequest<T>): Promise<GenerateResult<T>> {
+  async generate<T>({ model, prompt, system, schema, reasoning, timeoutMs }: GenerateRequest<T>): Promise<GenerateResult<T>> {
     const compatible = OPENAI_COMPATIBLE.has(model.provider);
     let instructions = system;
     if (schema && compatible) {
@@ -195,7 +213,7 @@ class SdkGenerator implements AiGenerator {
         // Compatible servers vary in reasoning support; send nothing rather than risk a 400.
         ...(reasoning && !compatible ? { reasoning } : {}),
         maxRetries: 0,
-        timeout: PROVIDER_TIMEOUT_MS,
+        timeout: timeoutMs ?? PROVIDER_TIMEOUT_MS,
       });
       if (!schema) return { text: result.text, data: null };
       const data = dropNulls(result.output as T);
@@ -206,6 +224,7 @@ class SdkGenerator implements AiGenerator {
       if (schema && NoObjectGeneratedError.isInstance(err)) {
         const data = parseStructured(err.text, schema);
         if (data !== null) return { text: err.text ?? '', data };
+        throw new UnusableOutputError(err.text?.length ?? 0);
       }
       throw err;
     }

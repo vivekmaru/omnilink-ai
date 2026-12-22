@@ -11,7 +11,7 @@ import {
 } from '../server/ai/config';
 import { createAiRuntime, describeProviderError, type ProviderClient } from '../server/ai/providers';
 import { AskAnswerSchema, AutoTagSchema, ClusterListSchema } from '../server/ai/schemas';
-import { ModelOrchestrator, isTransientProviderError } from '../server/modelOrchestrator';
+import { ModelOrchestrator, ROLE_TIMEOUT_MS, isTransientProviderError } from '../server/modelOrchestrator';
 
 function textResult(text: string) {
   return {
@@ -254,5 +254,19 @@ describe('orchestrator routing across providers', () => {
       const system = model.doGenerateCalls[0].prompt.find((message) => message.role === 'system');
       expect(system?.content).toContain('"elements"');
     }
+  });
+
+  it('gives reasoning calls a longer limit inside the overall budget', async () => {
+    const anthropic = resolveAiConfig({ OMNILINK_AI_PROVIDER: 'anthropic', ANTHROPIC_API_KEY: 'a' })!;
+    const generate = vi.fn(async () => ({ text: '{}', data: {} }));
+    const ai = { config: anthropic, generator: { generate }, embedder: null } as any;
+
+    await ModelOrchestrator.executeStructuredPrompt(ai, { taskType: 'deep_reasoning' }, 'q');
+    await ModelOrchestrator.executeStructuredPrompt(ai, { taskType: 'auto_tagging' }, 'q');
+
+    const limits = generate.mock.calls.map((call: any[]) => call[0].timeoutMs);
+    expect(limits[0]).toBeGreaterThan(55_000);
+    expect(limits[0]).toBeLessThanOrEqual(ROLE_TIMEOUT_MS.reasoning);
+    expect(limits[1]).toBeLessThanOrEqual(ROLE_TIMEOUT_MS.fast);
   });
 });

@@ -18,6 +18,9 @@ import { HybridSearchEngine } from '../server/hybridSearch';
 import { getPersistedOrchestratorStats } from '../server/orchestratorStats';
 import { ModelOrchestrator } from '../server/modelOrchestrator';
 import { resolveAiConfig } from '../server/ai/config';
+import { createAiRuntime } from '../server/ai/providers';
+import { AutoTagSchema } from '../server/ai/schemas';
+import { MockLanguageModelV4 } from 'ai/test';
 
 // The model catalog follows the configured provider; these tests use Google's preset.
 const googleConfig = resolveAiConfig({ GEMINI_API_KEY: 'fixture' });
@@ -256,5 +259,34 @@ describe('AI quota admission and accounting', () => {
       readingTimeMinutes: 1, aiScore: 1,
     } as any, provider, 'workspace-1'))).rejects.toBeInstanceOf(AiQuotaExceededError);
     expect(provider.embed).not.toHaveBeenCalled();
+  });
+
+  it('charges a reply that arrives in the wrong format before falling back', async () => {
+    const db = database();
+    db.ensureWorkspace('workspace-1');
+    const config = resolveAiConfig({ OMNILINK_AI_PROVIDER: 'anthropic', ANTHROPIC_API_KEY: 'k' })!;
+    const reply = 'Sure! Here are some tags: rust, async.';
+    const model = new MockLanguageModelV4({
+      doGenerate: {
+        content: [{ type: 'text', text: reply }],
+        finishReason: { unified: 'stop', raw: 'stop' },
+        usage: { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } },
+        warnings: [],
+      } as any,
+    });
+    const ai = createAiRuntime(config, () => ({ languageModel: () => model }));
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const permit = createServiceAiPermit(context, db, 'auto-tag', 'test', 1000, 1);
+
+    const result = await runWithAiUsagePermit(permit, () =>
+      ModelOrchestrator.executeStructuredPrompt(ai, { taskType: 'auto_tagging' }, 'Tag this bookmark', AutoTagSchema));
+
+    expect(result.data).toBeNull();
+    const since = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1)).toISOString();
+    // One completed attempt per model in the fast chain (Haiku only), charged for prompt and reply.
+    const completed = db.getAiUsage('workspace-1').filter((row) => row.status === 'completed');
+    expect(completed).toHaveLength(1);
+    expect(completed[0].outputTokens).toBe(Math.ceil(reply.length / 4));
+    expect(db.getAiUsageBalance('workspace-1', since).used).toBeGreaterThan(0);
   });
 });

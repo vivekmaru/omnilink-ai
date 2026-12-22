@@ -10,7 +10,7 @@ import {
 } from '../src/types';
 import { AiQuotaExceededError, beginAiProviderAttempt, recordAiProviderAttempt } from './aiUsage';
 import { isLegacyModel, roleForPreferredModel, type AiConfig, type AiRole, type ModelRef, type PreferredModel } from './ai/config';
-import { describeProviderError, type AiRuntime, type ReasoningLevel } from './ai/providers';
+import { UnusableOutputError, describeProviderError, type AiRuntime, type ReasoningLevel } from './ai/providers';
 
 const THINKING_TO_REASONING: Partial<Record<ModelThinkingLevel, ReasoningLevel>> = {
   HIGH: 'high',
@@ -48,8 +48,19 @@ export function isTransientProviderError(err: unknown): boolean {
   return err.statusCode === 429 || err.statusCode === 503 || err.statusCode === 529;
 }
 
-/** Stop starting new attempts after this long; one request must not run for minutes. */
-export const ORCHESTRATION_DEADLINE_MS = 45_000;
+/**
+ * Per-attempt limit by role. High thinking on reasoning models can take
+ * longer than 30 s (seen live: Ask on gemini-3.7-flash timed out at 30 s).
+ */
+export const ROLE_TIMEOUT_MS: Record<AiRole, number> = { fast: 30_000, standard: 30_000, reasoning: 60_000 };
+
+/**
+ * Overall budget for one request across retries and fallbacks. Each attempt
+ * gets the smaller of its role limit and the time left, so a request ends
+ * within this budget; an attempt is not started with under 5 s left.
+ */
+export const ORCHESTRATION_DEADLINE_MS = 90_000;
+const MIN_ATTEMPT_MS = 5_000;
 
 // =========================================================================
 // OmniLink multi-tier model routing across AI providers
@@ -283,7 +294,7 @@ export class ModelOrchestrator {
     let fallbackHops = 0;
 
     for (let i = 0; i < chain.length; i++) {
-      if (Date.now() - startTime > ORCHESTRATION_DEADLINE_MS) {
+      if (ORCHESTRATION_DEADLINE_MS - (Date.now() - startTime) < MIN_ATTEMPT_MS) {
         lastError = lastError ?? 'Deadline reached before trying every model.';
         break;
       }
@@ -298,6 +309,8 @@ export class ModelOrchestrator {
       for (let attempt = 0; attempt < 2; attempt++) {
         let providerCompleted = false;
         let attemptReservationId: string | undefined;
+        const remainingMs = ORCHESTRATION_DEADLINE_MS - (Date.now() - startTime);
+        if (remainingMs < MIN_ATTEMPT_MS) break;
         try {
           attemptReservationId = beginAiProviderAttempt({ model: currentModel, inputCharacters: prompt.length });
           const result = await ai.generator.generate<T>({
@@ -306,6 +319,7 @@ export class ModelOrchestrator {
             system: systemInstruction,
             schema,
             reasoning: i === 0 ? reasoning : undefined,
+            timeoutMs: Math.min(ROLE_TIMEOUT_MS[decision.role], remainingMs),
           });
           const rawText = result.text || null;
           providerCompleted = true;
@@ -349,10 +363,13 @@ export class ModelOrchestrator {
         } catch (err: any) {
           if (err instanceof AiQuotaExceededError) throw err;
           if (!providerCompleted) {
+            // A reply in the wrong format was still produced and billed.
+            const replied = err instanceof UnusableOutputError;
             recordAiProviderAttempt({
               model: currentModel,
               inputCharacters: prompt.length,
-              status: 'failed',
+              ...(replied ? { outputCharacters: err.outputCharacters } : {}),
+              status: replied ? 'completed' : 'failed',
               attempt: i * 2 + attempt + 1,
               reservationId: attemptReservationId,
             });
@@ -366,7 +383,7 @@ export class ModelOrchestrator {
             errMsg
           );
 
-          if (attempt === 0 && isTransientProviderError(err) && Date.now() - startTime < ORCHESTRATION_DEADLINE_MS) {
+          if (attempt === 0 && isTransientProviderError(err)) {
             // Short jittered pause before one retry on the same model
             await new Promise((resolve) => setTimeout(resolve, 500 + Math.random() * 400));
             continue;
