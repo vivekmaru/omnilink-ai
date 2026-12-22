@@ -9,6 +9,7 @@ export interface RuntimeConfig {
   unsafeAllowRemoteNoAuth: boolean;
   isLoopbackHost: boolean;
   auth: MultiUserAuthEnvironment | null;
+  /** The app's public address. Required in multi-user mode; in local mode, null unless a valid one is set. */
   appOrigin: string | null;
   quotaMonthlyUnits: number | null;
   /** Express `trust proxy` value; false unless OMNILINK_TRUST_PROXY names the proxy hops to trust. */
@@ -71,7 +72,7 @@ export function loadRuntimeConfig(env: RuntimeConfigEnv = process.env): RuntimeC
   const unsafeAllowRemoteNoAuth = parseBoolean(env.OMNILINK_UNSAFE_ALLOW_REMOTE_NO_AUTH);
   const isLoopbackHost = isLoopback(host);
   const auth = mode === 'multi-user' ? loadMultiUserAuthEnvironment(env) : null;
-  const appOrigin = mode === 'multi-user' ? requireOrigin(env.OMNILINK_APP_ORIGIN) : null;
+  const appOrigin = mode === 'multi-user' ? requireOrigin(env.OMNILINK_APP_ORIGIN) : optionalOrigin(env.OMNILINK_APP_ORIGIN);
   const quotaMonthlyUnits = mode === 'multi-user'
     ? parsePositiveNumber(env.OMNILINK_AI_QUOTA_MONTHLY_UNITS, 'OMNILINK_AI_QUOTA_MONTHLY_UNITS')
     : null;
@@ -95,6 +96,16 @@ export function describeUnsafeRemoteWarning(config: RuntimeConfig): string | nul
       'Do not use this setting on an untrusted network.';
   }
   return null;
+}
+
+/** Local mode used to ignore this setting, so an unusable value must not stop startup. */
+function optionalOrigin(value: string | undefined): string | null {
+  try {
+    const url = new URL(value?.trim() ?? '');
+    return ['http:', 'https:'].includes(url.protocol) ? url.origin : null;
+  } catch {
+    return null;
+  }
 }
 
 function requireOrigin(value: string | undefined): string {

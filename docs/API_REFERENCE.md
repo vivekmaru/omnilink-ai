@@ -4,6 +4,8 @@ OmniLink AI exposes a RESTful API with runtime **Zod** schema validation, global
 
 The development server defaults to `http://127.0.0.1:4000`. The container listens on port 3000. Multi-user requests require an authenticated browser session or a scoped service token. Session writes require the configured origin. The web client sends its expected workspace ID as `X-OmniLink-Workspace`. A mismatch returns HTTP 409 before the operation runs. Only the authenticated context selects the workspace.
 
+Local mode has no login, so it answers HTTP 403 to requests that a browser sends for another website, and to public host names it does not know. The app, the OmniLink extension, and scripts or Apple Shortcuts that use `localhost`, an IP address or a home network name work without setup. If you use a public name, or a proxy that answers `Cross-site request rejected`, set `OMNILINK_APP_ORIGIN` to the full address you open and restart.
+
 ---
 
 ## 📑 1. Bookmarks & CRUD Endpoints
@@ -134,6 +136,7 @@ Fast headless ingress for Apple Shortcuts, Android Share Targets, Raycast, and W
     "tags": ["design", "mobile-share"]
   }
   ```
+- **GET**: in local mode, opening this address in a browser fills in the **Add link** window instead of saving. Scripts must use `POST`.
 - **Features**: Automatically handles strings where the URL is embedded inside the `text` parameter. Deduplicates against existing bookmarks.
 - **Response (201 Created)**:
   ```json

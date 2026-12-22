@@ -246,6 +246,9 @@ try {
 
   const quickShare = new URLSearchParams({ url: 'https://smoke.invalid/head', title: 'HEAD smoke test' });
   await target.request(`/api/share/quick?${quickShare}`, 204, { method: 'HEAD' });
+  // Without a login, any page could trigger these.
+  await target.request(`/api/share/quick?${quickShare}`, 405);
+  await target.request(`/api/share/quick?${quickShare}`, 403, { method: 'POST', headers: { Origin: 'https://other.invalid' } });
   assert.deepEqual((await target.request(allRoute, 200)).body, merged);
   await restore(target, 'replace', [], 409, { 'X-OmniLink-Workspace': 'different-test-workspace' });
   assert.deepEqual((await target.request(allRoute, 200)).body, merged);
