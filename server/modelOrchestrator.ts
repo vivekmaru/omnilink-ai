@@ -438,7 +438,7 @@ export class ModelOrchestrator {
               model: currentModel,
               inputCharacters: prompt.length,
               ...(billed !== null ? { outputCharacters: billed } : {}),
-              status: billed !== null ? 'completed' : 'failed',
+              status: billed !== null ? 'failed_billed' : 'failed',
               attempt: i * 2 + attempt + 1,
               reservationId: attemptReservationId,
             });

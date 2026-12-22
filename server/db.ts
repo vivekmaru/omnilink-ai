@@ -67,6 +67,20 @@ export interface CreatedServiceToken extends ServiceTokenRecord {
   token: string;
 }
 
+/**
+ * How a provider attempt ended.
+ *
+ * | Status        | Usable result | Charged to the quota |
+ * | ------------- | ------------- | -------------------- |
+ * | completed     | yes           | yes                  |
+ * | failed        | no            | no                   |
+ * | failed_billed | no            | yes                  |
+ *
+ * failed_billed covers calls the provider probably billed anyway, such as a
+ * timeout or a reply in the wrong format.
+ */
+export type AiAttemptStatus = 'completed' | 'failed' | 'failed_billed';
+
 export interface AiUsageRecord {
   id: string;
   actorId: string;
@@ -78,7 +92,7 @@ export interface AiUsageRecord {
   inputTokens: number;
   outputTokens: number;
   weightedUnits: number;
-  status: string;
+  status: AiAttemptStatus | 'reserved' | 'released';
   createdAt: string;
 }
 
@@ -1500,7 +1514,7 @@ export class OmniLinkDB {
 
   getAiAttemptStats(workspaceId: string, since: string, until: string) {
     const filter = `FROM ai_usage WHERE workspace_id = ? AND created_at >= ? AND created_at < ?
-      AND status IN ('completed', 'failed')`;
+      AND status IN ('completed', 'failed', 'failed_billed')`;
     type Group = Pick<AiUsageRecord, 'model' | 'operation' | 'status'> & { attempts: number };
     type Recent = Pick<AiUsageRecord, 'id' | 'model' | 'operation' | 'status' | 'createdAt' | 'inputTokens' | 'outputTokens'>;
     // Keep the totals and the latest rows on one SQLite read snapshot.
@@ -1523,7 +1537,7 @@ export class OmniLinkDB {
     return this.db.prepare<[string, string, string, string], { used: number; reserved: number }>(`
       SELECT
         (SELECT COALESCE(SUM(weighted_units), 0) FROM ai_usage
-         WHERE workspace_id = ? AND status = 'completed' AND created_at >= ?) AS used,
+         WHERE workspace_id = ? AND status IN ('completed', 'failed_billed') AND created_at >= ?) AS used,
         (SELECT COALESCE(SUM(weighted_units), 0) FROM ai_usage
          WHERE workspace_id = ? AND status = 'reserved'
            AND COALESCE(renewed_at, created_at) > ?) AS reserved

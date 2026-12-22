@@ -2,7 +2,7 @@ import { roleForPreferredModel } from './ai/config';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
-import type { OmniLinkDB } from './db';
+import type { AiAttemptStatus, OmniLinkDB } from './db';
 import type { RuntimeConfig } from './runtimeConfig';
 import { normalizeRoutePath, type RequestContext } from './securityBoundary';
 
@@ -147,7 +147,7 @@ export function recordAiProviderAttempt(input: {
   model: string;
   inputCharacters: number;
   outputCharacters?: number;
-  status: 'completed' | 'failed';
+  status: AiAttemptStatus;
   attempt: number;
   reservationId?: string;
 }): void {

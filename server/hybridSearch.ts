@@ -142,7 +142,7 @@ export class HybridSearchEngine {
         billed = wasProbablyBilled(err);
         console.warn(`[HybridSearch] Provider embedding failed, falling back to term hash vector: ${describeProviderError(err)}`);
       } finally {
-        recordAiProviderAttempt({ ...attempt, status: vector || billed ? 'completed' : 'failed', attempt: 1, reservationId });
+        recordAiProviderAttempt({ ...attempt, status: vector ? 'completed' : billed ? 'failed_billed' : 'failed', attempt: 1, reservationId });
       }
       if (vector) return { vector, model: embedder.profile };
     }
