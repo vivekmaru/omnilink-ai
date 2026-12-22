@@ -61,7 +61,7 @@ export function getPersistedOrchestratorStats(
       success: record.status === 'completed',
       tokenEstimate: record.inputTokens + record.outputTokens,
       targetUrlOrPrompt: '[redacted]',
-      error: record.status === 'failed' ? 'Provider attempt failed.' : undefined,
+      error: record.status === 'completed' ? undefined : 'Provider attempt failed.',
     })),
   };
 }

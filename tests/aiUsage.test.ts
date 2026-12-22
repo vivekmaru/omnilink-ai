@@ -284,10 +284,10 @@ describe('AI quota admission and accounting', () => {
 
     expect(result.data).toBeNull();
     const since = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1)).toISOString();
-    // One completed attempt per model in the fast chain (Haiku only), charged for prompt and reply.
-    const completed = db.getAiUsage('workspace-1').filter((row) => row.status === 'completed');
-    expect(completed).toHaveLength(1);
-    expect(completed[0].outputTokens).toBe(Math.ceil(reply.length / 4));
+    // One billed attempt per model in the fast chain (Haiku only), charged for prompt and reply.
+    const billed = db.getAiUsage('workspace-1').filter((row) => row.status === 'failed_billed');
+    expect(billed).toHaveLength(1);
+    expect(billed[0].outputTokens).toBe(Math.ceil(reply.length / 4));
     expect(db.getAiUsageBalance('workspace-1', since).used).toBeGreaterThan(0);
   });
 
@@ -313,7 +313,7 @@ describe('AI quota admission and accounting', () => {
     // Each attempt also leaves a released reservation row; compare the charges only.
     const rows = db.getAiUsage('workspace-1').filter((row) => row.status !== 'released');
     const byModel = Object.fromEntries(rows.map((row) => [row.model, row]));
-    expect(byModel['claude-sonnet-5-6']).toMatchObject({ status: 'completed', outputTokens: 8_000 });
+    expect(byModel['claude-sonnet-5-6']).toMatchObject({ status: 'failed_billed', outputTokens: 8_000 });
     expect(byModel['claude-haiku-5-5']).toMatchObject({ status: 'failed', outputTokens: 0 });
     const since = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1)).toISOString();
     expect(db.getAiUsageBalance('workspace-1', since).used).toBeGreaterThan(0);
@@ -330,9 +330,11 @@ describe('AI quota admission and accounting', () => {
 
     await runWithAiUsagePermit(permit, () => engine.generateEmbedding('a query worth embedding', embedder));
 
-    const charged = db.getAiUsage('workspace-1').filter((row) => row.status === 'completed');
+    const charged = db.getAiUsage('workspace-1').filter((row) => row.status === 'failed_billed');
     expect(charged).toHaveLength(1);
     expect(charged[0].model).toBe('text-embedding-3-small');
+    const since = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1)).toISOString();
+    expect(db.getAiUsageBalance('workspace-1', since).used).toBe(charged[0].weightedUnits);
   });
 
   it('weights the default Gemini models by their relative price', async () => {
@@ -349,5 +351,25 @@ describe('AI quota admission and accounting', () => {
     const units = Object.fromEntries(db.getAiUsage('workspace-1')
       .filter((row) => row.status === 'completed').map((row) => [row.model, row.weightedUnits]));
     expect(units).toEqual({ 'gemini-helium': 200, 'gemini-3.5-flash-lite': 50, 'gemini-3.1-flash-lite': 50 });
+  });
+
+  it('charges a billed failure but reports it as a failure', () => {
+    const db = database();
+    db.ensureWorkspace('workspace-1');
+    const base = { actorId: 'service-1', workspaceId: 'workspace-1', operation: 'qa', model: 'gemini-helium', source: 'test',
+      inputTokens: 10, outputTokens: 0, weightedUnits: 10 };
+    for (let i = 0; i < 4; i++) db.recordAiUsage({ ...base, id: `billed-${i}`, status: 'failed_billed' });
+    db.recordAiUsage({ ...base, id: 'unbilled', status: 'failed' });
+    db.recordAiUsage({ ...base, id: 'ok', status: 'completed' });
+
+    const now = new Date();
+    const since = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
+    expect(db.getAiUsageBalance('workspace-1', since).used).toBe(50);
+
+    const stats = getPersistedOrchestratorStats(db, 'workspace-1', ModelOrchestrator.getStats(googleConfig));
+    expect(stats).toMatchObject({ totalRequests: 6, successCount: 1, failureCount: 5 });
+    expect(stats.activeModels.find((item) => item.id === 'gemini-helium')?.status).toBe('degraded');
+    const billed = stats.recentLogs.find((log) => log.id === 'billed-0');
+    expect(billed).toMatchObject({ success: false, error: 'Provider attempt failed.' });
   });
 });
