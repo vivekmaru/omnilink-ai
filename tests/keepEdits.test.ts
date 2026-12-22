@@ -60,7 +60,7 @@ beforeAll(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnilink-edits-'));
   fs.mkdirSync(path.join(dir, 'data'));
   const db = new OmniLinkDB(path.join(dir, 'data', 'omnilink.db'));
-  for (const id of ['merge', 'extract', 'untouched', 'deleted']) db.insertLink(link(id));
+  for (const id of ['merge', 'extract', 'untouched', 'deleted']) db.insertLink({ ...link(id), aiSummary: { tldr: 'Older field' } });
   db.insertLink(link('broken', 'Article URL: https://x.invalid Comments URL: https://y.invalid'));
   db.close();
 
@@ -156,6 +156,8 @@ describe('edits made while the AI is working', () => {
     await editDuringCall('untouched', async () => {});
     await extracting;
     expect(await read('untouched')).toMatchObject({ title: 'AI title', category: 'AI category', tags: ['old', 'removed', 'ai-tag'] });
+    // Some views fall back to this older field, so it must not keep the old text.
+    expect((await read('untouched')).aiSummary).toBeUndefined();
   }, 20_000);
 
   it('do not bring back a deleted bookmark', async () => {

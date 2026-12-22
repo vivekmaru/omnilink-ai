@@ -782,6 +782,8 @@ export class OmniLinkDB {
 
     const merged: LinkItem = {
       ...existing,
+      // An older field for the same text, which would outlive a new summary.
+      ...(updates.summary ? { aiSummary: undefined } : {}),
       ...updates,
       updatedAt: new Date().toISOString(),
     };
