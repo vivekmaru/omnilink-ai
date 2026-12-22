@@ -13,6 +13,10 @@ import {
   DuplicateCheckResult,
   HybridSearchMatch,
   EmbeddingsStatusResponse,
+  AiSettingsChoice,
+  AiSettingsResponse,
+  AiSettingsView,
+  AiTestResult,
   ReaderSnapshot,
   ServiceToken,
   ServiceTokenScope,
@@ -968,7 +972,7 @@ export class ApiService {
     }
   }
 
-  // AI Semantic Clustering via Thinking Gemini 3.7
+  // AI topic clusters
   static async fetchClusters(): Promise<ClusterGroup[]> {
     const res = await this.request('/api/ai/cluster', {
       method: 'POST',
@@ -981,7 +985,7 @@ export class ApiService {
     return data.clusters || [];
   }
 
-  // AI Ask Repo via Thinking Gemini 3.7
+  // Ask AI
   static async askRepository(question: string, preferredModel?: string): Promise<AskRepoResponse> {
     const res = await this.request('/api/ai/ask', {
       method: 'POST',
@@ -1318,6 +1322,41 @@ export class ApiService {
       headers: { 'Content-Type': 'application/json' },
     });
     if (!res.ok) throw new Error('Failed to trigger reindexing');
+    return res.json();
+  }
+
+  /** Start indexing and return at once; poll getEmbeddingsStatus for progress. */
+  static async startIndexing(): Promise<void> {
+    const res = await this.request('/api/ai/embeddings/reindex', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ background: true }),
+    });
+    if (!res.ok) throw new ApiHttpError(res.status, 'Couldn’t start indexing.');
+  }
+
+  static async getAiSettings(): Promise<AiSettingsResponse> {
+    return this.aiSettingsRequest('/api/settings/ai');
+  }
+
+  static async saveAiSettings(choice: AiSettingsChoice, revision: string): Promise<AiSettingsView> {
+    return this.aiSettingsRequest('/api/settings/ai', 'PUT', { ...choice, revision });
+  }
+
+  /** Makes one small billed call per chosen model. */
+  static async testAiSettings(choice: AiSettingsChoice): Promise<AiTestResult[]> {
+    const { results } = await this.aiSettingsRequest<{ results: AiTestResult[] }>('/api/settings/ai/test', 'POST', choice);
+    return results;
+  }
+
+  private static async aiSettingsRequest<T>(path: string, method = 'GET', body?: AiSettingsChoice & { revision?: string }): Promise<T> {
+    const res = await this.request(path, body
+      ? { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+      : { method });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new ApiHttpError(res.status, err.error || `Request failed (HTTP ${res.status})`);
+    }
     return res.json();
   }
 

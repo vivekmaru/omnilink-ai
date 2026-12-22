@@ -23,7 +23,7 @@ A Chrome Extension for OmniLink AI that provides 1-click bookmarking, right-clic
 
 ## ⚡ Features & Capabilities
 
-- **1-Click Save Popup**: Click the toolbar icon on any page to review detected tags, category, and save with Gemini AI extraction.
+- **1-Click Save Popup**: Click the toolbar icon on any page to review detected tags, category, and save with AI extraction.
 - **Omnibox Address Bar Search**: Type `ol <keyword>` into Chrome's address bar (e.g. `ol sqlite` or `ol rag`) &rarr; suggestions appear with live hybrid rankings &rarr; press `Enter` to jump directly to the link.
 - **Native Side Panel Companion**: Open the side panel from the popup or right-click context menu to search your repository and save tabs without leaving your current workspace.
 - **Right-Click Context Menu**:

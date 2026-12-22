@@ -44,7 +44,7 @@ The configured embedding model produces the vectors, for example Gemini's 768-di
 
 ## HTTP and MCP
 
-[server.ts](server.ts) registers the Express routes for bookmarks, bulk actions, reader snapshots, RSS, import, and AI. [server/modelOrchestrator.ts](server/modelOrchestrator.ts) routes each AI operation to a role (fast, standard or reasoning) and calls that role's configured models through [server/ai](server/ai/), which supports Google, OpenAI, Anthropic, Ollama and OpenRouter. Features such as metadata extraction and repository answers can use heuristic fallbacks.
+[server.ts](server.ts) registers the Express routes for bookmarks, bulk actions, reader snapshots, RSS, import, and AI. [server/modelOrchestrator.ts](server/modelOrchestrator.ts) routes each AI operation to a role (fast, standard or reasoning) and calls that role's configured models through [server/ai](server/ai/), which supports Google, OpenAI, Anthropic, Ollama and OpenRouter. In local mode the provider and models can be chosen in Settings; the choice is stored in the `app_settings` table, never with keys, and the web server and MCP process read it on each use, so no restart is needed. Environment variables win over saved choices. Features such as metadata extraction and repository answers can use heuristic fallbacks.
 
 The web app loads `/api/links?isArchived=all&view=library`. SQLite projects metadata and an opaque `readerVersion` for saved articles. Opening an article reads only that bookmark from `/api/links/:id/saved-reader`. The browser keeps opened bodies alongside the workspace listing when storage permits. Local ETags distinguish the compact list from complete downloads.
 

@@ -13,7 +13,7 @@ export function generateExtensionZip(config: ExtensionConfig): Promise<Blob> {
     manifest_version: 3,
     name: 'OmniLink AI - Quick Link Saver & Companion',
     version: '1.1.0',
-    description: 'Save and organize articles, GitHub repos, Reddit discussions, papers, and videos with Gemini AI extraction directly into OmniLink.',
+    description: 'Save and organize articles, GitHub repos, Reddit discussions, papers, and videos with AI extraction directly into OmniLink.',
     permissions: [
       'activeTab',
       'storage',

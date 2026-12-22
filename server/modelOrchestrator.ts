@@ -48,8 +48,11 @@ export function isTransientProviderError(err: unknown): boolean {
   return err.statusCode === 429 || err.statusCode === 503 || err.statusCode === 529;
 }
 
-/** USD per 1M tokens, from https://ai.google.dev/gemini-api/docs/pricing on 2026-12-22. */
-function geminiPrice(model: string, now: Date): { input: number; output: number } | null {
+/**
+ * USD per 1M tokens on 2026-12-22, from https://ai.google.dev/gemini-api/docs/pricing
+ * and https://platform.claude.com/docs/en/about-claude/pricing.
+ */
+function modelPrice(model: string, now: Date): { input: number; output: number } | null {
   switch (model) {
     case 'gemini-helium':
       return { input: 1.5, output: 7.5 };
@@ -62,6 +65,10 @@ function geminiPrice(model: string, now: Date): { input: number; output: number 
       return { input: 0.25, output: 1.5 };
     case 'gemini-3.1-pro-preview':
       return { input: 2, output: 12 };
+    case 'claude-haiku-5-5':
+      return { input: 0.1, output: 0.5 };
+    case 'claude-sonnet-5-6':
+      return { input: 2, output: 10 };
     default:
       return null;
   }
@@ -70,11 +77,11 @@ function geminiPrice(model: string, now: Date): { input: number; output: number 
 /**
  * Rough cost of one call from its text length, about 4 characters per token.
  * Thinking tokens are billed as output but not visible here, so calls with
- * high thinking cost more than this. Models without a listed price return 0.
+ * high thinking cost more than this. Undefined for models without a listed price.
  */
-export function estimateCostUsd(model: string, inputChars: number, outputChars: number, now = new Date()): number {
-  const price = geminiPrice(model, now);
-  if (!price) return 0;
+export function estimateCostUsd(model: string, inputChars: number, outputChars: number, now = new Date()): number | undefined {
+  const price = modelPrice(model, now);
+  if (!price) return undefined;
   return (Math.ceil(inputChars / 4) * price.input + Math.ceil(outputChars / 4) * price.output) / 1_000_000;
 }
 

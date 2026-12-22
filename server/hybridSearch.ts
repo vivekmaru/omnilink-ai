@@ -45,6 +45,7 @@ export function activeEmbeddingProfile(): string {
 export class HybridSearchEngine {
   private db: OmniLinkDB;
   private isIndexing: boolean = false;
+  private currentRun: Promise<void> = Promise.resolve();
   private resolveActiveModel: () => string;
   static readonly MAX_CONSECUTIVE_INDEX_FAILURES = 3;
 
@@ -173,6 +174,15 @@ export class HybridSearchEngine {
     }
   }
 
+  get indexing(): boolean {
+    return this.isIndexing;
+  }
+
+  /** Resolves when the current background run, if any, has ended. */
+  whenIdle(): Promise<void> {
+    return this.isIndexing ? this.currentRun : Promise.resolve();
+  }
+
   // Run background indexing for bookmarks with no vector from the active model.
   // After a model change this re-embeds the library; INSERT OR REPLACE keeps
   // one vector per bookmark, so old-model rows are replaced as it goes.
@@ -181,15 +191,18 @@ export class HybridSearchEngine {
       return { indexed: 0, total: this.db.count(workspaceId) };
     }
 
+    let finished = () => {};
+    this.currentRun = new Promise((resolve) => { finished = resolve; });
     this.isIndexing = true;
-    const activeModel = this.activeEmbeddingModel();
-    const unindexedIds = this.db.getUnindexedLinkIds(workspaceId, activeModel);
-    console.log(`[HybridSearch] Found ${unindexedIds.length} bookmarks without ${activeModel} embeddings. Starting background indexing...`);
-
     let count = 0;
     let consecutiveFailures = 0;
     try {
+      const activeModel = this.activeEmbeddingModel();
+      const unindexedIds = this.db.getUnindexedLinkIds(workspaceId, activeModel);
+      console.log(`[HybridSearch] Found ${unindexedIds.length} bookmarks without ${activeModel} embeddings. Starting background indexing...`);
       for (let i = 0; i < unindexedIds.length; i++) {
+        // Stop paying for vectors the library no longer wants.
+        if (this.activeEmbeddingModel() !== activeModel) break;
         const link = this.db.getLinkById(unindexedIds[i], workspaceId);
         if (!link) continue;
         if (await this.indexLink(link, embedder, workspaceId)) {
@@ -206,12 +219,13 @@ export class HybridSearchEngine {
           await new Promise((r) => setTimeout(r, 100));
         }
       }
-      console.log(`[HybridSearch] Background indexing complete! Indexed ${count} bookmarks.`);
+      console.log(`[HybridSearch] Background indexing finished. Indexed ${count} of ${unindexedIds.length} bookmarks.`);
     } catch (err) {
       if (err instanceof AiQuotaExceededError) throw err;
       console.error('[HybridSearch] Error during background indexing:', err);
     } finally {
       this.isIndexing = false;
+      finished();
     }
 
     return { indexed: count, total: this.db.count(workspaceId) };

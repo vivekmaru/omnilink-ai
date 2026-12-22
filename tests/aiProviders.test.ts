@@ -300,7 +300,10 @@ describe('orchestrator routing across providers', () => {
     expect(estimateCostUsd('gemini-3.8-flash', million, million, january)).toBeCloseTo(9);
     expect(estimateCostUsd('gemini-3.5-flash-lite', million, million, december)).toBeCloseTo(2.8);
     expect(estimateCostUsd('gemini-3.1-flash-lite', million, million, december)).toBeCloseTo(1.75);
-    expect(estimateCostUsd('llama3.2:3b', million, million, december)).toBe(0);
+    expect(estimateCostUsd('claude-haiku-5-5', million, million, december)).toBeCloseTo(0.6);
+    expect(estimateCostUsd('claude-sonnet-5-6', million, million, december)).toBeCloseTo(12);
+    // No price known: show nothing rather than a false $0.
+    expect(estimateCostUsd('llama3.2:3b', million, million, december)).toBeUndefined();
   });
 
   it('gives up on Helium after 30 s and answers Ask from Flash-Lite', async () => {

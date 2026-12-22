@@ -134,7 +134,7 @@ export const AskRepoModal: React.FC<AskRepoModalProps> = ({
                   <Sparkles className="w-3.5 h-3.5 text-accent" />
                   <span>Answer</span>
                 </div>
-                {response.orchestration && (
+                {response.orchestration && response.orchestration.model !== 'unconfigured' && (
                   <span className="text-slate-400 dark:text-slate-500">
                     {response.orchestration.model} · {(response.orchestration.latencyMs / 1000).toFixed(1)}s
                   </span>

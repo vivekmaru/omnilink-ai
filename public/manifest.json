@@ -1,7 +1,7 @@
 {
   "name": "OmniLink AI - Knowledge Repository",
   "short_name": "OmniLink",
-  "description": "Intelligent personal link repository with Gemini Flash AI extraction, hybrid search, and offline reader mode.",
+  "description": "Intelligent personal link repository with AI extraction, hybrid search, and offline reader mode.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

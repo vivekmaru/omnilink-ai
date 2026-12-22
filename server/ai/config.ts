@@ -1,5 +1,6 @@
 /**
- * Reads AI provider settings from the environment.
+ * Turns AI provider settings into a configuration. Settings come from the
+ * environment; settings.ts fills in choices saved from the settings screen.
  *
  * Generation is configured by role, not by vendor model name:
  *   fast       tagging, quick metadata, batch RSS summaries
@@ -92,7 +93,7 @@ const PRESETS: Partial<Record<ProviderId, Presets>> = {
   // there is no preset: OMNILINK_AI_MODEL (or a per-role variable) is required.
 };
 
-const ROLE_ENV: Record<AiRole, string> = {
+export const ROLE_ENV: Record<AiRole, string> = {
   fast: 'OMNILINK_AI_MODEL_FAST',
   standard: 'OMNILINK_AI_MODEL_STANDARD',
   reasoning: 'OMNILINK_AI_MODEL_REASONING',
@@ -153,6 +154,32 @@ function credentialsFor(provider: ProviderId, env: NodeJS.ProcessEnv): ProviderC
   }
 }
 
+const KEY_VARIABLE: Record<ProviderId, string | null> = {
+  google: 'GEMINI_API_KEY',
+  openai: 'OPENAI_API_KEY',
+  anthropic: 'ANTHROPIC_API_KEY',
+  openrouter: 'OPENROUTER_API_KEY',
+  ollama: null,
+};
+
+/** The variable that holds a provider's key; null when it needs none. */
+export function keyVariable(provider: ProviderId): string | null {
+  return KEY_VARIABLE[provider];
+}
+
+export function hasCredentials(provider: ProviderId, env: NodeJS.ProcessEnv): boolean {
+  return credentialsFor(provider, env) !== undefined;
+}
+
+export function providerPreset(provider: ProviderId): Presets | undefined {
+  return PRESETS[provider];
+}
+
+/** The provider used when none is chosen: only a Gemini key selects one. */
+export function defaultProvider(env: NodeJS.ProcessEnv): ProviderId | null {
+  return geminiApiKey(env) ? 'google' : null;
+}
+
 function unique(refs: ModelRef[]): ModelRef[] {
   const seen = new Set<string>();
   return refs.filter((ref) => {
@@ -174,6 +201,9 @@ function resolveEmbedding(provider: ProviderId, env: NodeJS.ProcessEnv): Embeddi
   if (setting?.toLowerCase() === 'none') return null;
   if (setting) {
     const ref = parseModelRef(setting, provider);
+    if (ref.provider === 'anthropic') {
+      throw new AiConfigError('Anthropic has no embedding models. Name another provider for search, such as openai:text-embedding-3-small.');
+    }
     const preset = PRESETS[ref.provider]?.embedding;
     const dimensions = preset?.model === ref.model ? preset.dimensions : undefined;
     return { ...ref, profile: embeddingProfile(ref), ...(dimensions ? { dimensions } : {}) };
@@ -198,10 +228,10 @@ export function resolveAiConfig(env: NodeJS.ProcessEnv = process.env): AiConfig 
       throw new AiConfigError(`OMNILINK_AI_PROVIDER must be one of ${PROVIDER_IDS.join(', ')} or none; got "${providerSetting}".`);
     }
     provider = providerSetting;
-  } else if (geminiApiKey(env)) {
-    provider = 'google';
   } else {
-    return null;
+    const fallback = defaultProvider(env);
+    if (!fallback) return null;
+    provider = fallback;
   }
 
   const shared = read(env, 'OMNILINK_AI_MODEL');
@@ -216,7 +246,7 @@ export function resolveAiConfig(env: NodeJS.ProcessEnv = process.env): AiConfig 
     } else if (presetChain.length > 0) {
       roles[role] = presetChain;
     } else {
-      throw new AiConfigError(`${provider} has no default models. Set OMNILINK_AI_MODEL (or ${ROLE_ENV[role]}).`);
+      throw new AiConfigError(`${provider} has no default models. Choose a model for each job in Settings, or set OMNILINK_AI_MODEL (or ${ROLE_ENV[role]}).`);
     }
   }
 
@@ -227,7 +257,7 @@ export function resolveAiConfig(env: NodeJS.ProcessEnv = process.env): AiConfig 
   if (embedding) used.add(embedding.provider);
   for (const id of used) {
     const creds = credentialsFor(id, env);
-    if (!creds) throw new AiConfigError(`${id} is configured but its API key is not set.`);
+    if (!creds) throw new AiConfigError(`${id} is configured but its API key is not set. Set ${keyVariable(id)}, then restart the server and any MCP clients.`);
     credentials[id] = creds;
   }
 

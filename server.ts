@@ -15,7 +15,8 @@ import { analyzeAndSuggestTags } from './src/services/autoTagging';
 import { normalizeUrl, checkDuplicateInLinks } from './src/utils/url';
 import { DuplicateRestoreUrlError, LOCAL_WORKSPACE_ID, omniDb } from './server/db';
 import { hybridSearchEngine } from './server/hybridSearch';
-import { configuredAi, configuredAiError, type AiEmbedder, type AiRuntime } from './server/ai';
+import { configuredAi, configuredAiError, setAiSettingsSource, type AiEmbedder, type AiRuntime } from './server/ai';
+import { createAiSettingsRouter, loadAiSettings } from './server/aiSettingsRoutes';
 import { AskAnswerSchema, AutoTagSchema, ClusterListSchema, ExtractionSchema } from './server/ai/schemas';
 import { getPersistedOrchestratorStats } from './server/orchestratorStats';
 import { isWeakExtractedTitle, titleFromUrl } from './server/linkPreview';
@@ -45,6 +46,8 @@ dotenv.config();
 const app = express();
 const runtimeConfig = loadRuntimeConfig();
 const authStackPromise = createAuthStack(runtimeConfig, omniDb);
+// In multi-user mode the operator's environment decides, not a saved choice.
+if (runtimeConfig.mode === 'local') setAiSettingsSource(() => loadAiSettings(omniDb));
 
 // Behind a reverse proxy, req.ip must come from X-Forwarded-For so sign-in rate
 // limits apply per client instead of to the proxy's own address.
@@ -84,6 +87,17 @@ app.use(async (req, res, next) => {
   }
 });
 app.use(createAiAdmissionMiddleware(runtimeConfig, omniDb));
+
+app.use('/api/settings/ai', createAiSettingsRouter({
+  db: omniDb,
+  editable: runtimeConfig.mode === 'local',
+  onEmbeddingChange: () => {
+    // Let a run for the previous model stop first, then index with the new one.
+    void hybridSearchEngine.whenIdle()
+      .then(() => hybridSearchEngine.runBackgroundIndexing(getEmbedder()))
+      .catch((err) => console.warn('[HybridSearch] Re-indexing after a model change stopped:', err));
+  },
+}));
 
 // Healthcheck endpoint for Docker container & Cloud Load Balancers
 app.get(['/health', '/api/health'], (req, res) => {
@@ -1565,9 +1579,15 @@ app.post('/api/ai/search/hybrid', validateBody(HybridSearchSchema), async (req, 
 // POST /api/ai/embeddings/reindex - Trigger full vector re-indexing
 app.post('/api/ai/embeddings/reindex', async (req, res) => {
   try {
-    const genAi = getAi();
-    const result = await hybridSearchEngine.runBackgroundIndexing(genAi?.embedder ?? null, workspaceFor(req));
-    res.json({ success: true, ...result });
+    const started = !hybridSearchEngine.indexing;
+    const run = hybridSearchEngine.runBackgroundIndexing(getEmbedder(), workspaceFor(req));
+    if (req.body?.background === true) {
+      // The settings screen polls the status instead of holding a request open.
+      run.catch((err) => console.warn('[HybridSearch] Background re-indexing stopped:', err));
+      res.status(202).json({ success: true, started });
+      return;
+    }
+    res.json({ success: true, ...(await run) });
   } catch (err: any) {
     if (respondToAiQuotaError(err, res)) return;
     console.error('Reindexing error:', err);
@@ -1588,6 +1608,7 @@ app.get('/api/ai/embeddings/status', (req, res) => {
     unindexed,
     percentage: total > 0 ? Math.round((indexed / total) * 100) : 100,
     model: activeModel,
+    indexing: hybridSearchEngine.indexing,
   });
 });
 
