@@ -269,4 +269,18 @@ describe('orchestrator routing across providers', () => {
     expect(limits[0]).toBeLessThanOrEqual(ROLE_TIMEOUT_MS.reasoning);
     expect(limits[1]).toBeLessThanOrEqual(ROLE_TIMEOUT_MS.fast);
   });
+
+  it('gives Ask from the web app the longer limit even though it pins a standard model', async () => {
+    const google = resolveAiConfig({ GEMINI_API_KEY: 'k' })!;
+    const generate = vi.fn(async () => ({ text: '{}', data: {} }));
+    const ai = { config: google, generator: { generate }, embedder: null } as any;
+
+    // The request /api/ai/ask builds for the Ask window.
+    await ModelOrchestrator.executeStructuredPrompt(
+      ai, { taskType: 'deep_reasoning', preferredModel: 'gemini-3.7-flash', forceThinking: true }, 'q');
+
+    const [request] = generate.mock.calls[0] as any[];
+    expect(request).toMatchObject({ reasoning: 'high' });
+    expect(request.timeoutMs).toBeGreaterThan(55_000);
+  });
 });

@@ -313,6 +313,9 @@ export class ModelOrchestrator {
 
     // Thinking applies to the primary model only, as before provider support.
     const reasoning = decision.thinkingLevel ? THINKING_TO_REASONING[decision.thinkingLevel] : undefined;
+    // Time limit and unseen-reply charge follow the thinking level. The Ask
+    // window pins a standard-role model but still runs it with high thinking.
+    const limitRole: AiRole = decision.thinkingLevel === 'HIGH' ? 'reasoning' : decision.role;
     let lastError: string | null = null;
     let fallbackHops = 0;
 
@@ -342,7 +345,7 @@ export class ModelOrchestrator {
             system: systemInstruction,
             schema,
             reasoning: i === 0 ? reasoning : undefined,
-            timeoutMs: Math.min(ROLE_TIMEOUT_MS[decision.role], remainingMs),
+            timeoutMs: Math.min(ROLE_TIMEOUT_MS[limitRole], remainingMs),
           });
           const rawText = result.text || null;
           providerCompleted = true;
@@ -386,7 +389,7 @@ export class ModelOrchestrator {
         } catch (err: any) {
           if (err instanceof AiQuotaExceededError) throw err;
           if (!providerCompleted) {
-            const billed = billedOutputCharacters(err, decision.role);
+            const billed = billedOutputCharacters(err, limitRole);
             recordAiProviderAttempt({
               model: currentModel,
               inputCharacters: prompt.length,
