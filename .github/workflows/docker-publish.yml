@@ -5,9 +5,20 @@ on:
     branches:
       - main
       - master
-    tags:
-      - 'v*'
+  # Called by release-please.yml. A tag made with GITHUB_TOKEN does not start
+  # workflows, so publishing cannot wait for a tag push.
+  workflow_call:
+    inputs:
+      version:
+        description: Release to publish, for example 1.4.0
+        required: true
+        type: string
   workflow_dispatch:
+    inputs:
+      version:
+        description: Existing release to add a version tag for, for example 1.4.0. Leave empty to build this branch.
+        required: false
+        type: string
 
 env:
   REGISTRY: ghcr.io
@@ -30,6 +41,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.version != '' && format('refs/tags/omnilink-ai-v{0}', inputs.version) || github.sha }}
 
       - name: Set up QEMU for multi-arch emulation
         uses: docker/setup-qemu-action@v3
@@ -49,14 +62,20 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=false
+          # A branch build gets latest, the branch name and the commit. A
+          # release build gets only its version, so it cannot move latest. The
+          # shared 1 and 1.4 tags move only for a new release, not when an old
+          # version is added by hand.
           tags: |
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
-            type=ref,event=branch
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=semver,pattern=v{{version}}
-            type=sha,format=short
+            type=raw,value=latest,enable=${{ inputs.version == '' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') }}
+            type=ref,event=branch,enable=${{ inputs.version == '' }}
+            type=sha,format=short,enable=${{ inputs.version == '' }}
+            type=semver,pattern={{version}},value=${{ inputs.version }},enable=${{ inputs.version != '' }}
+            type=semver,pattern=v{{version}},value=${{ inputs.version }},enable=${{ inputs.version != '' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.version }},enable=${{ inputs.version != '' && github.event_name != 'workflow_dispatch' }}
+            type=semver,pattern={{major}},value=${{ inputs.version }},enable=${{ inputs.version != '' && github.event_name != 'workflow_dispatch' }}
 
       - name: Build and push Docker image
         uses: docker/build-push-action@v6

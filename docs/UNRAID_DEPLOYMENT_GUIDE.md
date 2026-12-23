@@ -91,6 +91,17 @@ Whenever you commit code to your GitHub repo:
 
 ---
 
+### Choosing a version
+
+| Image tag | What you get |
+| --- | --- |
+| `latest` | The newest build of `main`. It can include changes that are not in a release yet. |
+| `1.4.0` | That release, and nothing newer. There are no tags for 1.1.0 to 1.3.1. |
+
+To stay on one release or go back to it, change the end of **Repository** from `:latest` to `:1.4.0`. Back up `/mnt/user/appdata/omnilink` first. All versions are on the [releases page](https://github.com/vivekmaru/omnilink-ai/releases).
+
+---
+
 ### Automated Updates (Hands-Off)
 
 #### Option A: Unraid CA Auto Update Applications Plugin (Recommended)
