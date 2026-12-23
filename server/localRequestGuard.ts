@@ -31,8 +31,8 @@ function originHost(origin: string): string | null {
 
 /**
  * Local mode has no login, so a website open in the same browser must not be
- * able to use the API. Browsers describe each request in headers that pages
- * cannot change:
+ * able to use the API. docs/LOCAL_API_SECURITY.md explains the attacks.
+ * Browsers describe each request in headers that pages cannot change:
  *
  * | Client                                   | Sec-Fetch-Site    | Origin          | Result  |
  * | ---------------------------------------- | ----------------- | --------------- | ------- |

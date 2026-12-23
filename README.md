@@ -149,6 +149,7 @@ Restart Claude Desktop, and Claude will now have direct access to `search_reposi
 ## 📚 Documentation & Integration Guides
 
 - 🤖 [**Choosing an AI provider**](docs/AI_PROVIDERS.md)
+- 🔒 [**Why a website could reach your local OmniLink**](docs/LOCAL_API_SECURITY.md)
 - [**Engineering roadmap and current validation**](docs/SECURITY_PERFORMANCE_AUDIT_2026-08-30.md#engineering-roadmap)
 - 🛡️ [**Security & Performance Audit (2026-08-30)**](docs/SECURITY_PERFORMANCE_AUDIT_2026-08-30.md)
 - 🧭 [**Phase 1 Security Boundary Plan**](docs/PHASE_1_SECURITY_BOUNDARY_PLAN.md)
