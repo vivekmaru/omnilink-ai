@@ -47,6 +47,31 @@ On a fresh install the sign-in page offers "Create the owner account"; after tha
 
 Behind a reverse proxy, set `OMNILINK_TRUST_PROXY` so the client address comes from `X-Forwarded-For` instead of the proxy's own address. Without it, every visitor shares one rate-limit bucket. Use the number of proxy hops (`1` for a single Caddy or nginx in front of OmniLink) or the proxy's address or subnet (`loopback`, `10.0.0.0/8`). `true` is rejected because it would trust addresses any client can forge.
 
+### Create the owner account before going public
+
+With `first-user`, whoever signs up first owns the server. On a server that is already public, that could be a stranger. Create your account from the server itself, before you open the port, start the proxy or connect the tunnel.
+
+1. Start OmniLink with the settings above.
+2. On the server, open `bash`. With Docker, run `docker exec -it omnilink-ai bash`.
+3. Run this with your own address after `Origin:` and your port after `localhost:`. It must match `OMNILINK_APP_ORIGIN` exactly.
+
+   ```bash
+   read -rp "Email: " email; read -rsp "Password: " password; echo
+   curl http://localhost:3000/auth/password/signup \
+     -H "Origin: https://links.example.com" \
+     --data-urlencode "email=$email" --data-urlencode "password=$password"
+   # -> {"authenticated":true}
+   ```
+
+4. Check that sign-up is now closed, then make the server public:
+
+   ```bash
+   curl http://localhost:3000/auth/providers
+   # -> {"provider":"password","signupOpen":false,"needsSetup":false}
+   ```
+
+If step 3 answers `Sign-up is closed on this server.` and you have no account yet, someone else signed up first. Take the server offline and start again with an empty data folder.
+
 ## Staging release gate
 
 Run the repository gates before building the image:
