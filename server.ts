@@ -39,15 +39,18 @@ import {
   attachEndpointPolicy, normalizeRoutePath,
 } from './server/securityBoundary';
 import { describeUnsafeRemoteWarning, loadRuntimeConfig } from './server/runtimeConfig';
+import { asyncHandler, asyncRoutes } from './server/asyncRoutes';
 import { createAuthStack } from './server/auth/http';
+import { SqliteAccountStore } from './server/storage/accounts';
 import { createLocalRequestGuard } from './server/localRequestGuard';
 import { AiQuotaExceededError, createAiAdmissionMiddleware, currentAiUsagePermit } from './server/aiUsage';
 
 dotenv.config();
 
 const app = express();
+const routes = asyncRoutes(app);
 const runtimeConfig = loadRuntimeConfig();
-const authStackPromise = createAuthStack(runtimeConfig, omniDb);
+const authStackPromise = createAuthStack(runtimeConfig, new SqliteAccountStore(omniDb));
 // In multi-user mode the operator's environment decides, not a saved choice.
 if (runtimeConfig.mode === 'local') setAiSettingsSource(() => loadAiSettings(omniDb));
 
@@ -73,29 +76,22 @@ app.use((req, res, next) => {
 });
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 app.use(attachEndpointPolicy);
-app.use(async (req, res, next) => {
-  try {
-    const stack = await authStackPromise;
-    const handlers: express.RequestHandler[] = [...stack.middleware, stack.router];
-    let index = 0;
-    const run = (error?: unknown): void => {
-      if (error) return next(error);
-      const handler = handlers[index++];
-      if (!handler) return next();
-      try {
-        const result = (handler as any)(req, res, run);
-        if (result && typeof (result as Promise<unknown>).catch === 'function') {
-          (result as Promise<unknown>).catch(run);
-        }
-      } catch (handlerError) {
-        run(handlerError);
-      }
-    };
-    run();
-  } catch (error) {
-    next(error);
-  }
-});
+app.use(asyncHandler(async (req, res, next) => {
+  const stack = await authStackPromise;
+  const handlers: express.RequestHandler[] = [...stack.middleware, stack.router];
+  let index = 0;
+  const run = (error?: unknown): void => {
+    if (error) return next(error);
+    const handler = handlers[index++];
+    if (!handler) return next();
+    try {
+      handler(req, res, run);
+    } catch (handlerError) {
+      next(handlerError);
+    }
+  };
+  run();
+}));
 app.use(createAiAdmissionMiddleware(runtimeConfig, omniDb));
 
 app.use('/api/settings/ai', createAiSettingsRouter({
@@ -110,7 +106,7 @@ app.use('/api/settings/ai', createAiSettingsRouter({
 }));
 
 // Healthcheck endpoint for Docker container & Cloud Load Balancers
-app.get(['/health', '/api/health'], (req, res) => {
+routes.get(['/health', '/api/health'], (req, res) => {
   try {
     res.json({
       status: 'ok',
@@ -396,7 +392,7 @@ function getFaviconUrl(url: string): string {
 // --- API Endpoints ---
 
 // GET /api/links - Query and filter with ETag / 304 Not Modified support
-app.get('/api/links', (req, res, next) => {
+routes.get('/api/links', (req, res, next) => {
   const keys = Object.keys(req.query);
   const library = req.query.view === 'library';
   const complete = keys.length === (library ? 2 : 1) && req.query.isArchived === 'all';
@@ -507,7 +503,7 @@ app.get('/api/links', (req, res, next) => {
 });
 
 // POST /api/links - Add link with optional auto-AI extraction
-app.post('/api/links', validateBody(CreateLinkSchema), async (req, res) => {
+routes.post('/api/links', validateBody(CreateLinkSchema), async (req, res) => {
   try {
     const workspaceId = workspaceFor(req);
     const { url, title, notes, category, tags, autoAiExtract, source } = req.body;
@@ -623,7 +619,7 @@ function extractUrlAndText(rawUrl?: string, rawText?: string, rawTitle?: string)
 }
 
 // POST /api/share/quick - Instant ingress from iOS Shortcuts, Android Tasker, Raycast, or Webhooks
-app.post('/api/share/quick', async (req, res) => {
+routes.post('/api/share/quick', async (req, res) => {
   if (runtimeConfig.mode === 'multi-user' && req.securityContext?.authMethod !== 'service-token') {
     res.status(403).json({ error: 'Multi-user quick share requires a workspace-scoped service token.' });
     return;
@@ -735,12 +731,12 @@ app.post('/api/share/quick', async (req, res) => {
 });
 
 // Express otherwise dispatches HEAD to the mutating GET handler.
-app.head('/api/share/quick', (_req, res) => { res.sendStatus(204); });
+routes.head('/api/share/quick', (_req, res) => { res.sendStatus(204); });
 
 // GET /api/share/quick - Simple GET ingress for multi-user service tokens. Without
 // a login any link or image could trigger it, so local mode only opens the app's
 // "Add link" window, where the user confirms.
-app.get('/api/share/quick', async (req, res) => {
+routes.get('/api/share/quick', async (req, res) => {
   if (runtimeConfig.mode === 'local') {
     if (!req.get('accept')?.includes('text/html')) {
       res.status(405).set('Allow', 'POST').json({ error: 'Use POST to save a link.' });
@@ -806,7 +802,7 @@ app.get('/api/share/quick', async (req, res) => {
 });
 
 // PUT /api/links/:id - Update link
-app.put('/api/links/:id', validateBody(UpdateLinkSchema), (req, res) => {
+routes.put('/api/links/:id', validateBody(UpdateLinkSchema), (req, res) => {
   const { id } = req.params;
   const workspaceId = workspaceFor(req);
   const updated = omniDb.updateLink(id, req.body, workspaceId);
@@ -826,7 +822,7 @@ app.put('/api/links/:id', validateBody(UpdateLinkSchema), (req, res) => {
 });
 
 // DELETE /api/links/:id - Delete link
-app.delete('/api/links/:id', (req, res) => {
+routes.delete('/api/links/:id', (req, res) => {
   const { id } = req.params;
   const workspaceId = workspaceFor(req);
   const deleted = omniDb.deleteLink(id, workspaceId);
@@ -840,7 +836,7 @@ app.delete('/api/links/:id', (req, res) => {
 });
 
 // Opening a saved copy must never initiate a fetch from the original site.
-app.get('/api/links/:id/saved-reader', (req, res) => {
+routes.get('/api/links/:id/saved-reader', (req, res) => {
   const link = omniDb.getLinkById(req.params.id, workspaceFor(req));
   if (!link?.readerSnapshot) {
     res.status(404).json({ error: 'Saved article unavailable.' });
@@ -851,7 +847,7 @@ app.get('/api/links/:id/saved-reader', (req, res) => {
 });
 
 // GET /api/links/:id/reader - Get or extract offline reader mode article snapshot
-app.get('/api/links/:id/reader', async (req, res) => {
+routes.get('/api/links/:id/reader', async (req, res) => {
   try {
     const { id } = req.params;
     const workspaceId = workspaceFor(req);
@@ -885,7 +881,7 @@ app.get('/api/links/:id/reader', async (req, res) => {
 });
 
 // POST /api/links/:id/reader/snapshot - Force fresh offline article snapshot
-app.post('/api/links/:id/reader/snapshot', async (req, res) => {
+routes.post('/api/links/:id/reader/snapshot', async (req, res) => {
   try {
     const { id } = req.params;
     const workspaceId = workspaceFor(req);
@@ -913,7 +909,7 @@ app.post('/api/links/:id/reader/snapshot', async (req, res) => {
 });
 
 // POST /api/links/batch - Batch operations
-app.post('/api/links/batch', validateBody(BatchActionSchema), (req, res) => {
+routes.post('/api/links/batch', validateBody(BatchActionSchema), (req, res) => {
   const { ids, action, value } = req.body;
   const workspaceId = workspaceFor(req);
 
@@ -945,7 +941,7 @@ app.post('/api/links/batch', validateBody(BatchActionSchema), (req, res) => {
 });
 
 // GET /api/links/check-duplicate & POST /api/links/check-duplicate
-app.get('/api/links/check-duplicate', (req, res) => {
+routes.get('/api/links/check-duplicate', (req, res) => {
   const url = typeof req.query.url === 'string' ? req.query.url : '';
   if (!url) {
     res.json({ isDuplicate: false, existingLink: null, normalizedUrl: '' });
@@ -955,14 +951,14 @@ app.get('/api/links/check-duplicate', (req, res) => {
   res.json(result);
 });
 
-app.post('/api/links/check-duplicate', validateBody(CheckDuplicateSchema), (req, res) => {
+routes.post('/api/links/check-duplicate', validateBody(CheckDuplicateSchema), (req, res) => {
   const { url } = req.body;
   const result = checkDuplicateInLinks(url, linksFor(req));
   res.json(result);
 });
 
 // POST /api/links/merge/:id - Smart merge or update an existing link with new input
-app.post('/api/links/merge/:id', validateBody(MergeLinkSchema), async (req, res) => {
+routes.post('/api/links/merge/:id', validateBody(MergeLinkSchema), async (req, res) => {
   try {
     const { id } = req.params;
     const workspaceId = workspaceFor(req);
@@ -1072,7 +1068,7 @@ app.post('/api/links/merge/:id', validateBody(MergeLinkSchema), async (req, res)
 });
 
 // POST /api/links/preview-metadata - Fetch title/description & auto-suggest tags before save
-app.post('/api/links/preview-metadata', async (req, res) => {
+routes.post('/api/links/preview-metadata', async (req, res) => {
   try {
     const { url } = req.body;
     if (!url || typeof url !== 'string') {
@@ -1126,7 +1122,7 @@ app.post('/api/links/preview-metadata', async (req, res) => {
 });
 
 // POST /api/links/suggest-tags - Auto-tagging suggestions based on title, description, and keywords
-app.post('/api/links/suggest-tags', async (req, res) => {
+routes.post('/api/links/suggest-tags', async (req, res) => {
   try {
     const { url, title, description, notes, preferredModel } = req.body;
     const combinedText = `${title || ''} ${description || ''} ${notes || ''} ${url || ''}`;
@@ -1207,7 +1203,7 @@ Allowed Categories: Dev & Tech, AI & Machine Learning, Design & UI, Reddit Discu
 });
 
 // GET /api/ai/orchestrator-stats - Real-time Model Routing & Telemetry Stats
-app.get('/api/ai/orchestrator-stats', (req, res) => {
+routes.get('/api/ai/orchestrator-stats', (req, res) => {
   try {
     const liveStats = ModelOrchestrator.getStats(configuredAi()?.config ?? null);
     // Local mode does not record quota attempts. Multi-user telemetry must
@@ -1222,7 +1218,7 @@ app.get('/api/ai/orchestrator-stats', (req, res) => {
 });
 
 // GET /api/ai/usage - Current workspace's monthly AI allowance.
-app.get('/api/ai/usage', (req, res) => {
+routes.get('/api/ai/usage', (req, res) => {
   try {
     const workspaceId = workspaceFor(req);
     const now = new Date();
@@ -1244,7 +1240,7 @@ app.get('/api/ai/usage', (req, res) => {
 });
 
 // POST /api/ai/route-preview - Preview model routing decision for a given task/URL
-app.post('/api/ai/route-preview', (req, res) => {
+routes.post('/api/ai/route-preview', (req, res) => {
   try {
     const { taskType, url, platform, promptText, contentLength, itemCount, preferredModel } = req.body;
     const decision = ModelOrchestrator.routeRequest({
@@ -1377,7 +1373,7 @@ Return strictly valid JSON matching the schema.`;
 }
 
 // POST /api/ai/extract - Manual or programmatic AI extraction
-app.post('/api/ai/extract', async (req, res) => {
+routes.post('/api/ai/extract', async (req, res) => {
   try {
     const workspaceId = workspaceFor(req);
     const { url, title, notes, linkId, preferredModel } = req.body;
@@ -1429,7 +1425,7 @@ app.post('/api/ai/extract', async (req, res) => {
 });
 
 // POST /api/ai/cluster - Semantic Topic Grouping of all repository links on the reasoning role
-app.post('/api/ai/cluster', async (req, res) => {
+routes.post('/api/ai/cluster', async (req, res) => {
   try {
     const workspaceLinks = linksFor(req);
     if (workspaceLinks.length === 0) {
@@ -1499,7 +1495,7 @@ ${JSON.stringify(linkSummaries, null, 2)}`;
 });
 
 // POST /api/ai/ask - Conversational RAG over saved repository via Hybrid Search (FTS5 + Dense Vectors + RRF)
-app.post('/api/ai/ask', validateBody(AskRepoSchema), async (req, res) => {
+routes.post('/api/ai/ask', validateBody(AskRepoSchema), async (req, res) => {
   try {
     const { question, preferredModel } = req.body;
     const workspaceId = workspaceFor(req);
@@ -1588,7 +1584,7 @@ Instructions:
 });
 
 // POST /api/ai/search/hybrid - Dedicated Hybrid Lexical + Semantic Search API
-app.post('/api/ai/search/hybrid', validateBody(HybridSearchSchema), async (req, res) => {
+routes.post('/api/ai/search/hybrid', validateBody(HybridSearchSchema), async (req, res) => {
   try {
     const { query, category, platform, readStatus, limit, minScore } = req.body;
     const genAi = getAi();
@@ -1608,7 +1604,7 @@ app.post('/api/ai/search/hybrid', validateBody(HybridSearchSchema), async (req, 
 });
 
 // POST /api/ai/embeddings/reindex - Trigger full vector re-indexing
-app.post('/api/ai/embeddings/reindex', async (req, res) => {
+routes.post('/api/ai/embeddings/reindex', async (req, res) => {
   try {
     const started = !hybridSearchEngine.indexing;
     const run = hybridSearchEngine.runBackgroundIndexing(getEmbedder(), workspaceFor(req));
@@ -1627,7 +1623,7 @@ app.post('/api/ai/embeddings/reindex', async (req, res) => {
 });
 
 // GET /api/ai/embeddings/status - Check vector embedding status
-app.get('/api/ai/embeddings/status', (req, res) => {
+routes.get('/api/ai/embeddings/status', (req, res) => {
   const workspaceId = workspaceFor(req);
   const total = omniDb.count(workspaceId);
   const activeModel = hybridSearchEngine.activeEmbeddingModel();
@@ -1644,7 +1640,7 @@ app.get('/api/ai/embeddings/status', (req, res) => {
 });
 
 // GET /api/stats - Dashboard metrics with ETag support
-app.get('/api/stats', (req, res) => {
+routes.get('/api/stats', (req, res) => {
   if (localNotModified(req, res, 'stats')) return;
   res.json(omniDb.getStats(workspaceFor(req)));
 });
@@ -1660,7 +1656,7 @@ function restoreFailure(res: express.Response, error: unknown) {
   res.status(500).json({ error: 'Import failed. The library was not changed.' });
 }
 
-app.post('/api/import/stage', express.json({ limit: '50mb' }), (req, res) => {
+routes.post('/api/import/stage', express.json({ limit: '50mb' }), (req, res) => {
   try {
     res.json(stagedRestores.append(req.body, req.securityContext!));
   } catch (error) {
@@ -1668,7 +1664,7 @@ app.post('/api/import/stage', express.json({ limit: '50mb' }), (req, res) => {
   }
 });
 
-app.post('/api/import/cancel', (req, res) => {
+routes.post('/api/import/cancel', (req, res) => {
   try {
     stagedRestores.cancel(req.body?.uploadId, req.securityContext!);
     res.json({ success: true });
@@ -1677,7 +1673,7 @@ app.post('/api/import/cancel', (req, res) => {
   }
 });
 
-app.post('/api/import/commit', (req, res) => {
+routes.post('/api/import/commit', (req, res) => {
   try {
     const result = stagedRestores.commit(req.body?.uploadId, req.securityContext!, omniDb);
     saveLinks(workspaceFor(req));
@@ -1688,7 +1684,7 @@ app.post('/api/import/commit', (req, res) => {
 });
 
 // POST /api/import - Restore repository from backup
-app.post('/api/import', express.json({ limit: '50mb' }), (req, res) => {
+routes.post('/api/import', express.json({ limit: '50mb' }), (req, res) => {
   const backup = parseBackup(req.body);
   if ('error' in backup) {
     res.status(400).json({ error: backup.error });
@@ -1709,7 +1705,7 @@ app.post('/api/import', express.json({ limit: '50mb' }), (req, res) => {
 // ==========================================
 
 // GET /api/rss/feeds - List all subscribed feeds with stats
-app.get('/api/rss/feeds', (req, res) => {
+routes.get('/api/rss/feeds', (req, res) => {
   try {
     const workspaceId = workspaceFor(req);
     const feeds = RssFeedManager.getAll(workspaceId);
@@ -1726,7 +1722,7 @@ app.get('/api/rss/feeds', (req, res) => {
 });
 
 // POST /api/rss/feeds - Subscribe to a new RSS feed
-app.post('/api/rss/feeds', validateBody(AddRssFeedSchema), async (req, res) => {
+routes.post('/api/rss/feeds', validateBody(AddRssFeedSchema), async (req, res) => {
   try {
     const workspaceId = workspaceFor(req);
     const { url, title, description, category, defaultTags = req.body.tags, autoAiExtract, pollIntervalMinutes, siteUrl, initialSync } = req.body;
@@ -1793,7 +1789,7 @@ app.post('/api/rss/feeds', validateBody(AddRssFeedSchema), async (req, res) => {
 });
 
 // PUT /api/rss/feeds/:id - Update feed settings
-app.put('/api/rss/feeds/:id', (req, res) => {
+routes.put('/api/rss/feeds/:id', (req, res) => {
   try {
     const { id } = req.params;
     const updated = RssFeedManager.updateFeed(id, req.body, workspaceFor(req));
@@ -1808,7 +1804,7 @@ app.put('/api/rss/feeds/:id', (req, res) => {
 });
 
 // DELETE /api/rss/feeds/:id - Delete feed subscription
-app.delete('/api/rss/feeds/:id', (req, res) => {
+routes.delete('/api/rss/feeds/:id', (req, res) => {
   try {
     const { id } = req.params;
     const workspaceId = workspaceFor(req);
@@ -1833,7 +1829,7 @@ app.delete('/api/rss/feeds/:id', (req, res) => {
 });
 
 // POST /api/rss/discover - Auto-discover RSS/Atom endpoint from website URL
-app.post('/api/rss/discover', async (req, res) => {
+routes.post('/api/rss/discover', async (req, res) => {
   try {
     const { url } = req.body;
     if (!url || typeof url !== 'string') {
@@ -1849,7 +1845,7 @@ app.post('/api/rss/discover', async (req, res) => {
 });
 
 // POST /api/rss/feeds/:id/sync - Sync single feed
-app.post('/api/rss/feeds/:id/sync', async (req, res) => {
+routes.post('/api/rss/feeds/:id/sync', async (req, res) => {
   try {
     const { id } = req.params;
     const workspaceId = workspaceFor(req);
@@ -1876,7 +1872,7 @@ app.post('/api/rss/feeds/:id/sync', async (req, res) => {
 });
 
 // POST /api/rss/sync - Sync all enabled feeds
-app.post('/api/rss/sync', async (req, res) => {
+routes.post('/api/rss/sync', async (req, res) => {
   try {
     const workspaceId = workspaceFor(req);
     const result = await RssFeedManager.syncAllEnabledFeeds(omniDb.getAllLinks(workspaceId), getAi(), workspaceId);
@@ -1901,7 +1897,7 @@ app.post('/api/rss/sync', async (req, res) => {
 });
 
 // GET /api/rss/catalog - Curated list of popular dev & tech blogs
-app.get('/api/rss/catalog', (req, res) => {
+routes.get('/api/rss/catalog', (req, res) => {
   try {
     const subscribedUrls = new Set(RssFeedManager.getAll(workspaceFor(req)).map((f) => f.url.toLowerCase()));
     const catalog = CURATED_DEV_FEEDS.map((feed) => ({
@@ -1915,7 +1911,7 @@ app.get('/api/rss/catalog', (req, res) => {
 });
 
 // GET /api/rss/opml/export - Export OPML XML
-app.get('/api/rss/opml/export', (req, res) => {
+routes.get('/api/rss/opml/export', (req, res) => {
   try {
     const opmlXml = RssFeedManager.exportOpml(workspaceFor(req));
     res.setHeader('Content-Type', 'text/xml; charset=utf-8');
@@ -1927,7 +1923,7 @@ app.get('/api/rss/opml/export', (req, res) => {
 });
 
 // POST /api/rss/opml/import - Import OPML XML
-app.post('/api/rss/opml/import', async (req, res) => {
+routes.post('/api/rss/opml/import', async (req, res) => {
   try {
     const workspaceId = workspaceFor(req);
     const { opmlContent, initialSync } = req.body;
@@ -2316,7 +2312,7 @@ async function start() {
       }, 1500);
 
       // Auto-heal existing links with raw Hacker News RSS boilerplate in their summary
-      setTimeout(async () => {
+      const repairSummaries = async (): Promise<void> => {
       try {
         const all = omniDb.getAllLinks();
         const isBroken = (l: LinkItem) => /Article URL:.*Comments URL:/is.test(l.summary?.tldr ?? '');
@@ -2363,11 +2359,12 @@ async function start() {
       } catch (err) {
         console.warn('[AutoHeal] Startup scan notice:', err);
       }
-      }, 3000);
+      };
+      setTimeout(() => { void repairSummaries(); }, 3000);
 
       // Check due times cheaply. A slow poll must finish before the next starts.
       let polling = false;
-      setInterval(async () => {
+      const pollFeeds = async (): Promise<void> => {
         if (polling) return;
         polling = true;
         try {
@@ -2385,9 +2382,13 @@ async function start() {
         } finally {
           polling = false;
         }
-      }, 60_000);
+      };
+      setInterval(() => { void pollFeeds(); }, 60_000);
     }
   });
 }
 
-start();
+start().catch((error: unknown) => {
+  console.error('OmniLink could not start:', error);
+  process.exit(1);
+});

@@ -9,6 +9,7 @@ import { OmniLinkDB } from '../server/db';
 import { createAuthStack } from '../server/auth/http';
 import { AttemptLimiter, hashPassword, normalizeEmail, verifyPassword } from '../server/auth/password';
 import { loadRuntimeConfig } from '../server/runtimeConfig';
+import { SqliteAccountStore } from '../server/storage/accounts';
 import { attachEndpointPolicy } from '../server/securityBoundary';
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -37,7 +38,7 @@ async function startServer(env: Record<string, string> = {}) {
   cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const runtime = loadRuntimeConfig({ ...PASSWORD_ENV, OMNILINK_APP_ORIGIN: origin, ...env });
-  const stack = await createAuthStack(runtime, db);
+  const stack = await createAuthStack(runtime, new SqliteAccountStore(db));
   app.use(express.json());
   app.use(attachEndpointPolicy);
   app.use(...stack.middleware, stack.router);

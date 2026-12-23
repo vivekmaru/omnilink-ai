@@ -48,6 +48,8 @@ omnilink-ai/
 │   ├── runtimeConfig.ts        # Runtime mode and listener settings
 │   ├── securityBoundary.ts     # Endpoint policies and workspace context
 │   ├── db.ts                   # SQLite schema, migrations, and workspace queries
+│   ├── storage/                # Async storage interfaces used by the server
+│   ├── asyncRoutes.ts          # Route registration that catches async errors
 │   ├── hybridSearch.ts         # Embeddings, cosine similarity, and rank fusion
 │   ├── ai/                     # Provider config, saved settings, AI SDK clients and response schemas
 │   ├── aiSettingsRoutes.ts     # Settings screen API (local mode only)
@@ -75,6 +77,8 @@ Local mode has no login, and any website can make the browser send requests to i
 
 - Put API routes under `/api/`, where `server/localRequestGuard.ts` covers them.
 - Never change bookmarks in a GET route.
+- Register routes with `routes.get(...)` and the other `asyncRoutes` methods, never `app.get(...)`. Express 4 lets an error in an async handler stop the server.
+- Always `await` storage calls. In `if (!token)`, a forgotten `await` lets everyone in, and TypeScript does not report it. `npm run lint` catches most cases, but not `promise === null` or a promise passed as a value.
 - Never send `Access-Control-Allow-Origin: *` or echo the caller's `Origin`.
 
 ---

@@ -122,4 +122,8 @@ async function main(): Promise<number> {
   return failures === 0 ? 0 : 1;
 }
 
-main().then((code) => process.exit(code));
+main().then((code) => process.exit(code), (error: unknown) => {
+  // Never print the error itself: provider errors carry the request.
+  console.error(`The check stopped: ${describeProviderError(error)}`);
+  process.exit(1);
+});

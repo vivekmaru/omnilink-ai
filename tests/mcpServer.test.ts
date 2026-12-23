@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createOmniLinkMcpServer } from '../server/mcpServer';
 import { omniDb } from '../server/db';
 
@@ -12,8 +14,8 @@ describe('OmniLink MCP Server Suite', () => {
     vi.unstubAllEnvs();
   });
 
-  it('creates and registers all required MCP tools and resources', () => {
-    const server = createOmniLinkMcpServer();
+  it('creates and registers all required MCP tools and resources', async () => {
+    const server = await createOmniLinkMcpServer();
     expect(server).toBeDefined();
 
     // Verify tool registration through internal tools registry or server instance
@@ -21,7 +23,7 @@ describe('OmniLink MCP Server Suite', () => {
   });
 
   it('runs get_repository_stats and returns database metrics', async () => {
-    const server = createOmniLinkMcpServer();
+    const server = await createOmniLinkMcpServer();
     expect(server).toBeDefined();
 
     // Verify omniDb has entries
@@ -64,5 +66,44 @@ describe('OmniLink MCP Server Suite', () => {
       const check = omniDb.getLinkByUrl(testUrl);
       expect(check).toBeDefined();
     }
+  });
+
+  describe('with accounts', () => {
+    const env = {
+      OMNILINK_MODE: 'multi-user', OMNILINK_AUTH_PROVIDER: 'password', OMNILINK_APP_ORIGIN: 'https://links.example.test',
+      OMNILINK_SESSION_SECRET: 's'.repeat(32), OMNILINK_AI_QUOTA_MONTHLY_UNITS: '1000',
+    };
+    beforeEach(() => { for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value); });
+
+    async function connect(scopes: string[]) {
+      const { user, membership } = omniDb.upsertOidcUser({ issuer: 'https://id.example.test', subject: scopes.join() });
+      const token = omniDb.createServiceToken({ userId: user.id, workspaceId: membership.workspaceId, name: 'MCP', scopes });
+      const server = await createOmniLinkMcpServer({ serviceToken: token.token });
+      const client = new Client({ name: 'test', version: '1' });
+      const [near, far] = InMemoryTransport.createLinkedPair();
+      await Promise.all([server.connect(far), client.connect(near)]);
+      const call = async (name: string, args: Record<string, unknown> = {}) => {
+        const result = await client.callTool({ name, arguments: args });
+        return { refused: result.isError === true, text: JSON.stringify(result.content) };
+      };
+      return { call, client, workspaceId: membership.workspaceId, revoke: () => omniDb.revokeServiceToken(token.id, user.id, membership.workspaceId) };
+    }
+
+    it('refuses to start with a missing or unknown token', async () => {
+      await expect(createOmniLinkMcpServer({ serviceToken: null })).rejects.toThrow('token is required');
+      await expect(createOmniLinkMcpServer({ serviceToken: 'olst_unknown' })).rejects.toThrow('invalid, expired, or revoked');
+    });
+
+    it('checks the scope and revocation on every call', async () => {
+      const { call, client, workspaceId, revoke } = await connect(['repository:read']);
+      expect(await call('get_repository_stats')).toMatchObject({ refused: false });
+      const save = await call('save_bookmark', { url: 'https://refused.invalid/' });
+      expect(save).toMatchObject({ refused: true, text: expect.stringContaining('repository:write') });
+      expect(omniDb.count(workspaceId)).toBe(0);
+      expect(await call('ask_repository', { question: 'x' })).toMatchObject({ refused: true });
+      revoke();
+      expect(await call('get_repository_stats')).toMatchObject({ refused: true });
+      await client.close();
+    });
   });
 });

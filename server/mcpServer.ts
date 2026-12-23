@@ -3,6 +3,7 @@ import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mc
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { LOCAL_WORKSPACE_ID, omniDb } from './db.js';
+import { SqliteAccountStore } from './storage/accounts';
 import { hybridSearchEngine } from './hybridSearch.js';
 import { configuredAi, setAiSettingsSource } from './ai/index.js';
 import { loadAiSettings } from './aiSettingsRoutes.js';
@@ -59,7 +60,8 @@ function detectPlatform(url: string): PlatformType {
   return 'article';
 }
 
-export function createOmniLinkMcpServer(options: OmniLinkMcpServerOptions = {}): McpServer {
+export async function createOmniLinkMcpServer(options: OmniLinkMcpServerOptions = {}): Promise<McpServer> {
+  const accounts = new SqliteAccountStore(omniDb);
   const mode = (process.env.OMNILINK_MODE ?? 'local').trim().toLowerCase();
   if (mode === 'multi-user') loadRuntimeConfig(process.env);
   // Follow choices saved in the web app's settings screen, without a restart.
@@ -73,7 +75,7 @@ export function createOmniLinkMcpServer(options: OmniLinkMcpServerOptions = {}):
   if (mode === 'multi-user' && !serviceToken) {
     throw new Error('MCP service token is required when OMNILINK_MODE=multi-user.');
   }
-  const tokenRecord = mode === 'multi-user' && serviceToken ? omniDb.getServiceToken(serviceToken) : null;
+  const tokenRecord = mode === 'multi-user' && serviceToken ? await accounts.getServiceToken(serviceToken) : null;
   if (mode === 'multi-user' && !tokenRecord) {
     throw new Error('MCP service token is invalid, expired, or revoked.');
   }
@@ -89,20 +91,20 @@ export function createOmniLinkMcpServer(options: OmniLinkMcpServerOptions = {}):
     authMethod: 'local',
     mode: 'local-single-user',
   };
-  const requireScope = (scope: string): void => {
+  const requireScope = async (scope: string): Promise<void> => {
     if (mode === 'multi-user') {
       // Re-resolve on every invocation so expiry and revocation take effect
       // without requiring a long-lived MCP process to restart.
       const activeToken = serviceToken
-        ? omniDb.getServiceToken(serviceToken, scope, workspaceId)
+        ? await accounts.getServiceToken(serviceToken, scope, workspaceId)
         : null;
       if (!activeToken) {
         throw new Error(`MCP service token is invalid, expired, revoked, or lacks required scope: ${scope}`);
       }
     }
   };
-  const withAi = <T>(operation: string, inputCharacters: number, action: () => Promise<T>): Promise<T> => {
-    requireScope('ai:execute');
+  const withAi = async <T>(operation: string, inputCharacters: number, action: () => Promise<T>): Promise<T> => {
+    await requireScope('ai:execute');
     const permit = createServiceAiPermit(
       mcpContext,
       omniDb,
@@ -133,7 +135,7 @@ export function createOmniLinkMcpServer(options: OmniLinkMcpServerOptions = {}):
       limit: z.number().min(1).max(50).default(10).describe('Maximum number of matching bookmarks to return (default: 10)'),
     },
     async ({ query, category, platform, readStatus, limit }) => {
-      requireScope('repository:read');
+      await requireScope('repository:read');
       return withAi('embedding-query', query.length, async () => {
       const results = await hybridSearchEngine.search(query, getAi()?.embedder ?? null, {
         category,
@@ -196,7 +198,7 @@ export function createOmniLinkMcpServer(options: OmniLinkMcpServerOptions = {}):
       category: z.string().optional().describe('Optional category override'),
     },
     async ({ url, title, notes, tags, category }) => {
-      requireScope('repository:write');
+      await requireScope('repository:write');
       return withAi('embedding-indexing', url.length + (title?.length || 0) + (notes?.length || 0), async () => {
       const existing = omniDb.getLinkByUrl(url, workspaceId);
       if (existing) {
@@ -282,7 +284,7 @@ export function createOmniLinkMcpServer(options: OmniLinkMcpServerOptions = {}):
       id_or_url: z.string().describe('The bookmark ID or target URL to read'),
     },
     async ({ id_or_url }) => {
-      requireScope('repository:read');
+      await requireScope('repository:read');
       let link = omniDb.getLinkById(id_or_url, workspaceId) || omniDb.getLinkByUrl(id_or_url, workspaceId);
 
       if (link && link.readerSnapshot) {
@@ -348,8 +350,8 @@ ${liveSnapshot.contentMarkdown}`,
       category: z.string().optional().describe('Optional category filter to constrain RAG context'),
     },
     async ({ question, category }) => {
-      requireScope('repository:read');
-      requireScope('ai:execute');
+      await requireScope('repository:read');
+      await requireScope('ai:execute');
       const ai = getAi();
       return withAi('mcp-synthesis', question.length, async () => {
       const matches = await hybridSearchEngine.search(question, ai?.embedder ?? null, {
@@ -439,7 +441,7 @@ Synthesize a comprehensive, well-structured answer:`;
       category: z.string().optional().describe('Filter by category'),
     },
     async ({ limit, readStatus, category }) => {
-      requireScope('repository:read');
+      await requireScope('repository:read');
       const items = omniDb.getFilteredLinks({
         readStatus,
         category,
@@ -483,7 +485,7 @@ Synthesize a comprehensive, well-structured answer:`;
     'Get overall repository health, total bookmark counts, reading status breakdown, and top categories.',
     {},
     async () => {
-      requireScope('repository:read');
+      await requireScope('repository:read');
       const total = omniDb.count(workspaceId);
       const unread = omniDb.getUnreadCount(workspaceId);
       const read = omniDb.getReadCount(workspaceId);
@@ -518,7 +520,7 @@ Synthesize a comprehensive, well-structured answer:`;
     'library-stats',
     'omnilink://library/stats',
     async (uri) => {
-      requireScope('repository:read');
+      await requireScope('repository:read');
       return {
         contents: [
           {
@@ -539,7 +541,7 @@ Synthesize a comprehensive, well-structured answer:`;
     'library-unread',
     'omnilink://library/unread',
     async (uri) => {
-      requireScope('repository:read');
+      await requireScope('repository:read');
       const unread = omniDb.getFilteredLinks({ readStatus: 'unread', limit: 25 }, workspaceId);
       const md = unread.map((l) => `- [${l.title}](${l.url}) (\`${l.category}\`) - ${l.summary?.tldr || ''}`).join('\n');
       return {
@@ -558,12 +560,10 @@ Synthesize a comprehensive, well-structured answer:`;
 
 // Start STDIO transport when run directly
 if (process.argv[1] && (process.argv[1].endsWith('mcpServer.ts') || process.argv[1].endsWith('mcpServer.js'))) {
-  const mcpServer = createOmniLinkMcpServer();
-  const transport = new StdioServerTransport();
-  mcpServer.connect(transport).then(() => {
+  createOmniLinkMcpServer().then((mcpServer) => mcpServer.connect(new StdioServerTransport())).then(() => {
     console.error('[OmniLink MCP Server] Running on stdio transport.');
   }).catch((err) => {
-    console.error('[OmniLink MCP Server] Failed to connect transport:', err);
+    console.error('[OmniLink MCP Server] Failed to start:', err);
     process.exit(1);
   });
 }

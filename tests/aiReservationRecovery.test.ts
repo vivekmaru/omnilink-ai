@@ -1,3 +1,4 @@
+import type { AddressInfo } from 'node:net';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -152,6 +153,34 @@ describe('workspace AI reservation recovery', () => {
     await expect(runWithAiUsagePermit(permit, () => { throw new Error('stopped'); })).rejects.toThrow('stopped');
     expect(peer.getAiUsageCommittedTotal('books', month)).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('holds no quota for a client that left during the session lookup', async () => {
+    const app = express();
+    const handler = vi.fn();
+    const left = new Promise<void>((resolve) => {
+      app.use((req, res, next) => {
+        req.securityContext = context;
+        req.serviceTokenScopes = ['ai:execute'];
+        res.once('close', () => { next(); resolve(); });
+        client.abort();
+      });
+    });
+    app.use(createAiAdmissionMiddleware({ ...loadRuntimeConfig({}), mode: 'multi-user', quotaMonthlyUnits: 100 }, db));
+    app.post('/api/links', handler);
+    const client = new AbortController();
+    const server = app.listen(0, '127.0.0.1');
+    try {
+      await once(server, 'listening');
+      const { port } = server.address() as AddressInfo;
+      await expect(fetch(`http://127.0.0.1:${port}/api/links`, { method: 'POST', signal: client.signal })).rejects.toThrow();
+      await left;
+      expect(peer.getAiUsageBalance('books', month)).toEqual({ used: 0, reserved: 0 });
+      expect(handler).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it('releases the embedding hold when a provider returns no vector', async () => {

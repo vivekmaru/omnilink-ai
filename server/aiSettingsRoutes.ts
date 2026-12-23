@@ -1,4 +1,5 @@
 import { Router, type NextFunction, type Request, type Response } from 'express';
+import { asyncRoutes } from './asyncRoutes';
 import { AI_ROLES, AiConfigError, resolveAiConfig, type AiRole } from './ai/config';
 import { createAiRuntime, describeProviderError, explainProviderError, type AiRuntime } from './ai/providers';
 import { AutoTagSchema } from './ai/schemas';
@@ -56,6 +57,7 @@ function requireJson(req: Request, res: Response, next: NextFunction): void {
 
 export function createAiSettingsRouter({ db, editable, env = process.env, onEmbeddingChange, createRuntime = createAiRuntime }: Options): Router {
   const router = Router();
+  const routes = asyncRoutes(router);
   let testing = false;
 
   const requireEditable = (_req: Request, res: Response, next: NextFunction): void => {
@@ -81,12 +83,12 @@ export function createAiSettingsRouter({ db, editable, env = process.env, onEmbe
     return choice;
   };
 
-  router.get('/', (_req, res) => {
+  routes.get('/', (_req, res) => {
     // Viewers of a shared server have no use for its provider setup.
     res.json(editable ? describeAiSettings(env, saved()) : { editable: false });
   });
 
-  router.put('/', requireEditable, requireJson, (req, res, next) => {
+  routes.put('/', requireEditable, requireJson, (req, res, next) => {
     const { revision, ...body } = req.body ?? {};
     const current = describeAiSettings(env, saved());
     if (revision !== current.revision) {
@@ -112,7 +114,7 @@ export function createAiSettingsRouter({ db, editable, env = process.env, onEmbe
 
   // One small call per distinct model plus one embedding. No fallbacks, so
   // the result says whether each chosen model works, not whether AI does.
-  router.post('/test', requireEditable, requireJson, async (req, res, next) => {
+  routes.post('/test', requireEditable, requireJson, async (req, res, next) => {
     let runtime: AiRuntime | null;
     try {
       const config = resolveAiConfig(withSavedSettings(env, readChoice(req.body)));
