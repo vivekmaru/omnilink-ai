@@ -221,9 +221,9 @@ export const ClusterView: React.FC<ClusterViewProps> = ({
                         <h5 className="text-sm font-semibold text-slate-900 dark:text-slate-100 line-clamp-2">
                           {link.title || link.url}
                         </h5>
-                        {(link.aiSummary?.tldr || link.description) && (
+                        {(link.summary?.tldr || link.aiSummary?.tldr || link.description) && (
                           <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-2 leading-relaxed">
-                            {link.aiSummary?.tldr || link.description}
+                            {link.summary?.tldr || link.aiSummary?.tldr || link.description}
                           </p>
                         )}
                       </div>

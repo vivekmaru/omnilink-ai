@@ -770,7 +770,15 @@ export default function App() {
     setSyncStatus('syncing');
     addToast('ai', 'Re-reading the page…');
     try {
-      const extraction = await ApiService.extractAI(link.url, link.title, link.notes, link.id);
+      if (!isLocalDraft(link)) {
+        const saved = await ApiService.reExtractBookmark(link);
+        if (generation !== ApiService.getWorkspaceGeneration()) return;
+        handleLinkUpdated(saved);
+        setSyncStatus('synced');
+        addToast('ai', 'Summary and tags updated');
+        return;
+      }
+      const extraction = await ApiService.extractAI(link.url, link.title, link.notes);
       if (generation !== ApiService.getWorkspaceGeneration()) return;
       const tldr = extraction.summary?.tldr || extraction.tldr || link.summary?.tldr || 'Saved in repository';
       const keyTakeaways = extraction.summary?.keyTakeaways || extraction.summary?.takeaways || extraction.keyTakeaways || link.summary?.keyTakeaways || [];
@@ -803,8 +811,8 @@ export default function App() {
       });
       if (generation !== ApiService.getWorkspaceGeneration()) return;
       handleLinkUpdated(updated);
-      setSyncStatus(isLocalDraft(updated) ? 'offline' : 'synced');
-      addToast('ai', isLocalDraft(updated) ? 'Summary and tags saved on this device.' : 'Summary and tags updated');
+      setSyncStatus('offline');
+      addToast('ai', 'Summary and tags saved on this device.');
     } catch (e) {
       if (generation !== ApiService.getWorkspaceGeneration()) return;
       console.error('AI Re-extraction notice:', e);

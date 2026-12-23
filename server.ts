@@ -15,6 +15,7 @@ import { analyzeAndSuggestTags } from './src/services/autoTagging';
 import { normalizeUrl, checkDuplicateInLinks } from './src/utils/url';
 import { DuplicateRestoreUrlError, LOCAL_WORKSPACE_ID, omniDb } from './server/db';
 import { hybridSearchEngine } from './server/hybridSearch';
+import { keepEdits } from './server/keepEdits';
 import { configuredAi, configuredAiError, setAiSettingsSource, type AiEmbedder, type AiRuntime } from './server/ai';
 import { createAiSettingsRouter, loadAiSettings } from './server/aiSettingsRoutes';
 import { AskAnswerSchema, AutoTagSchema, ClusterListSchema, ExtractionSchema } from './server/ai/schemas';
@@ -973,63 +974,66 @@ app.post('/api/links/merge/:id', validateBody(MergeLinkSchema), async (req, res)
       return;
     }
 
-    let mergedTitle = existing.title;
-    let mergedCategory = existing.category;
-    let mergedTags = [...existing.tags];
-    let mergedNotes = existing.notes || '';
+    const merge = (link: LinkItem) => {
+      let mergedTitle = link.title;
+      let mergedCategory = link.category;
+      let mergedTags = [...link.tags];
+      let mergedNotes = link.notes || '';
 
-    const newTags: string[] = Array.isArray(tags) ? tags : [];
+      const newTags: string[] = Array.isArray(tags) ? tags : [];
 
-    if (mode === 'overwrite') {
-      // Overwrite mode: replace fields if provided
-      if (title && title.trim()) mergedTitle = title.trim();
-      if (category && category.trim()) mergedCategory = category.trim();
-      if (newTags.length > 0) mergedTags = newTags;
-      if (notes !== undefined) mergedNotes = notes;
-    } else {
-      // Smart Merge mode (default): combine tags, append notes, update category if requested
-      if (title && title.trim() && (!existing.title || existing.title === existing.url)) {
-        mergedTitle = title.trim();
-      }
-      if (category && category !== 'Dev & Tech' && existing.category === 'Dev & Tech') {
-        mergedCategory = category;
-      }
-      // Union of tags
-      mergedTags = Array.from(
-        new Set([...existing.tags, ...newTags.map((t) => t.trim().toLowerCase()).filter(Boolean)])
-      );
+      if (mode === 'overwrite') {
+        // Overwrite mode: replace fields if provided
+        if (title && title.trim()) mergedTitle = title.trim();
+        if (category && category.trim()) mergedCategory = category.trim();
+        if (newTags.length > 0) mergedTags = newTags;
+        if (notes !== undefined) mergedNotes = notes;
+      } else {
+        // Smart Merge mode (default): combine tags, append notes, update category if requested
+        if (title && title.trim() && (!link.title || link.title === link.url)) {
+          mergedTitle = title.trim();
+        }
+        if (category && category !== 'Dev & Tech' && link.category === 'Dev & Tech') {
+          mergedCategory = category;
+        }
+        // Union of tags
+        mergedTags = Array.from(
+          new Set([...link.tags, ...newTags.map((t) => t.trim().toLowerCase()).filter(Boolean)])
+        );
 
-      // Append notes cleanly if new notes are provided and not already present
-      if (notes && typeof notes === 'string' && notes.trim()) {
-        const newNotesClean = notes.trim();
-        if (!mergedNotes.includes(newNotesClean)) {
-          const dateStr = new Date().toLocaleDateString('en-US', {
-            month: 'short',
-            day: 'numeric',
-            year: 'numeric',
-          });
-          mergedNotes = mergedNotes
-            ? `${mergedNotes}\n\n[Merged Update • ${dateStr}]:\n${newNotesClean}`
-            : newNotesClean;
+        // Append notes cleanly if new notes are provided and not already present
+        if (notes && typeof notes === 'string' && notes.trim()) {
+          const newNotesClean = notes.trim();
+          if (!mergedNotes.includes(newNotesClean)) {
+            const dateStr = new Date().toLocaleDateString('en-US', {
+              month: 'short',
+              day: 'numeric',
+              year: 'numeric',
+            });
+            mergedNotes = mergedNotes
+              ? `${mergedNotes}\n\n[Merged Update • ${dateStr}]:\n${newNotesClean}`
+              : newNotesClean;
+          }
         }
       }
-    }
 
-    let updatedSummary = existing.summary;
-    let updatedAiScore = existing.aiScore;
+      return { title: mergedTitle, category: mergedCategory, tags: mergedTags, notes: mergedNotes };
+    };
+
+    let aiTags: string[] = [];
+    const aiUpdate: Partial<Pick<LinkItem, 'summary' | 'aiScore'>> = {};
 
     // Optional re-extract with the configured AI provider if requested
     if (autoAiExtract) {
       try {
         const ai = getAi();
         if (ai) {
-          const aiData = await extractWithAi(existing.url, mergedTitle, mergedNotes, existing.platform);
+          const draft = merge(existing);
+          const aiData = await extractWithAi(existing.url, draft.title, draft.notes, existing.platform);
           if (aiData) {
-            if (aiData.summary) updatedSummary = aiData.summary;
-            if (aiData.aiScore) updatedAiScore = aiData.aiScore;
-            if (aiData.tags && Array.isArray(aiData.tags)) {
-              mergedTags = Array.from(new Set([...mergedTags, ...aiData.tags]));
-            }
+            if (aiData.summary) aiUpdate.summary = aiData.summary;
+            if (aiData.aiScore) aiUpdate.aiScore = aiData.aiScore;
+            if (Array.isArray(aiData.tags)) aiTags = aiData.tags;
           }
         }
       } catch (aiErr) {
@@ -1038,13 +1042,13 @@ app.post('/api/links/merge/:id', validateBody(MergeLinkSchema), async (req, res)
       }
     }
 
-    const updatedLink = omniDb.updateLink(id, {
-      title: mergedTitle,
-      category: mergedCategory,
-      tags: mergedTags,
-      notes: mergedNotes,
-      summary: updatedSummary,
-      aiScore: updatedAiScore,
+    // Merge into the bookmark as it is now: it may have been edited during the AI call.
+    const current = omniDb.getLinkById(id, workspaceId);
+    const merged = current && merge(current);
+    const updatedLink = merged && omniDb.updateLink(id, {
+      ...merged,
+      ...aiUpdate,
+      tags: Array.from(new Set([...merged.tags, ...aiTags])),
     }, workspaceId, existing.url);
 
     if (!updatedLink) {
@@ -1383,16 +1387,20 @@ app.post('/api/ai/extract', async (req, res) => {
     }
 
     const platform = detectPlatform(url);
+    const before = linkId ? omniDb.getLinkById(linkId, workspaceId) : null;
     const aiData = await extractWithAi(url, title, notes, platform, preferredModel);
 
     // If linkId is provided, auto-update the database item in SQLite
-    if (linkId && aiData) {
+    if (before && aiData) {
       const existing = omniDb.getLinkById(linkId, workspaceId);
       if (existing) {
         const updated = omniDb.updateLink(linkId, {
-          title: title?.trim() || aiData.title || existing.title,
-          author: aiData.author || existing.author,
-          category: aiData.category || existing.category,
+          ...keepEdits(before, existing, {
+            // The app sends the current title as context; only a new one replaces the AI's.
+            title: (title?.trim() !== before.title && title?.trim()) || aiData.title || existing.title,
+            author: aiData.author || existing.author,
+            category: aiData.category || existing.category,
+          }),
           tags: Array.from(new Set([...existing.tags, ...(aiData.tags || [])])),
           summary: aiData.summary || existing.summary,
           readingTimeMinutes: aiData.readingTimeMinutes || existing.readingTimeMinutes,
@@ -1404,9 +1412,9 @@ app.post('/api/ai/extract', async (req, res) => {
           return;
         }
         saveLinks(workspaceId);
-        if (updated) {
-          hybridSearchEngine.indexLink(updated, getEmbedder(), workspaceId).catch(() => {});
-        }
+        hybridSearchEngine.indexLink(updated, getEmbedder(), workspaceId).catch(() => {});
+        res.json({ result: aiData, link: updated, success: true });
+        return;
       }
     }
 
@@ -2311,9 +2319,8 @@ async function start() {
       setTimeout(async () => {
       try {
         const all = omniDb.getAllLinks();
-        const brokenLinks = all.filter((l) =>
-          l.summary?.tldr && /Article URL:.*Comments URL:/is.test(l.summary.tldr)
-        );
+        const isBroken = (l: LinkItem) => /Article URL:.*Comments URL:/is.test(l.summary?.tldr ?? '');
+        const brokenLinks = all.filter(isBroken);
         if (brokenLinks.length > 0) {
           console.log(`[AutoHeal] Found ${brokenLinks.length} items with raw HN boilerplate. Starting AI re-extraction...`);
           const ai = getAi();
@@ -2321,25 +2328,30 @@ async function start() {
             try {
               if (ai) {
                 const aiRes = await extractWithAi(bl.url, bl.title, '', bl.platform);
-                if (aiRes && aiRes.summary) {
-                  omniDb.updateLink(bl.id, {
-                    title: aiRes.title || bl.title,
-                    author: aiRes.author || bl.author,
-                    category: aiRes.category || bl.category,
-                    tags: Array.from(new Set([...bl.tags, ...(aiRes.tags || [])])),
+                const current = omniDb.getLinkById(bl.id);
+                if (aiRes && aiRes.summary && current && isBroken(current)) {
+                  const healed = omniDb.updateLink(bl.id, {
+                    ...keepEdits(bl, current, {
+                      title: aiRes.title || bl.title,
+                      author: aiRes.author || bl.author,
+                      category: aiRes.category || bl.category,
+                    }),
+                    tags: Array.from(new Set([...current.tags, ...(aiRes.tags || [])])),
                     summary: aiRes.summary,
                     readingTimeMinutes: aiRes.readingTimeMinutes || bl.readingTimeMinutes,
                     aiScore: aiRes.aiScore || bl.aiScore,
-                    readerSnapshot: aiRes.readerSnapshot || bl.readerSnapshot,
+                    readerSnapshot: aiRes.readerSnapshot || current.readerSnapshot,
                   }, LOCAL_WORKSPACE_ID, bl.url);
+                  if (healed) await hybridSearchEngine.indexLink(healed, getEmbedder());
                 }
               } else {
-                omniDb.updateLink(bl.id, {
+                const healed = omniDb.updateLink(bl.id, {
                   summary: {
                     tldr: `Curated tech discussion: "${bl.title}".`,
                     keyTakeaways: [`Published via ${bl.feedTitle || 'Hacker News'}`],
                   },
                 });
+                if (healed) await hybridSearchEngine.indexLink(healed, getEmbedder());
               }
             } catch (healErr) {
               console.warn(`[AutoHeal] Skipped ${bl.id}:`, healErr);

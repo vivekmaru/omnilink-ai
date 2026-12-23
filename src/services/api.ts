@@ -774,10 +774,14 @@ export class ApiService {
     }
   }
 
-  private static async writeBookmark(id: string, method: 'PUT' | 'POST', body: object): Promise<LinkItem> {
+  private static async writeBookmark(
+    id: string,
+    method: 'PUT' | 'POST',
+    body: object,
+    path = (method === 'PUT' ? '/api/links/' : '/api/links/merge/') + encodeURIComponent(id),
+  ): Promise<LinkItem> {
     const generation = this.workspaceGeneration;
-    const path = method === 'PUT' ? '/api/links/' : '/api/links/merge/';
-    const res = await this.request(path + encodeURIComponent(id), {
+    const res = await this.request(path, {
       method,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -800,6 +804,14 @@ export class ApiService {
   static async updateLink(id: string, updates: Partial<LinkItem>): Promise<LinkItem> {
     const draft = this.findDraft(id);
     return draft ? this.saveDraft(draft, updates) : this.withWrite([id], () => this.writeBookmark(id, 'PUT', updates));
+  }
+
+  /**
+   * Run AI extraction on a bookmark the server has, and return it as saved.
+   * The server keeps edits made meanwhile, so do not send the result back.
+   */
+  static async reExtractBookmark(link: LinkItem): Promise<LinkItem> {
+    return this.writeBookmark(link.id, 'POST', { url: link.url, title: link.title, notes: link.notes, linkId: link.id }, '/api/ai/extract');
   }
 
   // Check duplicate link in background (offline cache + server validation)
@@ -939,14 +951,12 @@ export class ApiService {
     url: string,
     title?: string,
     notes?: string,
-    linkId?: string,
-    preferredModel?: string
   ): Promise<any> {
     try {
       const res = await this.request('/api/ai/extract', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url, title, notes, linkId, preferredModel }),
+        body: JSON.stringify({ url, title, notes }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));

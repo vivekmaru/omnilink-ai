@@ -167,7 +167,7 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                   </div>
                 ) : (
                   colLinks.map((link) => {
-                    const tldr = link.aiSummary?.tldr || link.summary?.tldr || link.description;
+                    const tldr = link.summary?.tldr || link.aiSummary?.tldr || link.description;
                     const isDragging = draggedLinkId === link.id;
                     const isSelected = selectedIds.includes(link.id);
 

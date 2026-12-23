@@ -422,6 +422,7 @@ describe('workspace backup client', () => {
   const changes = [
     ['edit', () => ApiService.updateLink(active.id, { notes: 'New note' })],
     ['merge', () => ApiService.mergeLink(active.id, { notes: 'New note', mode: 'smart_merge' })],
+    ['re-extract', () => ApiService.reExtractBookmark(active)],
     ['delete', () => ApiService.deleteLink(active.id)],
   ] as const;
 
