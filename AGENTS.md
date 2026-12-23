@@ -69,6 +69,16 @@ omnilink-ai/
 
 ---
 
+## 🔒 Rules for API Routes
+
+Local mode has no login, and any website can make the browser send requests to it. See [why and how](docs/LOCAL_API_SECURITY.md).
+
+- Put API routes under `/api/`, where `server/localRequestGuard.ts` covers them.
+- Never change bookmarks in a GET route.
+- Never send `Access-Control-Allow-Origin: *` or echo the caller's `Origin`.
+
+---
+
 ## 🛠️ Developer Agent Commands
 
 Always run these standard commands when modifying code:
