@@ -58,6 +58,9 @@ export function createAiAdmissionMiddleware(runtime: RuntimeConfig, db: OmniLink
   return (req: Request, res: Response, next: NextFunction) => {
     const path = normalizeRoutePath(req.path);
     if (!isAiOperation(req, path)) return next();
+    // The client left while its session was being looked up. The events that
+    // release a reservation have already passed, so do not make one.
+    if (res.destroyed) return;
     const context = req.securityContext;
     if (!context) {
       res.status(500).json({ error: 'AI usage context is unavailable.' });

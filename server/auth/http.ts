@@ -1,7 +1,8 @@
 import type { NextFunction, Request, RequestHandler, Response, Router } from 'express';
 import express from 'express';
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import type { OmniLinkDB } from '../db';
+import { asyncHandler, asyncRoutes, type Routes } from '../asyncRoutes';
+import type { AccountStore } from '../storage/accounts';
 import type { RuntimeConfig } from '../runtimeConfig';
 import { readResponseJson } from '../outboundUrlPolicy';
 import {
@@ -52,8 +53,9 @@ export interface AuthStack {
 }
 
 /** Build the mode-aware security boundary. Multi-user initialization performs discovery before listen(). */
-export async function createAuthStack(runtime: RuntimeConfig, db: OmniLinkDB): Promise<AuthStack> {
+export async function createAuthStack(runtime: RuntimeConfig, accounts: AccountStore): Promise<AuthStack> {
   const router = express.Router();
+  const routes = asyncRoutes(router);
   if (runtime.mode === 'local') {
     router.get('/auth/providers', (_req, res) => res.json({ provider: 'local' } satisfies AuthProviderInfo));
     router.get(['/auth/session', '/api/auth/session'], (_req, res) => {
@@ -71,17 +73,17 @@ export async function createAuthStack(runtime: RuntimeConfig, db: OmniLinkDB): P
 
   if (!runtime.auth || !runtime.appOrigin) throw new Error('Multi-user authentication configuration is unavailable.');
   if (runtime.auth.provider === 'password') {
-    registerPasswordRoutes(router, runtime.auth, runtime.appOrigin, db);
+    registerPasswordRoutes(routes, runtime.auth, runtime.appOrigin, accounts);
   } else {
-    await registerOidcRoutes(router, runtime.auth, runtime.appOrigin, db);
+    await registerOidcRoutes(routes, runtime.auth, runtime.appOrigin, accounts);
   }
-  registerSessionRoutes(router, db);
-  registerTokenRoutes(router, db);
+  registerSessionRoutes(routes, accounts);
+  registerTokenRoutes(routes, accounts);
 
   return {
     middleware: [
       createCorsMiddleware(runtime.appOrigin),
-      createContextResolver(db),
+      createContextResolver(accounts),
       createCsrfMiddleware(runtime.appOrigin),
       authorizeRequest,
     ],
@@ -89,15 +91,15 @@ export async function createAuthStack(runtime: RuntimeConfig, db: OmniLinkDB): P
   };
 }
 
-export function createContextResolver(db: OmniLinkDB): RequestHandler {
-  return (req, res, next) => {
+export function createContextResolver(accounts: AccountStore): RequestHandler {
+  return asyncHandler(async (req, res, next) => {
     if (isPublicRequestPath(req.path)) return next();
     const authorization = req.get('authorization');
     if (authorization) {
       const match = /^Bearer ([^\s]+)$/.exec(authorization);
       if (!match) return unauthorized(res);
       const requiredScope = req.endpointPolicy as ServiceTokenScope | undefined;
-      const token = db.getServiceToken(match[1], requiredScope);
+      const token = await accounts.getServiceToken(match[1], requiredScope);
       if (!token) return unauthorized(res);
       req.securityContext = {
         actor: { id: token.id, kind: 'service' },
@@ -110,11 +112,12 @@ export function createContextResolver(db: OmniLinkDB): RequestHandler {
     }
 
     const sessionId = parseCookies(req.get('cookie'))[SESSION_COOKIE];
-    const session = sessionId ? db.getSession(sessionId) : null;
+    const session = sessionId ? await accounts.getSession(sessionId) : null;
     if (!session) return unauthorized(res);
-    const membership = db.getMembership(session.userId, session.workspaceId);
+    const membership = await accounts.getMembership(session.userId, session.workspaceId);
     if (!membership) return unauthorized(res);
-    db.touchSession(sessionId, session.workspaceId);
+    // False when the session was revoked after it was read above.
+    if (!await accounts.touchSession(sessionId, session.workspaceId)) return unauthorized(res);
     req.securityContext = {
       actor: { id: session.userId, kind: 'user' },
       workspace: { id: session.workspaceId, role: membership.role },
@@ -122,7 +125,7 @@ export function createContextResolver(db: OmniLinkDB): RequestHandler {
       mode: 'multi-user',
     };
     next();
-  };
+  });
 }
 
 function authorizeRequest(req: Request, res: Response, next: NextFunction): void {
@@ -183,7 +186,7 @@ function createCorsMiddleware(appOrigin: string): RequestHandler {
   };
 }
 
-async function registerOidcRoutes(router: Router, config: OidcAuthEnvironment, appOrigin: string, db: OmniLinkDB): Promise<void> {
+async function registerOidcRoutes(routes: Routes, config: OidcAuthEnvironment, appOrigin: string, accounts: AccountStore): Promise<void> {
   const metadata: OidcProviderMetadata = config.issuer
     ? await discoverOidcProvider(config.issuer)
     : await discoverOidcProviderFromUrl(config.discoveryUrl!);
@@ -199,12 +202,12 @@ async function registerOidcRoutes(router: Router, config: OidcAuthEnvironment, a
   const redirectUri = config.redirectUri;
   if (!redirectUri) throw new Error('Multi-user mode requires OMNILINK_OIDC_REDIRECT_URI.');
 
-  router.get('/auth/providers', (_req, res) => res.json({ provider: 'oidc' } satisfies AuthProviderInfo));
-  router.get('/auth/login', (req, res) => {
+  routes.get('/auth/providers', (_req, res) => res.json({ provider: 'oidc' } satisfies AuthProviderInfo));
+  routes.get('/auth/login', async (req, res) => {
     const state = generateOAuthState();
     const nonce = generateOidcNonce();
     const pkce = generatePkcePair();
-    db.createOidcTransaction({
+    await accounts.createOidcTransaction({
       state,
       nonce,
       codeVerifier: pkce.codeVerifier,
@@ -223,14 +226,14 @@ async function registerOidcRoutes(router: Router, config: OidcAuthEnvironment, a
     res.redirect(302, target.toString());
   });
 
-  router.get('/auth/callback', async (req, res, next) => {
+  routes.get('/auth/callback', async (req, res, next) => {
     try {
       const code = typeof req.query.code === 'string' ? req.query.code : '';
       const state = typeof req.query.state === 'string' ? req.query.state : '';
       if (!code || !state || code.length > 4096 || state.length > 512 || req.query.error) return unauthorized(res);
       const browserState = verifySignedState(parseCookies(req.get('cookie'))[OIDC_STATE_COOKIE], config.sessionSecret);
       if (!browserState || !verifyOAuthState(browserState, state)) return unauthorized(res);
-      const transaction = db.consumeOidcTransaction(state);
+      const transaction = await accounts.consumeOidcTransaction(state);
       if (!transaction) return unauthorized(res);
       const body = new URLSearchParams({
         grant_type: 'authorization_code',
@@ -260,13 +263,13 @@ async function registerOidcRoutes(router: Router, config: OidcAuthEnvironment, a
       }
       if (!tokenPayload.id_token) return unauthorized(res);
       const claims = await verifier.verifyIdToken(tokenPayload.id_token, { expectedNonce: transaction.nonce });
-      const identity = db.upsertOidcUser({
+      const identity = await accounts.upsertOidcUser({
         issuer: claims.iss,
         subject: claims.sub,
         email: claims.email,
         name: claims.name || claims.preferred_username,
       });
-      const created = db.createSession({
+      const created = await accounts.createSession({
         userId: identity.user.id,
         workspaceId: identity.membership.workspaceId,
         expiresAt: new Date(Date.now() + SESSION_TTL_MS).toISOString(),
@@ -287,7 +290,7 @@ async function registerOidcRoutes(router: Router, config: OidcAuthEnvironment, a
  * Built-in email + password provider. Successful sign-up or sign-in issues the
  * same opaque server-side session cookie as the OIDC callback.
  */
-export function registerPasswordRoutes(router: Router, config: PasswordAuthEnvironment, appOrigin: string, db: OmniLinkDB): void {
+export function registerPasswordRoutes(routes: Routes, config: PasswordAuthEnvironment, appOrigin: string, accounts: AccountStore): void {
   // Failures are counted per client address and per account so neither a
   // single client nor a distributed guesser can retry one email indefinitely.
   const clientFailures = new AttemptLimiter(30, PASSWORD_ATTEMPT_WINDOW_MS);
@@ -297,14 +300,14 @@ export function registerPasswordRoutes(router: Router, config: PasswordAuthEnvir
   // reveal which accounts exist.
   const decoyHash = hashPassword(`decoy-${Date.now()}-${Math.random()}`);
 
-  const signupOpen = () => config.signup === 'open' || (config.signup === 'first-user' && db.countPasswordUsers() === 0);
+  const signupOpen = async () => config.signup === 'open' || (config.signup === 'first-user' && await accounts.countPasswordUsers() === 0);
 
-  router.get('/auth/providers', (_req, res) => {
-    const needsSetup = db.countPasswordUsers() === 0;
-    res.json({ provider: 'password', signupOpen: signupOpen(), needsSetup } satisfies AuthProviderInfo);
+  routes.get('/auth/providers', async (_req, res) => {
+    const needsSetup = await accounts.countPasswordUsers() === 0;
+    res.json({ provider: 'password', signupOpen: await signupOpen(), needsSetup } satisfies AuthProviderInfo);
   });
 
-  router.post('/auth/password/login', async (req, res, next) => {
+  routes.post('/auth/password/login', async (req, res, next) => {
     try {
       // Public endpoints skip the session CSRF check, so enforce origin here
       // to stop a foreign page from logging the browser into another account.
@@ -320,25 +323,25 @@ export function registerPasswordRoutes(router: Router, config: PasswordAuthEnvir
         return invalidCredentials(res);
       }
       accountFailures.record(email);
-      const credential = db.getPasswordCredential(email);
+      const credential = await accounts.getPasswordCredential(email);
       const valid = await verifyPassword(password, credential?.passwordHash ?? await decoyHash);
       if (!credential || !valid) return invalidCredentials(res);
       clientFailures.release(clientKey);
       accountFailures.reset(email);
-      startSession(res, db, credential.userId, credential.workspaceId);
+      await startSession(res, accounts, credential.userId, credential.workspaceId);
       res.json({ authenticated: true });
     } catch (error) {
       next(error);
     }
   });
 
-  router.post('/auth/password/signup', async (req, res, next) => {
+  routes.post('/auth/password/signup', async (req, res, next) => {
     try {
       if (!isSameOrigin(req, appOrigin)) return forbiddenOrigin(res);
       const clientKey = clientAddress(req);
       if (signupAttempts.isBlocked(clientKey)) return tooManyAttempts(res);
       signupAttempts.record(clientKey);
-      if (!signupOpen()) {
+      if (!await signupOpen()) {
         res.status(403).json({ error: 'Sign-up is closed on this server.' });
         return;
       }
@@ -358,7 +361,7 @@ export function registerPasswordRoutes(router: Router, config: PasswordAuthEnvir
         throw error;
       }
       const passwordHash = await hashPassword(password);
-      const result = db.createPasswordUser({
+      const result = await accounts.createPasswordUser({
         email,
         name: normalizeDisplayName(req.body?.name),
         passwordHash,
@@ -370,7 +373,7 @@ export function registerPasswordRoutes(router: Router, config: PasswordAuthEnvir
         else res.status(409).json({ error: 'An account with this email already exists.' });
         return;
       }
-      startSession(res, db, result.user.id, result.membership.workspaceId);
+      await startSession(res, accounts, result.user.id, result.membership.workspaceId);
       res.status(201).json({ authenticated: true });
     } catch (error) {
       next(error);
@@ -378,8 +381,8 @@ export function registerPasswordRoutes(router: Router, config: PasswordAuthEnvir
   });
 }
 
-function startSession(res: Response, db: OmniLinkDB, userId: string, workspaceId: string): void {
-  const created = db.createSession({ userId, workspaceId, expiresAt: new Date(Date.now() + SESSION_TTL_MS).toISOString() });
+async function startSession(res: Response, accounts: AccountStore, userId: string, workspaceId: string): Promise<void> {
+  const created = await accounts.createSession({ userId, workspaceId, expiresAt: new Date(Date.now() + SESSION_TTL_MS).toISOString() });
   res.setHeader('Set-Cookie', sessionCookie(created.sessionId, SESSION_TTL_MS));
 }
 
@@ -403,25 +406,25 @@ function tooManyAttempts(res: Response): void {
   res.status(429).json({ error: 'Too many attempts. Wait a few minutes and try again.' });
 }
 
-function registerSessionRoutes(router: Router, db: OmniLinkDB): void {
+function registerSessionRoutes(routes: Routes, accounts: AccountStore): void {
   const sessionResponse = (req: Request, res: Response) => res.json({ authenticated: true, context: req.securityContext });
-  router.get('/auth/session', sessionResponse);
-  router.get('/api/auth/session', sessionResponse);
-  router.post('/auth/logout', (req, res) => {
+  routes.get('/auth/session', sessionResponse);
+  routes.get('/api/auth/session', sessionResponse);
+  routes.post('/auth/logout', async (req, res) => {
     const sessionId = parseCookies(req.get('cookie'))[SESSION_COOKIE];
-    if (sessionId) db.revokeSession(sessionId, req.securityContext?.workspace.id);
+    if (sessionId) await accounts.revokeSession(sessionId, req.securityContext?.workspace.id);
     res.setHeader('Set-Cookie', sessionCookie('', 0));
     res.status(204).end();
   });
 }
 
-function registerTokenRoutes(router: Router, db: OmniLinkDB): void {
-  router.get('/api/auth/tokens', (req, res) => {
+function registerTokenRoutes(routes: Routes, accounts: AccountStore): void {
+  routes.get('/api/auth/tokens', async (req, res) => {
     if (!requireInteractiveOwner(req, res)) return;
     const context = req.securityContext!;
-    res.json({ tokens: db.listServiceTokens(context.actor.id, context.workspace.id) });
+    res.json({ tokens: await accounts.listServiceTokens(context.actor.id, context.workspace.id) });
   });
-  router.post('/api/auth/tokens', (req, res) => {
+  routes.post('/api/auth/tokens', async (req, res) => {
     if (!requireInteractiveOwner(req, res)) return;
     const context = req.securityContext!;
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
@@ -435,13 +438,13 @@ function registerTokenRoutes(router: Router, db: OmniLinkDB): void {
       res.status(400).json({ error: 'expiresAt must be a future ISO timestamp.' });
       return;
     }
-    const created = db.createServiceToken({ userId: context.actor.id, workspaceId: context.workspace.id, name, scopes, expiresAt });
+    const created = await accounts.createServiceToken({ userId: context.actor.id, workspaceId: context.workspace.id, name, scopes, expiresAt });
     res.status(201).json({ token: created.token, serviceToken: { ...created, token: undefined } });
   });
-  router.delete('/api/auth/tokens/:id', (req, res) => {
+  routes.delete('/api/auth/tokens/:id', async (req, res) => {
     if (!requireInteractiveOwner(req, res)) return;
     const context = req.securityContext!;
-    const revoked = db.revokeServiceToken(req.params.id, context.actor.id, context.workspace.id);
+    const revoked = await accounts.revokeServiceToken(req.params.id, context.actor.id, context.workspace.id);
     if (!revoked) res.status(404).json({ error: 'Service token not found.' });
     else res.status(204).end();
   });

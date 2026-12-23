@@ -31,6 +31,8 @@ flowchart TD
 
 The database lives at `data/omnilink.db` relative to the process working directory. [server/db.ts](server/db.ts) defines the schema and runs migrations. SQLite uses WAL mode and enables foreign keys.
 
+Accounts, sessions and service tokens are reached through the async `AccountStore` interface in [server/storage/accounts.ts](server/storage/accounts.ts), so the hosted app can keep them in Postgres. The rest of the database is still called directly.
+
 | Store | Responsibility |
 | --- | --- |
 | `links` | Stores bookmark metadata and optional Markdown snapshots. URLs are unique within a workspace. |
