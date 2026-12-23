@@ -8,7 +8,7 @@ import {
   ModelOrchestratorStats,
   PlatformType,
 } from '../src/types';
-import { AiQuotaExceededError, beginAiProviderAttempt, recordAiProviderAttempt } from './aiUsage';
+import { AiQuotaExceededError, beginAiProviderAttempt, cancelAiProviderAttempt, recordAiProviderAttempt } from './aiUsage';
 import { RETIRED_GEMINI_MODEL, isLegacyModel, roleForPreferredModel, type AiConfig, type AiRole, type ModelRef, type PreferredModel } from './ai/config';
 import { UnusableOutputError, describeProviderError, wasProbablyBilled, type AiRuntime, type ReasoningLevel } from './ai/providers';
 
@@ -392,11 +392,19 @@ export class ModelOrchestrator {
       // Max 2 attempts per model
       for (let attempt = 0; attempt < 2; attempt++) {
         let providerCompleted = false;
-        let attemptReservationId: string | undefined;
-        const remainingMs = ORCHESTRATION_DEADLINE_MS - (Date.now() - startTime);
-        if (remainingMs < MIN_ATTEMPT_MS) break;
+        const remainingMs = () => ORCHESTRATION_DEADLINE_MS - (Date.now() - startTime);
+        if (remainingMs() < MIN_ATTEMPT_MS) break;
+        // Outside the try: a storage failure here is not a failed AI call, so it
+        // must not be charged or sent on to the next model.
+        const attemptReservationId = await beginAiProviderAttempt({ model: currentModel, inputCharacters: prompt.length });
+        const callBudgetMs = remainingMs();
+        if (callBudgetMs < MIN_ATTEMPT_MS) {
+          // Making the hold used up the time that was left.
+          await cancelAiProviderAttempt(attemptReservationId);
+          lastError = lastError ?? 'Deadline reached before trying every model.';
+          break;
+        }
         try {
-          attemptReservationId = beginAiProviderAttempt({ model: currentModel, inputCharacters: prompt.length });
           attemptedModel = currentModel;
           const result = await ai.generator.generate<T>({
             model: current,
@@ -404,11 +412,11 @@ export class ModelOrchestrator {
             system: systemInstruction,
             schema,
             reasoning: i === 0 ? reasoning : undefined,
-            timeoutMs: Math.min(attemptTimeoutMs(currentModel, limitRole, i < chain.length - 1), remainingMs),
+            timeoutMs: Math.min(attemptTimeoutMs(currentModel, limitRole, i < chain.length - 1), callBudgetMs),
           });
           const rawText = result.text || null;
           providerCompleted = true;
-          recordAiProviderAttempt({
+          await recordAiProviderAttempt({
             model: currentModel,
             inputCharacters: prompt.length,
             outputCharacters: rawText?.length || 0,
@@ -449,7 +457,7 @@ export class ModelOrchestrator {
           if (err instanceof AiQuotaExceededError) throw err;
           if (!providerCompleted) {
             const billed = billedOutputCharacters(err, limitRole);
-            recordAiProviderAttempt({
+            await recordAiProviderAttempt({
               model: currentModel,
               inputCharacters: prompt.length,
               ...(billed !== null ? { outputCharacters: billed } : {}),

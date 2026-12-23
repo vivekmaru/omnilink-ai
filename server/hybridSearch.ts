@@ -6,7 +6,7 @@ import { configuredAi } from './ai';
 import { EMBEDDING_BATCH, describeProviderError, isTimeout, wasProbablyBilled, type AiEmbedder } from './ai/providers';
 
 export { TERM_HASH_EMBEDDING_MODEL };
-import { AiQuotaExceededError, beginAiProviderAttempt, recordAiProviderAttempt } from './aiUsage';
+import { AiQuotaExceededError, beginAiProviderAttempt, currentAiUsagePermit, recordAiProviderAttempt } from './aiUsage';
 
 export interface HybridSearchResult {
   link: LinkItem;
@@ -166,7 +166,7 @@ export class HybridSearchEngine {
     usable: (value: T) => boolean,
   ): Promise<{ value?: T; error?: unknown }> {
     const attempt = { model: embedder.model, inputCharacters };
-    const reservationId = beginAiProviderAttempt(attempt);
+    const reservationId = await beginAiProviderAttempt(attempt);
     let value: T | undefined;
     let error: unknown;
     let replied = false;
@@ -180,7 +180,7 @@ export class HybridSearchEngine {
     } finally {
       // A timed-out call or an unusable reply was probably still billed; charge its input.
       const status = value !== undefined ? 'completed' : replied || wasProbablyBilled(error) ? 'failed_billed' : 'failed';
-      recordAiProviderAttempt({ ...attempt, status, attempt: 1, reservationId });
+      await recordAiProviderAttempt({ ...attempt, status, attempt: 1, reservationId });
     }
     return { value, error };
   }
@@ -317,13 +317,16 @@ export class HybridSearchEngine {
       console.log(`[HybridSearch] Found ${unindexedIds.length} bookmarks without ${activeModel} embeddings. Starting background indexing...`);
       // Stop paying for vectors the library no longer wants.
       const outdated = () => this.activeEmbeddingModel() !== activeModel;
+      // Nobody is watching this run, so do not let it spend uncounted.
+      const uncounted = () => currentAiUsagePermit()?.usageUnrecorded === true;
+      const mustStop = () => outdated() || uncounted();
       const limit = this.batchLimit;
       const changed = new Set<string>();
       let triedAlone = 0;
 
       const indexAll = async (ids: string[]): Promise<void> => {
         for (const batch of this.batches(ids, workspaceId, limit)) {
-          if (outdated()) return;
+          if (mustStop()) return;
           if (embedder && batch.length > 1) {
             const result = await this.indexBatch(batch, embedder, workspaceId);
             if (Array.isArray(result)) {
@@ -342,7 +345,7 @@ export class HybridSearchEngine {
           // One text can make a provider refuse the whole batch, so a failed
           // batch never holds up its links: each gets its own call.
           for (const { link: { id } } of batch) {
-            if (outdated()) return;
+            if (mustStop()) return;
             const link = this.db.getLinkById(id, workspaceId);
             if (!link) continue;
             const result = await this.embedAndStore(link, embedder, workspaceId);
@@ -370,6 +373,7 @@ export class HybridSearchEngine {
       if (!gaveUp && changed.size > 0) {
         await indexAll(this.db.getUnindexedLinkIds(workspaceId, activeModel).filter((id) => changed.has(id)));
       }
+      if (uncounted()) console.warn('[HybridSearch] Stopped background indexing because AI usage could not be recorded.');
       if (!gaveUp && !timedOut) this.batchLimit = { ...EMBEDDING_BATCH };
       console.log(`[HybridSearch] Background indexing finished. Indexed ${count} of ${unindexedIds.length} bookmarks.`);
     } catch (err) {

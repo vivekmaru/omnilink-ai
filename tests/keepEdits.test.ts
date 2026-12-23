@@ -32,8 +32,9 @@ function link(id: string, tldr = 'Old summary'): LinkItem {
   } as LinkItem;
 }
 
-async function until<T>(read: () => T | Promise<T>, what: string): Promise<NonNullable<T>> {
-  for (let i = 0; i < 150; i++) {
+async function until<T>(read: () => T | Promise<T>, what: string, limitMs = 15_000): Promise<NonNullable<T>> {
+  const deadline = Date.now() + limitMs;
+  while (Date.now() < deadline) {
     if (app && app.exitCode !== null) break;
     const value = await read();
     if (value) return value as NonNullable<T>;
@@ -96,8 +97,9 @@ beforeAll(async () => {
   });
   closed = new Promise((resolve) => app!.once('close', resolve));
   for (const stream of [app.stdout, app.stderr]) stream!.on('data', (chunk) => { output += chunk; });
-  await until(() => fetch(`${base}/health`).then((res) => res.ok, () => false), 'the server');
-}, 30_000);
+  // Starting takes 2 s alone, but much longer on a busy machine.
+  await until(() => fetch(`${base}/health`, { signal: AbortSignal.timeout(10_000) }).then((res) => res.ok, () => false), 'the server', 60_000);
+}, 70_000);
 
 afterAll(async () => {
   if (app) {

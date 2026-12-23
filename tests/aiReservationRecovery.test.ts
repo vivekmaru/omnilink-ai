@@ -7,6 +7,7 @@ import Database from 'better-sqlite3';
 import express from 'express';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OmniLinkDB } from '../server/db';
+import { SqliteAiUsageStore, type AiUsageStore } from '../server/storage/aiUsage';
 import { HybridSearchEngine } from '../server/hybridSearch';
 import { fakeEmbedder } from './fakeEmbedder';
 import {
@@ -45,6 +46,14 @@ afterEach(() => {
   peer.close();
   rmSync(dir, { recursive: true, force: true });
 });
+
+/** A plain object with a store's methods, so a test can replace one. */
+function forward(store: AiUsageStore): AiUsageStore {
+  return {
+    tryReserve: (...args) => store.tryReserve(...args), renew: (...args) => store.renew(...args), record: (...args) => store.record(...args),
+    release: (...args) => store.release(...args), getBalance: (...args) => store.getBalance(...args), getAttemptStats: (...args) => store.getAttemptStats(...args),
+  };
+}
 
 describe('workspace AI reservation recovery', () => {
   it('recovers abandoned units after restart without losing completed usage or releasing fresh holds', () => {
@@ -98,7 +107,7 @@ describe('workspace AI reservation recovery', () => {
     });
     app.use(createAiAdmissionMiddleware({
       ...loadRuntimeConfig({}), mode: 'multi-user', quotaMonthlyUnits: 1,
-    }, db));
+    }, new SqliteAiUsageStore(db)));
     app.post('/api/links', (_req, res) => {
       embedding = new HybridSearchEngine(db).generateEmbedding('test', provider);
       res.sendStatus(201);
@@ -123,17 +132,17 @@ describe('workspace AI reservation recovery', () => {
   });
 
   it('keeps a long running service and overlapping provider attempts reserved independently', async () => {
-    const permit = createServiceAiPermit(context, db, 'qa', 'mcp', 10, 10);
+    const permit = await createServiceAiPermit(context, new SqliteAiUsageStore(db), 'qa', 'mcp', 10, 10);
     await runWithAiUsagePermit(permit, async () => {
       vi.advanceTimersByTime(6 * minute);
-      expect(() => createServiceAiPermit(context, peer, 'qa', 'mcp', 10)).toThrow(AiQuotaExceededError);
-      const first = beginAiProviderAttempt({ model: 'flash', inputCharacters: 8 });
-      const second = beginAiProviderAttempt({ model: 'flash', inputCharacters: 32 });
-      recordAiProviderAttempt({ model: 'flash', inputCharacters: 8, status: 'failed', attempt: 1, reservationId: first });
+      await expect(createServiceAiPermit(context, new SqliteAiUsageStore(peer), 'qa', 'mcp', 10)).rejects.toThrow(AiQuotaExceededError);
+      const first = await beginAiProviderAttempt({ model: 'flash', inputCharacters: 8 });
+      const second = await beginAiProviderAttempt({ model: 'flash', inputCharacters: 32 });
+      await recordAiProviderAttempt({ model: 'flash', inputCharacters: 8, status: 'failed', attempt: 1, reservationId: first });
       vi.advanceTimersByTime(6 * minute);
       expect(peer.getAiUsageBalance('books', month)).toEqual({ used: 0, reserved: 8 });
       expect(peer.tryReserveAiUsage({ ...hold, id: 'competing' }, 10)).toBeNull();
-      recordAiProviderAttempt({ model: 'flash', inputCharacters: 32, status: 'completed', attempt: 2, reservationId: second });
+      await recordAiProviderAttempt({ model: 'flash', inputCharacters: 32, status: 'completed', attempt: 2, reservationId: second });
     });
     expect(peer.getAiUsageBalance('books', month)).toEqual({ used: 8, reserved: 0 });
     expect(vi.getTimerCount()).toBe(0);
@@ -149,7 +158,7 @@ describe('workspace AI reservation recovery', () => {
   });
 
   it('releases unused MCP admission even when the operation throws synchronously', async () => {
-    const permit = createServiceAiPermit(context, db, 'qa', 'mcp', 10, 10);
+    const permit = await createServiceAiPermit(context, new SqliteAiUsageStore(db), 'qa', 'mcp', 10, 10);
     await expect(runWithAiUsagePermit(permit, () => { throw new Error('stopped'); })).rejects.toThrow('stopped');
     expect(peer.getAiUsageCommittedTotal('books', month)).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
@@ -166,7 +175,7 @@ describe('workspace AI reservation recovery', () => {
         client.abort();
       });
     });
-    app.use(createAiAdmissionMiddleware({ ...loadRuntimeConfig({}), mode: 'multi-user', quotaMonthlyUnits: 100 }, db));
+    app.use(createAiAdmissionMiddleware({ ...loadRuntimeConfig({}), mode: 'multi-user', quotaMonthlyUnits: 100 }, new SqliteAiUsageStore(db)));
     app.post('/api/links', handler);
     const client = new AbortController();
     const server = app.listen(0, '127.0.0.1');
@@ -183,10 +192,87 @@ describe('workspace AI reservation recovery', () => {
     }
   });
 
+  describe('with storage that takes time to answer', () => {
+    /** Like a network database: every call finishes only after a real delay. */
+    function slowStore(): AiUsageStore {
+      const store = new SqliteAiUsageStore(db);
+      return new Proxy(store, {
+        get: (target, name: keyof AiUsageStore) => async (...args: unknown[]) => {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          const result = await (target[name] as (...input: unknown[]) => Promise<unknown>)(...args);
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          return result;
+        },
+      });
+    }
+    const idle = { used: 0, reserved: 0 };
+
+    it('hands the request hold to one of several simultaneous calls, and leaves nothing held', async () => {
+      const permit = await createServiceAiPermit(context, slowStore(), 'qa', 'test', 10, 10);
+      expect(peer.getAiUsageBalance('books', month)).toEqual({ used: 0, reserved: 10 });
+      const call = async (attempt: number) => {
+        const reservationId = await beginAiProviderAttempt({ model: 'flash', inputCharacters: 20 });
+        await recordAiProviderAttempt({ model: 'flash', inputCharacters: 20, status: 'completed', attempt, reservationId });
+      };
+      await runWithAiUsagePermit(permit, () => Promise.all([call(1), call(2)]));
+      expect(peer.getAiUsageBalance('books', month)).toEqual({ used: 10, reserved: 0 });
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('admits a second call that reaches storage before the first', async () => {
+      const store = new SqliteAiUsageStore(db);
+      const delays = [0, 40, 0];
+      const permit = await createServiceAiPermit(context, {
+        ...forward(store),
+        tryReserve: async (...args) => { await new Promise((resolve) => setTimeout(resolve, delays.shift())); return store.tryReserve(...args); },
+      }, 'qa', 'test', 10, 10);
+      const both = runWithAiUsagePermit(permit, () => Promise.all([1, 2].map(() => beginAiProviderAttempt({ model: 'flash', inputCharacters: 20 }))));
+      expect(await both).toEqual([expect.any(String), expect.any(String)]);
+      expect(peer.getAiUsageBalance('books', month)).toEqual({ used: 0, reserved: 10 });
+    });
+
+    it('keeps the hold of a call that starts while its request is ending', async () => {
+      const permit = await createServiceAiPermit(context, slowStore(), 'qa', 'test', 10, 10);
+      let background!: Promise<string | undefined>;
+      await runWithAiUsagePermit(permit, async () => { background = beginAiProviderAttempt({ model: 'flash', inputCharacters: 20 }); });
+      expect(await background).toBeTruthy();
+      expect(peer.getAiUsageBalance('books', month)).toEqual({ used: 0, reserved: 5 });
+      expect(vi.getTimerCount()).toBe(1);
+    });
+
+    it('releases the hold of a client that leaves while it is being made', async () => {
+      const store = slowStore();
+      const released = vi.spyOn(store, 'release');
+      const app = express();
+      const handler = vi.fn();
+      const client = new AbortController();
+      app.use((req, _res, next) => { req.securityContext = context; req.serviceTokenScopes = ['ai:execute']; next(); client.abort(); });
+      app.use(createAiAdmissionMiddleware({ ...loadRuntimeConfig({}), mode: 'multi-user', quotaMonthlyUnits: 100 }, {
+        ...forward(store),
+        // Answer only after the disconnect has reached the server.
+        tryReserve: async (...args) => { const hold = await store.tryReserve(...args); await new Promise((resolve) => setTimeout(resolve, 60)); return hold; },
+      }));
+      app.post('/api/links', handler);
+      const server = app.listen(0, '127.0.0.1');
+      try {
+        await once(server, 'listening');
+        const { port } = server.address() as AddressInfo;
+        await expect(fetch(`http://127.0.0.1:${port}/api/links`, { method: 'POST', signal: client.signal })).rejects.toThrow();
+        await vi.waitFor(() => expect(released).toHaveBeenCalled(), { timeout: 2_000, interval: 10 });
+        await released.mock.results[0].value;
+        expect(peer.getAiUsageBalance('books', month)).toEqual(idle);
+        expect(handler).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    });
+  });
+
   it('releases the embedding hold when a provider returns no vector', async () => {
     const engine = new HybridSearchEngine(db);
     const provider = fakeEmbedder('gemini-embedding-001', vi.fn(async () => [] as number[]));
-    const permit = createServiceAiPermit(context, db, 'embedding-query', 'mcp', 10);
+    const permit = await createServiceAiPermit(context, new SqliteAiUsageStore(db), 'embedding-query', 'mcp', 10);
     const vector = await runWithAiUsagePermit(permit, () => engine.generateEmbedding('test', provider));
     expect(vector).toEqual(await engine.generateEmbedding('test', null));
     // The provider replied, so its input is charged; only the hold is released.
