@@ -42,10 +42,9 @@ interface Options {
 }
 
 /**
- * Local mode has no login, so another website open in the same browser could
- * post a form here. Browsers only send JSON to another address after a
- * permission check this server never grants, so requiring JSON stops that.
- * It does not stop DNS rebinding, which affects the whole local API.
+ * A second barrier behind localRequestGuard.ts. Browsers only send JSON to
+ * another address after a permission check this server never grants, so another
+ * website cannot post a form here.
  */
 function requireJson(req: Request, res: Response, next: NextFunction): void {
   if (!req.is('application/json')) {

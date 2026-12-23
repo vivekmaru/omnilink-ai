@@ -39,6 +39,7 @@ import {
 } from './server/securityBoundary';
 import { describeUnsafeRemoteWarning, loadRuntimeConfig } from './server/runtimeConfig';
 import { createAuthStack } from './server/auth/http';
+import { createLocalRequestGuard } from './server/localRequestGuard';
 import { AiQuotaExceededError, createAiAdmissionMiddleware, currentAiUsagePermit } from './server/aiUsage';
 
 dotenv.config();
@@ -52,6 +53,14 @@ if (runtimeConfig.mode === 'local') setAiSettingsSource(() => loadAiSettings(omn
 // Behind a reverse proxy, req.ip must come from X-Forwarded-For so sign-in rate
 // limits apply per client instead of to the proxy's own address.
 app.set('trust proxy', runtimeConfig.trustProxy);
+
+// Before the body parsers, so a refused request costs nothing.
+if (runtimeConfig.mode === 'local') {
+  app.use(createLocalRequestGuard(runtimeConfig));
+  if (process.env.OMNILINK_APP_ORIGIN?.trim() && !runtimeConfig.appOrigin) {
+    console.warn('OMNILINK_APP_ORIGIN is ignored: use a full address such as https://links.example.com.');
+  }
+}
 
 // Authorize backup uploads before allocating space for their reader snapshots.
 const parseJson = express.json({ limit: '10mb' });
@@ -727,8 +736,22 @@ app.post('/api/share/quick', async (req, res) => {
 // Express otherwise dispatches HEAD to the mutating GET handler.
 app.head('/api/share/quick', (_req, res) => { res.sendStatus(204); });
 
-// GET /api/share/quick - Bookmarklet or simple GET ingress
+// GET /api/share/quick - Simple GET ingress for multi-user service tokens. Without
+// a login any link or image could trigger it, so local mode only opens the app's
+// "Add link" window, where the user confirms.
 app.get('/api/share/quick', async (req, res) => {
+  if (runtimeConfig.mode === 'local') {
+    if (!req.get('accept')?.includes('text/html')) {
+      res.status(405).set('Allow', 'POST').json({ error: 'Use POST to save a link.' });
+      return;
+    }
+    const query = new URLSearchParams();
+    for (const field of ['url', 'title', 'text', 'notes']) {
+      if (typeof req.query[field] === 'string') query.set(field, req.query[field]);
+    }
+    res.redirect(303, `/?${query}`);
+    return;
+  }
   if (runtimeConfig.mode === 'multi-user' && req.securityContext?.authMethod !== 'service-token') {
     res.status(403).json({ error: 'Multi-user quick share requires a workspace-scoped service token.' });
     return;
