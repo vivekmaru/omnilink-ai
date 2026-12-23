@@ -34,13 +34,13 @@ Browsers add headers that a page cannot change. The guard checks them before the
 
 | Header | What it says | Rule |
 | --- | --- | --- |
-| `Sec-Fetch-Site` | Whether the request comes from the same site, another site or you | Refuse other sites and other local ports |
-| `Origin` | The address of the page that sent it | If `Sec-Fetch-Site` is missing, this must match OmniLink's address |
-| `Host` | The name the browser used to reach the server | Refuse unknown public names. Allow `localhost`, IP addresses, home network names such as `tower.local`, and `OMNILINK_APP_ORIGIN` |
+| `Sec-Fetch-Site` | Whether the request comes from the same site, another site or you | If present, this decides: refuse other sites and other local ports, allow the rest |
+| `Origin` | The address of the page that sent it | If `Sec-Fetch-Site` is missing but `Origin` is present, it must match OmniLink's address |
+| `Host` | The name the browser used to reach the server | If `Sec-Fetch-Site` is missing, refuse unknown public names. Allow `localhost`, IP addresses, home network names such as `tower.local`, and `OMNILINK_APP_ORIGIN` |
 
-The `Host` check stops DNS rebinding: the attacker can point their name at your computer, but the request still carries that name.
+The `Host` check stops DNS rebinding: the attacker can point their name at your computer, but the request still carries that name. Browsers send `Sec-Fetch-Site` only to `localhost` and HTTPS addresses, and a rebinding page can use neither, so its requests always reach this check.
 
-Scripts and Apple Shortcuts send none of the browser headers and still work. The OmniLink extension identifies itself as an extension.
+Scripts and Apple Shortcuts send none of the browser headers and still work. Requests from browser extensions carry an extension address in `Origin` and are always allowed.
 
 **Still possible:** any browser extension you install can call the API. Another site can show OmniLink inside its own page, but saving a link there still needs your click.
 
