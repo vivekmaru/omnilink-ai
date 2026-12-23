@@ -1,5 +1,29 @@
 # Changelog
 
+## [1.4.0](https://github.com/vivekmaru/omnilink-ai/compare/omnilink-ai-v1.3.1...omnilink-ai-v1.4.0) (2026-12-23)
+
+
+### Features
+
+* choose the AI provider and models in Settings ([#49](https://github.com/vivekmaru/omnilink-ai/issues/49)) ([aceef3c](https://github.com/vivekmaru/omnilink-ai/commit/aceef3c6a454ca286024f773b7f384e462fec887))
+* read cached articles offline on trusted local devices ([#42](https://github.com/vivekmaru/omnilink-ai/issues/42)) ([b16d2b1](https://github.com/vivekmaru/omnilink-ai/commit/b16d2b12cc17f04fc6ab87b16061fd04a5c805aa))
+* restore large bookmark backups with one atomic commit ([#41](https://github.com/vivekmaru/omnilink-ai/issues/41)) ([8bc420d](https://github.com/vivekmaru/omnilink-ai/commit/8bc420d9ec0ba9738a422b23f7624cd10330bf34))
+* support Gemini, OpenAI, Anthropic, Ollama and OpenRouter ([#47](https://github.com/vivekmaru/omnilink-ai/issues/47)) ([b21acc3](https://github.com/vivekmaru/omnilink-ai/commit/b21acc383e89aa195352c0d506c5ed806366d231))
+
+
+### Bug Fixes
+
+* keep bookmark edits made while AI is working ([#53](https://github.com/vivekmaru/omnilink-ai/issues/53)) ([84bf047](https://github.com/vivekmaru/omnilink-ai/commit/84bf047b40412449424566a97a3ae5c1b2263f28))
+* only compare search vectors from the same embedding model ([#45](https://github.com/vivekmaru/omnilink-ai/issues/45)) ([9acd2dd](https://github.com/vivekmaru/omnilink-ai/commit/9acd2dddc874dd6aae06dfae907121ca71adb826))
+* show billed AI failures as failures in the stats ([#48](https://github.com/vivekmaru/omnilink-ai/issues/48)) ([c001113](https://github.com/vivekmaru/omnilink-ai/commit/c0011136d870a3a72ebe21443011ec48b7237c17))
+* stop other websites from using the local API ([#52](https://github.com/vivekmaru/omnilink-ai/issues/52)) ([c74e8bc](https://github.com/vivekmaru/omnilink-ai/commit/c74e8bcd4a93b6935b07dc1040a6415b51fd072a))
+
+
+### Performance Improvements
+
+* index bookmarks in batches ([#51](https://github.com/vivekmaru/omnilink-ai/issues/51)) ([dfa588a](https://github.com/vivekmaru/omnilink-ai/commit/dfa588a077fd3514d3bbac861d747215623c3cf8))
+* speed up large bookmark lists while keeping native Find ([#44](https://github.com/vivekmaru/omnilink-ai/issues/44)) ([78d328c](https://github.com/vivekmaru/omnilink-ai/commit/78d328c0b48db61feaa3ecd7d2e934f41b36f06d))
+
 ## [1.3.1](https://github.com/vivekmaru/omnilink-ai/compare/omnilink-ai-v1.3.0...omnilink-ai-v1.3.1) (2026-12-12)
 
 
