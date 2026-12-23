@@ -298,4 +298,22 @@ describe('batched indexing', () => {
     await runWithAiUsagePermit(await createServiceAiPermit(context, usage, 'embedding-indexing', 'test', 10_000_000, 1), () => engine.runBackgroundIndexing(embedder, 'w'));
     expect(calls).toBe(1);
   });
+
+  it('keeps indexing one workspace while usage cannot be recorded for another', async () => {
+    db.ensureWorkspace('w');
+    db.ensureWorkspace('failing');
+    add(120, '', 'w');
+    const permitFor = (id: string, usage: SqliteAiUsageStore) => createServiceAiPermit(
+      { actor: { id: 's', kind: 'service' }, workspace: { id, role: 'owner' }, authMethod: 'service-token', mode: 'multi-user' }, usage, 'embedding', 'test', 100_000, 1);
+    const failing = new SqliteAiUsageStore(db);
+    failing.record = () => Promise.reject(new Error('connection lost'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const searchElsewhere = await permitFor('failing', failing);
+    const embedder = fakeEmbedder('m', async () => [1], async (texts) => {
+      await runWithAiUsagePermit(searchElsewhere, () => engine.search('query', fakeEmbedder('m', async () => [1]), {}, 'failing'));
+      return texts.map(vectorFor);
+    });
+    const run = runWithAiUsagePermit(await permitFor('w', new SqliteAiUsageStore(db)), () => engine.runBackgroundIndexing(embedder, 'w'));
+    expect(await run).toEqual({ indexed: 120, total: 120 });
+  });
 });

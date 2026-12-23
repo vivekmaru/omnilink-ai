@@ -8,7 +8,7 @@ import {
   ModelOrchestratorStats,
   PlatformType,
 } from '../src/types';
-import { AiQuotaExceededError, beginAiProviderAttempt, recordAiProviderAttempt } from './aiUsage';
+import { AiQuotaExceededError, beginAiProviderAttempt, cancelAiProviderAttempt, recordAiProviderAttempt } from './aiUsage';
 import { RETIRED_GEMINI_MODEL, isLegacyModel, roleForPreferredModel, type AiConfig, type AiRole, type ModelRef, type PreferredModel } from './ai/config';
 import { UnusableOutputError, describeProviderError, wasProbablyBilled, type AiRuntime, type ReasoningLevel } from './ai/providers';
 
@@ -397,6 +397,13 @@ export class ModelOrchestrator {
         // Outside the try: a storage failure here is not a failed AI call, so it
         // must not be charged or sent on to the next model.
         const attemptReservationId = await beginAiProviderAttempt({ model: currentModel, inputCharacters: prompt.length });
+        const callBudgetMs = remainingMs();
+        if (callBudgetMs < MIN_ATTEMPT_MS) {
+          // Making the hold used up the time that was left.
+          await cancelAiProviderAttempt(attemptReservationId);
+          lastError = lastError ?? 'Deadline reached before trying every model.';
+          break;
+        }
         try {
           attemptedModel = currentModel;
           const result = await ai.generator.generate<T>({
@@ -405,7 +412,7 @@ export class ModelOrchestrator {
             system: systemInstruction,
             schema,
             reasoning: i === 0 ? reasoning : undefined,
-            timeoutMs: Math.min(attemptTimeoutMs(currentModel, limitRole, i < chain.length - 1), Math.max(MIN_ATTEMPT_MS, remainingMs())),
+            timeoutMs: Math.min(attemptTimeoutMs(currentModel, limitRole, i < chain.length - 1), callBudgetMs),
           });
           const rawText = result.text || null;
           providerCompleted = true;

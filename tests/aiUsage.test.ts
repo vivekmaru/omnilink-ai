@@ -6,6 +6,7 @@ import { OmniLinkDB } from '../server/db';
 import { SqliteAiUsageStore } from '../server/storage/aiUsage';
 import {
   createAiAdmissionMiddleware,
+  currentAiUsagePermit,
   createServiceAiPermit,
   beginAiProviderAttempt,
   AiQuotaExceededError,
@@ -412,8 +413,31 @@ describe('AI quota admission and accounting', () => {
     await runWithAiUsagePermit(await createServiceAiPermit(context, usage, 'qa', 'test', 10, 1), async () => {
       for (let attempt = 1; attempt <= 2; attempt++) {
         const reservationId = await beginAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40 });
-        expect(await recordAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40, status: 'failed', attempt, reservationId })).toBe(false);
+        await recordAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40, status: 'failed', attempt, reservationId });
+        expect(currentAiUsagePermit()?.usageUnrecorded).toBe(true);
       }
     });
+  });
+
+  it('makes no call, and keeps no hold, when making the hold uses up the time limit', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    try {
+      const db = database();
+      db.ensureWorkspace('workspace-1');
+      const usage = new SqliteAiUsageStore(db);
+      const permit = await createServiceAiPermit(context, usage, 'qa', 'test', 100_000, 1);
+      const reserve = usage.tryReserve.bind(usage);
+      usage.tryReserve = async (...args) => { const hold = await reserve(...args); vi.setSystemTime(Date.now() + 88_000); return hold; };
+      const generate = vi.fn();
+      const config = resolveAiConfig({ OMNILINK_AI_PROVIDER: 'anthropic', ANTHROPIC_API_KEY: 'k' })!;
+      const result = await runWithAiUsagePermit(permit, () => ModelOrchestrator.executeStructuredPrompt(
+        { config, embedder: null, generator: { generate } } as any, { taskType: 'deep_reasoning' }, 'Question'));
+      expect(result.error).toContain('Deadline');
+      expect(generate).not.toHaveBeenCalled();
+      expect(db.getAiUsage('workspace-1').every((row) => row.status === 'released')).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

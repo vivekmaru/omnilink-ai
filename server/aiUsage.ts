@@ -21,6 +21,8 @@ export interface AiUsagePermit {
   /** The hold made for the request as a whole, before any provider call. */
   reservationId?: string;
   reservationReleased?: boolean;
+  /** A paid call of this request is missing from the quota, so unattended work should stop. */
+  usageUnrecorded?: boolean;
   renewals?: Map<string, NodeJS.Timeout>;
 }
 
@@ -162,8 +164,8 @@ export async function beginAiProviderAttempt(input: { model: string; inputCharac
 
 /**
  * Charge a finished call. It never throws: the provider has already been paid,
- * so a storage failure must not discard the reply or repeat the call. False
- * means the call is missing from the quota, so unattended work should stop.
+ * so a storage failure must not discard the reply or repeat the call. It marks
+ * the permit instead.
  */
 export async function recordAiProviderAttempt(input: {
   model: string;
@@ -172,9 +174,9 @@ export async function recordAiProviderAttempt(input: {
   status: AiAttemptStatus;
   attempt: number;
   reservationId?: string;
-}): Promise<boolean> {
+}): Promise<void> {
   const permit = permits.getStore();
-  if (!permit || permit.unlimited) return true;
+  if (!permit || permit.unlimited) return;
   const inputTokens = estimateTokens(input.inputCharacters);
   const outputTokens = estimateTokens(input.outputCharacters || 0);
   const reservationId = input.reservationId || requestHold(permit);
@@ -197,10 +199,23 @@ export async function recordAiProviderAttempt(input: {
     console.error(`[AI usage] A finished AI call could not be recorded, so it is missing from the quota (workspace ${permit.workspaceId}, ${input.model}, ${weightedUnits} units, ${input.status}): ${reason}`);
     return false;
   });
-  if (recorded) markRequestHoldReleased(permit);
+  if (recorded) {
+    markRequestHoldReleased(permit);
+    return;
+  }
+  permit.usageUnrecorded = true;
   // A call that cost nothing must not leave its hold in the way of a retry.
-  else if (input.status === 'failed' && input.reservationId) await permit.usage.release(input.reservationId).catch(() => {});
-  return recorded;
+  if (input.status === 'failed' && input.reservationId) await permit.usage.release(input.reservationId).catch(() => {});
+}
+
+/** Give up a hold from `beginAiProviderAttempt` when no call was made with it. */
+export async function cancelAiProviderAttempt(reservationId: string | undefined): Promise<void> {
+  const permit = permits.getStore();
+  if (!permit || !reservationId) return;
+  stopRenewal(permit, reservationId);
+  await permit.usage.release(reservationId).catch(() => {
+    console.warn('[AI usage] A quota hold could not be released. It expires within five minutes.');
+  });
 }
 
 export async function createServiceAiPermit(

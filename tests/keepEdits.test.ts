@@ -98,7 +98,7 @@ beforeAll(async () => {
   closed = new Promise((resolve) => app!.once('close', resolve));
   for (const stream of [app.stdout, app.stderr]) stream!.on('data', (chunk) => { output += chunk; });
   // Starting takes 2 s alone, but much longer on a busy machine.
-  await until(() => fetch(`${base}/health`, { signal: AbortSignal.timeout(2_000) }).then((res) => res.ok, () => false), 'the server', 60_000);
+  await until(() => fetch(`${base}/health`, { signal: AbortSignal.timeout(10_000) }).then((res) => res.ok, () => false), 'the server', 60_000);
 }, 70_000);
 
 afterAll(async () => {
