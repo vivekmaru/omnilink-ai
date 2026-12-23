@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.1](https://github.com/vivekmaru/omnilink-ai/compare/omnilink-ai-v1.4.0...omnilink-ai-v1.4.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* publish a version-tagged image for each release ([#57](https://github.com/vivekmaru/omnilink-ai/issues/57)) ([1369983](https://github.com/vivekmaru/omnilink-ai/commit/1369983623a880224366e60591882cc8cec41cec))
+
 ## [1.4.0](https://github.com/vivekmaru/omnilink-ai/compare/omnilink-ai-v1.3.1...omnilink-ai-v1.4.0) (2026-12-23)
 
 
