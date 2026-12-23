@@ -122,7 +122,8 @@ export function currentAiUsagePermit(): AiUsagePermit | undefined {
 }
 
 export async function runWithAiUsagePermit<T>(permit: AiUsagePermit, operation: () => Promise<T>): Promise<T> {
-  if (permit.reservationId) keepReservationAlive(permit, permit.reservationId);
+  const hold = requestHold(permit);
+  if (hold) keepReservationAlive(permit, hold);
   try {
     return await permits.run(permit, operation);
   } finally {
@@ -138,9 +139,9 @@ export async function beginAiProviderAttempt(input: { model: string; inputCharac
 
   const reservationId = `reserve_${randomUUID()}`;
   const inputTokens = estimateTokens(input.inputCharacters);
-  // Calls that start together all name the request's hold, and whichever reaches
-  // storage first releases it. A call that did not would have the request's own
-  // hold counted against it. Releasing twice is harmless.
+  // Every call names the request's hold, even if its release has started, and
+  // whichever reaches storage first releases it. A call that did not would have
+  // the request's own hold counted against it. Releasing twice is harmless.
   const reserved = await permit.usage.tryReserve({
     id: reservationId,
     actorId: permit.actorId,
@@ -152,7 +153,7 @@ export async function beginAiProviderAttempt(input: { model: string; inputCharac
     inputTokens,
     outputTokens: 0,
     weightedUnits: weightedTokens(Math.max(1, inputTokens), input.model),
-  }, permit.quotaMonthlyUnits, requestHold(permit));
+  }, permit.quotaMonthlyUnits, permit.reservationId);
   markRequestHoldReleased(permit);
   if (!reserved) throw new AiQuotaExceededError();
   keepReservationAlive(permit, reservationId);
@@ -161,7 +162,8 @@ export async function beginAiProviderAttempt(input: { model: string; inputCharac
 
 /**
  * Charge a finished call. It never throws: the provider has already been paid,
- * so a storage failure must not discard the reply or repeat the call.
+ * so a storage failure must not discard the reply or repeat the call. False
+ * means the call is missing from the quota, so unattended work should stop.
  */
 export async function recordAiProviderAttempt(input: {
   model: string;
@@ -170,14 +172,15 @@ export async function recordAiProviderAttempt(input: {
   status: AiAttemptStatus;
   attempt: number;
   reservationId?: string;
-}): Promise<void> {
+}): Promise<boolean> {
   const permit = permits.getStore();
-  if (!permit || permit.unlimited) return;
+  if (!permit || permit.unlimited) return true;
   const inputTokens = estimateTokens(input.inputCharacters);
   const outputTokens = estimateTokens(input.outputCharacters || 0);
   const reservationId = input.reservationId || requestHold(permit);
   if (reservationId) stopRenewal(permit, reservationId);
-  await permit.usage.record({
+  const weightedUnits = weightedTokens(inputTokens + outputTokens, input.model);
+  const recorded = await permit.usage.record({
     id: `usage_${randomUUID()}`,
     actorId: permit.actorId,
     workspaceId: permit.workspaceId,
@@ -187,12 +190,17 @@ export async function recordAiProviderAttempt(input: {
     requestId: `${permit.requestId}:attempt:${input.attempt}`,
     inputTokens,
     outputTokens,
-    weightedUnits: weightedTokens(inputTokens + outputTokens, input.model),
+    weightedUnits,
     status: input.status,
-  }, reservationId).catch(() => {
-    console.error('[AI usage] A finished AI call could not be recorded, so it is missing from the quota.');
+  }, reservationId).then(() => true, (error: unknown) => {
+    const reason = error instanceof Error ? `${error.name}: ${error.message}` : 'unknown error';
+    console.error(`[AI usage] A finished AI call could not be recorded, so it is missing from the quota (workspace ${permit.workspaceId}, ${input.model}, ${weightedUnits} units, ${input.status}): ${reason}`);
+    return false;
   });
-  markRequestHoldReleased(permit);
+  if (recorded) markRequestHoldReleased(permit);
+  // A call that cost nothing must not leave its hold in the way of a retry.
+  else if (input.status === 'failed' && input.reservationId) await permit.usage.release(input.reservationId).catch(() => {});
+  return recorded;
 }
 
 export async function createServiceAiPermit(

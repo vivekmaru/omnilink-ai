@@ -285,4 +285,17 @@ describe('batched indexing', () => {
     expect(await run(units)).toBe(false);
     expect(embed).toHaveBeenCalledTimes(1);
   });
+
+  it.each([['in batches', 120], ['one by one', 1]])('stops spending %s when usage cannot be recorded', async (_name, perCall) => {
+    db.ensureWorkspace('w');
+    add(120, perCall === 1 ? 'x'.repeat(EMBEDDING_BATCH.characters) : '', 'w');
+    const context = { actor: { id: 's', kind: 'service' }, workspace: { id: 'w', role: 'owner' }, authMethod: 'service-token', mode: 'multi-user' } as const;
+    const usage = new SqliteAiUsageStore(db);
+    usage.record = () => Promise.reject(new Error('connection lost'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    let calls = 0;
+    const embedder = fakeEmbedder('m', async (text) => { calls++; return vectorFor(text); }, async (texts) => { calls++; return texts.map(vectorFor); });
+    await runWithAiUsagePermit(await createServiceAiPermit(context, usage, 'embedding-indexing', 'test', 10_000_000, 1), () => engine.runBackgroundIndexing(embedder, 'w'));
+    expect(calls).toBe(1);
+  });
 });

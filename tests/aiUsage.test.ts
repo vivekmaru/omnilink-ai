@@ -386,4 +386,34 @@ describe('AI quota admission and accounting', () => {
     expect(generate).toHaveBeenCalledTimes(1);
     expect(errors).toHaveBeenCalledWith(expect.stringContaining('could not be recorded'));
   });
+
+  it('does not charge or try other models when the quota hold cannot be made', async () => {
+    const db = database();
+    db.ensureWorkspace('workspace-1');
+    const usage = new SqliteAiUsageStore(db);
+    const permit = await createServiceAiPermit(context, usage, 'qa', 'test', 100_000, 1);
+    // The name a database driver gives a slow query. A provider timeout with it would be charged.
+    usage.tryReserve = vi.fn(() => Promise.reject(Object.assign(new Error('query timed out'), { name: 'TimeoutError' })));
+    const generate = vi.fn();
+    const config = resolveAiConfig({ OMNILINK_AI_PROVIDER: 'anthropic', ANTHROPIC_API_KEY: 'k' })!;
+    await expect(runWithAiUsagePermit(permit, () => ModelOrchestrator.executeStructuredPrompt(
+      { config, embedder: null, generator: { generate } } as any, { taskType: 'deep_reasoning' }, 'Question'))).rejects.toThrow('query timed out');
+    expect(usage.tryReserve).toHaveBeenCalledTimes(1);
+    expect(generate).not.toHaveBeenCalled();
+    expect(db.getAiUsage('workspace-1').map((row) => row.status)).toEqual(['released']);
+  });
+
+  it('frees the hold of an unbilled call even when its record fails', async () => {
+    const db = database();
+    db.ensureWorkspace('workspace-1');
+    const usage = new SqliteAiUsageStore(db);
+    usage.record = () => Promise.reject(new Error('connection lost'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await runWithAiUsagePermit(await createServiceAiPermit(context, usage, 'qa', 'test', 10, 1), async () => {
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        const reservationId = await beginAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40 });
+        expect(await recordAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40, status: 'failed', attempt, reservationId })).toBe(false);
+      }
+    });
+  });
 });

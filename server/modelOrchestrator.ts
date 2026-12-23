@@ -392,11 +392,12 @@ export class ModelOrchestrator {
       // Max 2 attempts per model
       for (let attempt = 0; attempt < 2; attempt++) {
         let providerCompleted = false;
-        let attemptReservationId: string | undefined;
-        const remainingMs = ORCHESTRATION_DEADLINE_MS - (Date.now() - startTime);
-        if (remainingMs < MIN_ATTEMPT_MS) break;
+        const remainingMs = () => ORCHESTRATION_DEADLINE_MS - (Date.now() - startTime);
+        if (remainingMs() < MIN_ATTEMPT_MS) break;
+        // Outside the try: a storage failure here is not a failed AI call, so it
+        // must not be charged or sent on to the next model.
+        const attemptReservationId = await beginAiProviderAttempt({ model: currentModel, inputCharacters: prompt.length });
         try {
-          attemptReservationId = await beginAiProviderAttempt({ model: currentModel, inputCharacters: prompt.length });
           attemptedModel = currentModel;
           const result = await ai.generator.generate<T>({
             model: current,
@@ -404,7 +405,7 @@ export class ModelOrchestrator {
             system: systemInstruction,
             schema,
             reasoning: i === 0 ? reasoning : undefined,
-            timeoutMs: Math.min(attemptTimeoutMs(currentModel, limitRole, i < chain.length - 1), remainingMs),
+            timeoutMs: Math.min(attemptTimeoutMs(currentModel, limitRole, i < chain.length - 1), Math.max(MIN_ATTEMPT_MS, remainingMs())),
           });
           const rawText = result.text || null;
           providerCompleted = true;

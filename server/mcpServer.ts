@@ -395,7 +395,7 @@ ${contextBlocks}
 Synthesize a comprehensive, well-structured answer:`;
 
         // The orchestrator records each attempt against the quota and
-        // rethrows quota denial; other failures return no text.
+        // rethrows quota denial and storage failures; others return no text.
         const result = await ModelOrchestrator.executeStructuredPrompt(ai, {
           taskType: 'standard_extraction',
           role: 'standard',

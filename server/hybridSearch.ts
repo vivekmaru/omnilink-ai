@@ -63,6 +63,8 @@ export class HybridSearchEngine {
   private resolveActiveModel: () => string;
   /** Shrinks after a timeout. Kept between runs, so a slow provider is not asked for a full batch each time. */
   private batchLimit: BatchLimit = { ...EMBEDDING_BATCH };
+  /** Set when a paid call could not be counted towards the quota. */
+  private usageUnrecorded = false;
   static readonly MAX_CONSECUTIVE_INDEX_FAILURES = 3;
   private static readonly MAX_EDIT_RETRIES = 2;
 
@@ -180,7 +182,7 @@ export class HybridSearchEngine {
     } finally {
       // A timed-out call or an unusable reply was probably still billed; charge its input.
       const status = value !== undefined ? 'completed' : replied || wasProbablyBilled(error) ? 'failed_billed' : 'failed';
-      await recordAiProviderAttempt({ ...attempt, status, attempt: 1, reservationId });
+      if (!await recordAiProviderAttempt({ ...attempt, status, attempt: 1, reservationId })) this.usageUnrecorded = true;
     }
     return { value, error };
   }
@@ -317,13 +319,16 @@ export class HybridSearchEngine {
       console.log(`[HybridSearch] Found ${unindexedIds.length} bookmarks without ${activeModel} embeddings. Starting background indexing...`);
       // Stop paying for vectors the library no longer wants.
       const outdated = () => this.activeEmbeddingModel() !== activeModel;
+      // Nobody is watching this run, so do not let it spend uncounted.
+      this.usageUnrecorded = false;
+      const mustStop = () => outdated() || this.usageUnrecorded;
       const limit = this.batchLimit;
       const changed = new Set<string>();
       let triedAlone = 0;
 
       const indexAll = async (ids: string[]): Promise<void> => {
         for (const batch of this.batches(ids, workspaceId, limit)) {
-          if (outdated()) return;
+          if (mustStop()) return;
           if (embedder && batch.length > 1) {
             const result = await this.indexBatch(batch, embedder, workspaceId);
             if (Array.isArray(result)) {
@@ -342,7 +347,7 @@ export class HybridSearchEngine {
           // One text can make a provider refuse the whole batch, so a failed
           // batch never holds up its links: each gets its own call.
           for (const { link: { id } } of batch) {
-            if (outdated()) return;
+            if (mustStop()) return;
             const link = this.db.getLinkById(id, workspaceId);
             if (!link) continue;
             const result = await this.embedAndStore(link, embedder, workspaceId);
@@ -370,6 +375,7 @@ export class HybridSearchEngine {
       if (!gaveUp && changed.size > 0) {
         await indexAll(this.db.getUnindexedLinkIds(workspaceId, activeModel).filter((id) => changed.has(id)));
       }
+      if (this.usageUnrecorded) console.warn('[HybridSearch] Stopped background indexing because AI usage could not be recorded.');
       if (!gaveUp && !timedOut) this.batchLimit = { ...EMBEDDING_BATCH };
       console.log(`[HybridSearch] Background indexing finished. Indexed ${count} of ${unindexedIds.length} bookmarks.`);
     } catch (err) {
