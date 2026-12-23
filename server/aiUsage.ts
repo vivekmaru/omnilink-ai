@@ -2,7 +2,9 @@ import { roleForPreferredModel } from './ai/config';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
-import type { AiAttemptStatus, OmniLinkDB } from './db';
+import { asyncHandler } from './asyncRoutes';
+import type { AiAttemptStatus } from './db';
+import type { AiUsageStore } from './storage/aiUsage';
 import type { RuntimeConfig } from './runtimeConfig';
 import { normalizeRoutePath, type RequestContext } from './securityBoundary';
 
@@ -14,8 +16,9 @@ export interface AiUsagePermit {
   source: string;
   requestId: string;
   unlimited: boolean;
-  db: OmniLinkDB;
+  usage: AiUsageStore;
   quotaMonthlyUnits?: number;
+  /** The hold made for the request as a whole, before any provider call. */
   reservationId?: string;
   reservationReleased?: boolean;
   renewals?: Map<string, NodeJS.Timeout>;
@@ -37,12 +40,12 @@ const permits = new AsyncLocalStorage<AiUsagePermit>();
 function keepReservationAlive(permit: AiUsagePermit, id: string): void {
   if (permit.renewals?.has(id)) return;
   const timer = setInterval(() => {
-    try {
-      if (!permit.db.renewAiUsageReservation(permit.workspaceId, id)) stopRenewal(permit, id);
-    } catch {
-      // A transient SQLite lock can clear before the five-minute lease ends.
+    permit.usage.renew(permit.workspaceId, id).then((live) => {
+      if (!live) stopRenewal(permit, id);
+    }, () => {
+      // A short storage outage can clear before the five-minute lease ends.
       console.warn('[AI usage] Reservation renewal failed. Retrying in one minute.');
-    }
+    });
   }, 60_000);
   timer.unref();
   permit.renewals ??= new Map();
@@ -54,8 +57,18 @@ function stopRenewal(permit: AiUsagePermit, id: string): void {
   permit.renewals?.delete(id);
 }
 
-export function createAiAdmissionMiddleware(runtime: RuntimeConfig, db: OmniLinkDB): RequestHandler {
-  return (req: Request, res: Response, next: NextFunction) => {
+/** The request's own hold, unless it was already released. */
+function requestHold(permit: AiUsagePermit): string | undefined {
+  return permit.reservationReleased ? undefined : permit.reservationId;
+}
+
+function markRequestHoldReleased(permit: AiUsagePermit): void {
+  if (permit.reservationId) stopRenewal(permit, permit.reservationId);
+  permit.reservationReleased = true;
+}
+
+export function createAiAdmissionMiddleware(runtime: RuntimeConfig, usage: AiUsageStore): RequestHandler {
+  return asyncHandler(async (req: Request, res: Response, next: NextFunction) => {
     const path = normalizeRoutePath(req.path);
     if (!isAiOperation(req, path)) return next();
     // The client left while its session was being looked up. The events that
@@ -70,7 +83,7 @@ export function createAiAdmissionMiddleware(runtime: RuntimeConfig, db: OmniLink
       res.status(403).json({ error: 'Service token lacks required scope: ai:execute.' });
       return;
     }
-    const permit = buildPermit(context, req, operationFor(path), runtime, db);
+    const permit = buildPermit(context, req, operationFor(path), runtime, usage);
     if (!permit.unlimited) {
       const estimated = estimateWeightedUnits(JSON.stringify(req.body || {}).length, permit.model);
       if (runtime.quotaMonthlyUnits === null) {
@@ -78,7 +91,7 @@ export function createAiAdmissionMiddleware(runtime: RuntimeConfig, db: OmniLink
         return;
       }
       const reservationId = `reserve_${randomUUID()}`;
-      const reserved = db.tryReserveAiUsage({
+      const reserved = await usage.tryReserve({
         id: reservationId,
         actorId: permit.actorId,
         workspaceId: permit.workspaceId,
@@ -95,12 +108,13 @@ export function createAiAdmissionMiddleware(runtime: RuntimeConfig, db: OmniLink
         return;
       }
       permit.reservationId = reservationId;
+      if (res.destroyed) return releaseReservation(permit);
       keepReservationAlive(permit, reservationId);
-      res.once('finish', () => releaseReservation(permit));
-      res.once('close', () => releaseReservation(permit));
+      res.once('finish', () => { void releaseReservation(permit); });
+      res.once('close', () => { void releaseReservation(permit); });
     }
     permits.run(permit, next);
-  };
+  });
 }
 
 export function currentAiUsagePermit(): AiUsagePermit | undefined {
@@ -108,24 +122,26 @@ export function currentAiUsagePermit(): AiUsagePermit | undefined {
 }
 
 export async function runWithAiUsagePermit<T>(permit: AiUsagePermit, operation: () => Promise<T>): Promise<T> {
-  if (permit.reservationId && !permit.reservationReleased) keepReservationAlive(permit, permit.reservationId);
+  if (permit.reservationId) keepReservationAlive(permit, permit.reservationId);
   try {
     return await permits.run(permit, operation);
   } finally {
-    releaseReservation(permit);
+    await releaseReservation(permit);
   }
 }
 
 /** Reserve an individual provider attempt immediately before the API call. */
-export function beginAiProviderAttempt(input: { model: string; inputCharacters: number }): string | undefined {
+export async function beginAiProviderAttempt(input: { model: string; inputCharacters: number }): Promise<string | undefined> {
   const permit = permits.getStore();
   if (!permit || permit.unlimited) return undefined;
   if (!permit.quotaMonthlyUnits || permit.quotaMonthlyUnits <= 0) throw new AiQuotaExceededError();
 
-  const parentId = permit.reservationReleased ? undefined : permit.reservationId;
   const reservationId = `reserve_${randomUUID()}`;
   const inputTokens = estimateTokens(input.inputCharacters);
-  const reserved = permit.db.tryReserveAiUsage({
+  // Calls that start together all name the request's hold, and whichever reaches
+  // storage first releases it. A call that did not would have the request's own
+  // hold counted against it. Releasing twice is harmless.
+  const reserved = await permit.usage.tryReserve({
     id: reservationId,
     actorId: permit.actorId,
     workspaceId: permit.workspaceId,
@@ -136,31 +152,32 @@ export function beginAiProviderAttempt(input: { model: string; inputCharacters: 
     inputTokens,
     outputTokens: 0,
     weightedUnits: weightedTokens(Math.max(1, inputTokens), input.model),
-  }, permit.quotaMonthlyUnits, parentId);
-  if (parentId) {
-    stopRenewal(permit, parentId);
-    permit.reservationReleased = true;
-  }
+  }, permit.quotaMonthlyUnits, requestHold(permit));
+  markRequestHoldReleased(permit);
   if (!reserved) throw new AiQuotaExceededError();
   keepReservationAlive(permit, reservationId);
   return reservationId;
 }
 
-export function recordAiProviderAttempt(input: {
+/**
+ * Charge a finished call. It never throws: the provider has already been paid,
+ * so a storage failure must not discard the reply or repeat the call.
+ */
+export async function recordAiProviderAttempt(input: {
   model: string;
   inputCharacters: number;
   outputCharacters?: number;
   status: AiAttemptStatus;
   attempt: number;
   reservationId?: string;
-}): void {
+}): Promise<void> {
   const permit = permits.getStore();
   if (!permit || permit.unlimited) return;
   const inputTokens = estimateTokens(input.inputCharacters);
   const outputTokens = estimateTokens(input.outputCharacters || 0);
-  const reservationId = input.reservationId || (permit.reservationReleased ? undefined : permit.reservationId);
+  const reservationId = input.reservationId || requestHold(permit);
   if (reservationId) stopRenewal(permit, reservationId);
-  permit.db.recordAiUsageReplacingReservation(reservationId, {
+  await permit.usage.record({
     id: `usage_${randomUUID()}`,
     actorId: permit.actorId,
     workspaceId: permit.workspaceId,
@@ -172,18 +189,20 @@ export function recordAiProviderAttempt(input: {
     outputTokens,
     weightedUnits: weightedTokens(inputTokens + outputTokens, input.model),
     status: input.status,
+  }, reservationId).catch(() => {
+    console.error('[AI usage] A finished AI call could not be recorded, so it is missing from the quota.');
   });
-  permit.reservationReleased = true;
+  markRequestHoldReleased(permit);
 }
 
-export function createServiceAiPermit(
+export async function createServiceAiPermit(
   context: RequestContext,
-  db: OmniLinkDB,
+  usage: AiUsageStore,
   operation: string,
   source = 'mcp',
   quotaMonthlyUnits?: number,
   estimatedUnits = 1,
-): AiUsagePermit {
+): Promise<AiUsagePermit> {
   const permit: AiUsagePermit = {
     actorId: context.actor.id,
     workspaceId: context.workspace.id,
@@ -192,13 +211,13 @@ export function createServiceAiPermit(
     source,
     requestId: randomUUID(),
     unlimited: context.mode === 'local-single-user',
-    db,
+    usage,
     quotaMonthlyUnits,
   };
   if (!permit.unlimited) {
     if (!quotaMonthlyUnits) throw new Error('Multi-user AI quota policy is not configured.');
     const reservationId = `reserve_${randomUUID()}`;
-    const reserved = db.tryReserveAiUsage({
+    const reserved = await usage.tryReserve({
       id: reservationId,
       actorId: permit.actorId,
       workspaceId: permit.workspaceId,
@@ -216,14 +235,7 @@ export function createServiceAiPermit(
   return permit;
 }
 
-export function assertAiQuota(context: RequestContext, db: OmniLinkDB, quotaMonthlyUnits: number, estimatedUnits = 1): void {
-  if (context.mode === 'local-single-user') return;
-  if (!Number.isFinite(quotaMonthlyUnits) || quotaMonthlyUnits <= 0) throw new Error('Multi-user AI quota policy is not configured.');
-  const used = db.getAiUsageCommittedTotal(context.workspace.id, startOfCurrentMonth());
-  if (used + estimatedUnits > quotaMonthlyUnits) throw new Error('AI usage quota exhausted.');
-}
-
-function buildPermit(context: RequestContext, req: Request, operation: string, runtime: RuntimeConfig, db: OmniLinkDB): AiUsagePermit {
+function buildPermit(context: RequestContext, req: Request, operation: string, runtime: RuntimeConfig, usage: AiUsageStore): AiUsagePermit {
   return {
     actorId: context.actor.id,
     workspaceId: context.workspace.id,
@@ -233,7 +245,7 @@ function buildPermit(context: RequestContext, req: Request, operation: string, r
     source: context.authMethod === 'service-token' ? 'api-service-token' : 'browser',
     requestId: req.get('x-request-id') || randomUUID(),
     unlimited: runtime.mode === 'local',
-    db,
+    usage,
     quotaMonthlyUnits: runtime.quotaMonthlyUnits ?? undefined,
   };
 }
@@ -266,11 +278,6 @@ function operationFor(path: string): string {
   return 'extraction';
 }
 
-function startOfCurrentMonth(): string {
-  const now = new Date();
-  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
-}
-
 function estimateTokens(characters: number): number {
   return Math.max(0, Math.ceil(characters / 4));
 }
@@ -286,10 +293,11 @@ function weightedTokens(tokens: number, model: string): number {
   return tokens * weight;
 }
 
-function releaseReservation(permit: AiUsagePermit): void {
-  if (permit.reservationId && !permit.reservationReleased) {
-    stopRenewal(permit, permit.reservationId);
-    permit.db.releaseAiUsageReservation(permit.reservationId);
-    permit.reservationReleased = true;
-  }
+async function releaseReservation(permit: AiUsagePermit): Promise<void> {
+  const id = requestHold(permit);
+  if (!id) return;
+  markRequestHoldReleased(permit);
+  await permit.usage.release(id).catch(() => {
+    console.warn('[AI usage] A quota hold could not be released. It expires within five minutes.');
+  });
 }

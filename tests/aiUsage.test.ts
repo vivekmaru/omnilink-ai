@@ -3,10 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OmniLinkDB } from '../server/db';
+import { SqliteAiUsageStore } from '../server/storage/aiUsage';
 import {
   createAiAdmissionMiddleware,
   createServiceAiPermit,
-  assertAiQuota,
   beginAiProviderAttempt,
   AiQuotaExceededError,
   recordAiProviderAttempt,
@@ -43,8 +43,20 @@ const context: RequestContext = {
   mode: 'multi-user',
 };
 
+/** Run the admission check until it answers with a status or lets the request through. */
+function admit(runtime: RuntimeConfig, db: OmniLinkDB, request: any): Promise<number | 'admitted'> {
+  return new Promise((resolve, reject) => {
+    const response: any = {
+      statusCode: 200,
+      status(code: number) { this.statusCode = code; return this; },
+      json() { resolve(this.statusCode); return this; },
+    };
+    createAiAdmissionMiddleware(runtime, new SqliteAiUsageStore(db))(request, response, (error?: unknown) => (error ? reject(error) : resolve('admitted')));
+  });
+}
+
 describe('AI quota admission and accounting', () => {
-  it.each(['/api/ai/ask', '/API/SHARE/QUICK/'])('denies exhausted requests to %s before the provider path runs', (path) => {
+  it.each(['/api/ai/ask', '/API/SHARE/QUICK/'])('denies exhausted requests to %s before the provider path runs', async (path) => {
     const db = database();
     db.ensureWorkspace('workspace-1');
     db.recordAiUsage({
@@ -57,11 +69,7 @@ describe('AI quota admission and accounting', () => {
       serviceTokenScopes: ['repository:write', 'ai:execute'], get: () => undefined,
     };
     request.endpointPolicy = classifyEndpointPolicy(request);
-    const response: any = { statusCode: 200, status(code: number) { this.statusCode = code; return this; }, json() { return this; } };
-    const providerPath = vi.fn();
-    createAiAdmissionMiddleware(runtime, db)(request, response, providerPath);
-    expect(response.statusCode).toBe(429);
-    expect(providerPath).not.toHaveBeenCalled();
+    expect(await admit(runtime, db, request)).toBe(429);
   });
 
   it.each([
@@ -73,7 +81,7 @@ describe('AI quota admission and accounting', () => {
     ['POST', '/API/RSS/FEEDS/123/SYNC/'],
     ['POST', '/API/RSS/OPML/IMPORT/'],
     ['POST', '/API/AI/EMBEDDINGS/REINDEX/'],
-  ])('requires ai:execute in addition to the repository scope for %s %s', (method, path) => {
+  ])('requires ai:execute in addition to the repository scope for %s %s', async (method, path) => {
     const db = database();
     db.ensureWorkspace('workspace-1');
     const runtime = { mode: 'multi-user', quotaMonthlyUnits: 1000 } as RuntimeConfig;
@@ -82,14 +90,11 @@ describe('AI quota admission and accounting', () => {
       securityContext: context, serviceTokenScopes: ['repository:write', 'repository:admin'], get: () => undefined,
     };
     request.endpointPolicy = classifyEndpointPolicy(request);
-    const response: any = { statusCode: 200, status(code: number) { this.statusCode = code; return this; }, json() { return this; } };
-    const next = vi.fn();
-    createAiAdmissionMiddleware(runtime, db)(request, response, next);
-    expect(response.statusCode).toBe(403);
-    expect(next).not.toHaveBeenCalled();
+    const answer = await admit(runtime, db, request);
+    expect(answer).toBe(403);
   });
 
-  it('allows repository-only link saves when AI extraction is disabled', () => {
+  it('allows repository-only link saves when AI extraction is disabled', async () => {
     const db = database();
     db.ensureWorkspace('workspace-1');
     const runtime = { mode: 'multi-user', quotaMonthlyUnits: 1 } as RuntimeConfig;
@@ -97,14 +102,11 @@ describe('AI quota admission and accounting', () => {
       path: '/api/links', method: 'POST', body: { url: 'https://example.test', autoAiExtract: false }, endpointPolicy: 'repository:write',
       securityContext: context, serviceTokenScopes: ['repository:write'], get: () => undefined,
     };
-    const response: any = { statusCode: 200, status(code: number) { this.statusCode = code; return this; }, json() { return this; } };
-    const next = vi.fn();
-    createAiAdmissionMiddleware(runtime, db)(request, response, next);
-    expect(response.statusCode).toBe(200);
-    expect(next).toHaveBeenCalledOnce();
+    const answer = await admit(runtime, db, request);
+    expect(answer).toBe('admitted');
   });
 
-  it('does not charge or block read-only AI status endpoints', () => {
+  it('does not charge or block read-only AI status endpoints', async () => {
     const db = database();
     db.ensureWorkspace('workspace-1');
     db.recordAiUsage({
@@ -116,20 +118,17 @@ describe('AI quota admission and accounting', () => {
       path: '/api/ai/usage', method: 'GET', body: {}, endpointPolicy: 'ai:execute',
       securityContext: context, serviceTokenScopes: ['ai:execute'], get: () => undefined,
     };
-    const response: any = { statusCode: 200, status(code: number) { this.statusCode = code; return this; }, json() { return this; } };
-    const next = vi.fn();
-    createAiAdmissionMiddleware(runtime, db)(request, response, next);
-    expect(response.statusCode).toBe(200);
-    expect(next).toHaveBeenCalledOnce();
+    const answer = await admit(runtime, db, request);
+    expect(answer).toBe('admitted');
   });
 
   it('records retries and fallbacks as separate provider attempts', async () => {
     const db = database();
     db.ensureWorkspace('workspace-1');
-    const permit = createServiceAiPermit(context, db, 'mcp-synthesis', 'mcp', 1000, 10);
+    const permit = await createServiceAiPermit(context, new SqliteAiUsageStore(db), 'mcp-synthesis', 'mcp', 1000, 10);
     await runWithAiUsagePermit(permit, async () => {
-      recordAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40, status: 'failed', attempt: 1 });
-      recordAiProviderAttempt({ model: 'gemini-flash-lite', inputCharacters: 40, outputCharacters: 20, status: 'completed', attempt: 2 });
+      await recordAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40, status: 'failed', attempt: 1 });
+      await recordAiProviderAttempt({ model: 'gemini-flash-lite', inputCharacters: 40, outputCharacters: 20, status: 'completed', attempt: 2 });
     });
     const records = db.getAiUsage('workspace-1').filter((record) => record.status !== 'released');
     expect(records).toHaveLength(2);
@@ -152,12 +151,12 @@ describe('AI quota admission and accounting', () => {
   it('admits each provider attempt atomically before the provider call', async () => {
     const db = database();
     db.ensureWorkspace('workspace-1');
-    const permit = createServiceAiPermit(context, db, 'qa', 'mcp', 10, 1);
+    const permit = await createServiceAiPermit(context, new SqliteAiUsageStore(db), 'qa', 'mcp', 10, 1);
     await runWithAiUsagePermit(permit, async () => {
-      const reservation = beginAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40 });
+      const reservation = await beginAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40 });
       expect(reservation).toBeTruthy();
-      expect(() => beginAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 4 })).toThrow(AiQuotaExceededError);
-      recordAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40, outputCharacters: 0, status: 'completed', attempt: 1, reservationId: reservation });
+      await expect(beginAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 4 })).rejects.toThrow(AiQuotaExceededError);
+      await recordAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40, outputCharacters: 0, status: 'completed', attempt: 1, reservationId: reservation });
     });
     expect(db.getAiUsageTotal('workspace-1', new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1)).toISOString())).toBe(10);
   });
@@ -165,22 +164,21 @@ describe('AI quota admission and accounting', () => {
   it('frees failed attempt reservations for retries but still blocks concurrent oversubscription', async () => {
     const db = database();
     db.ensureWorkspace('workspace-1');
-    const permit = createServiceAiPermit(context, db, 'qa', 'test', 10, 1);
+    const permit = await createServiceAiPermit(context, new SqliteAiUsageStore(db), 'qa', 'test', 10, 1);
     await runWithAiUsagePermit(permit, async () => {
-      const first = beginAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40 });
-      expect(() => assertAiQuota(context, db, 10)).toThrow('quota exhausted');
-      expect(() => createServiceAiPermit(context, db, 'qa', 'test', 10, 1)).toThrow(AiQuotaExceededError);
-      recordAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40, status: 'failed', attempt: 1, reservationId: first });
-      const retry = beginAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40 });
-      recordAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40, status: 'completed', attempt: 2, reservationId: retry });
+      const first = await beginAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40 });
+      await expect(createServiceAiPermit(context, new SqliteAiUsageStore(db), 'qa', 'test', 10, 1)).rejects.toThrow(AiQuotaExceededError);
+      await recordAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40, status: 'failed', attempt: 1, reservationId: first });
+      const retry = await beginAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40 });
+      await recordAiProviderAttempt({ model: 'gemini-flash', inputCharacters: 40, status: 'completed', attempt: 2, reservationId: retry });
     });
     const since = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 1)).toISOString();
     expect(db.getAiUsageTotal('workspace-1', since)).toBe(10);
     expect(db.getAiUsageCommittedTotal('workspace-1', since)).toBe(10);
-    expect(() => createServiceAiPermit(context, db, 'qa', 'test', 10, 1)).toThrow(AiQuotaExceededError);
+    await expect(createServiceAiPermit(context, new SqliteAiUsageStore(db), 'qa', 'test', 10, 1)).rejects.toThrow(AiQuotaExceededError);
   });
 
-  it('aggregates the whole UTC month but only loads the latest 30 completed or failed attempts', () => {
+  it('aggregates the whole UTC month but only loads the latest 30 completed or failed attempts', async () => {
     const db = database();
     const workspaceId = 'workspace-1';
     db.ensureWorkspace(workspaceId);
@@ -195,7 +193,7 @@ describe('AI quota admission and accounting', () => {
     db.recordAiUsage({ ...base, id: 'reserved', status: 'reserved' });
     db.recordAiUsage({ ...base, id: 'future', status: 'completed', createdAt: '2027-01-01T00:00:00.000Z' });
     const ledger = vi.spyOn(db, 'getAiUsage');
-    const stats = getPersistedOrchestratorStats(db, workspaceId, ModelOrchestrator.getStats(googleConfig), new Date('2026-12-12T00:00:00.000Z'));
+    const stats = await getPersistedOrchestratorStats(new SqliteAiUsageStore(db), workspaceId, ModelOrchestrator.getStats(googleConfig), new Date('2026-12-12T00:00:00.000Z'));
     expect(ledger).not.toHaveBeenCalled();
     expect(stats).toMatchObject({ totalRequests: 40, failureCount: 20, successCount: 20,
       modelBreakdown: { [model]: 40 }, taskBreakdown: { qa: 40 } });
@@ -204,7 +202,7 @@ describe('AI quota admission and accounting', () => {
     expect(stats.recentLogs[0].tokenEstimate).toBe(15);
   });
 
-  it('persists monthly quota and scoped attempt stats across reopening SQLite', () => {
+  it('persists monthly quota and scoped attempt stats across reopening SQLite', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnilink-restart-'));
     const file = path.join(dir, 'usage.db');
     let db = new OmniLinkDB(file);
@@ -232,11 +230,11 @@ describe('AI quota admission and accounting', () => {
     catalog.activeModels[0].usageCount = 99;
     catalog.activeModels[0].status = 'degraded';
     catalog.activeModels[0].estimatedCostUsd = 12;
-    const stats = getPersistedOrchestratorStats(db, 'workspace-1', catalog);
+    const stats = await getPersistedOrchestratorStats(new SqliteAiUsageStore(db), 'workspace-1', catalog);
     expect(stats).toMatchObject({ totalRequests: 2, successCount: 1, failureCount: 1, totalEstimatedCostUsd: 0, avgLatencyMs: 0, modelBreakdown: { 'gemini-3.7-flash': 2 }, taskBreakdown: { qa: 2 } });
     expect(stats.recentLogs.map((log) => log.id).sort()).toEqual(['completed', 'failed']);
     expect(stats.recentLogs.every((log) => log.targetUrlOrPrompt === '[redacted]')).toBe(true);
-    const empty = getPersistedOrchestratorStats(db, 'empty', catalog);
+    const empty = await getPersistedOrchestratorStats(new SqliteAiUsageStore(db), 'empty', catalog);
     expect(empty).toMatchObject({ totalRequests: 0, successCount: 0, failureCount: 0, recentLogs: [], modelBreakdown: {}, totalEstimatedCostUsd: 0 });
     expect(empty.activeModels.every((model) => model.usageCount === 0 && model.estimatedCostUsd === 0)).toBe(true);
     expect(empty.activeModels.every((model) => model.status === 'standby')).toBe(true);
@@ -248,12 +246,12 @@ describe('AI quota admission and accounting', () => {
     db.ensureWorkspace('workspace-1');
     const engine = new HybridSearchEngine(db);
     const provider = fakeEmbedder('gemini-embedding-001', vi.fn(), vi.fn());
-    const permit = createServiceAiPermit(context, db, 'embedding-query', 'test', 1, 1);
+    const permit = await createServiceAiPermit(context, new SqliteAiUsageStore(db), 'embedding-query', 'test', 1, 1);
     await expect(runWithAiUsagePermit(permit, () => engine.search('query requiring tokens', provider, {}, 'workspace-1')))
       .rejects.toBeInstanceOf(AiQuotaExceededError);
     expect(provider.embed).not.toHaveBeenCalled();
 
-    const indexingPermit = createServiceAiPermit(context, db, 'embedding-indexing', 'test', 1, 1);
+    const indexingPermit = await createServiceAiPermit(context, new SqliteAiUsageStore(db), 'embedding-indexing', 'test', 1, 1);
     await expect(runWithAiUsagePermit(indexingPermit, () => engine.indexLink({
       id: 'link-1', url: 'https://example.test', title: 'A sufficiently long title', description: '', platform: 'article',
       category: 'Dev & Tech', tags: [], summary: { tldr: 'Summary', keyTakeaways: [] }, notes: '', isFavorite: false,
@@ -278,7 +276,7 @@ describe('AI quota admission and accounting', () => {
     });
     const ai = createAiRuntime(config, () => ({ languageModel: () => model }));
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const permit = createServiceAiPermit(context, db, 'auto-tag', 'test', 1000, 1);
+    const permit = await createServiceAiPermit(context, new SqliteAiUsageStore(db), 'auto-tag', 'test', 1000, 1);
 
     const result = await runWithAiUsagePermit(permit, () =>
       ModelOrchestrator.executeStructuredPrompt(ai, { taskType: 'auto_tagging' }, 'Tag this bookmark', AutoTagSchema));
@@ -305,7 +303,7 @@ describe('AI quota admission and accounting', () => {
       generator: { generate: vi.fn(async () => { throw errors.shift(); }) },
     } as any;
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const permit = createServiceAiPermit(context, db, 'auto-tag', 'test', 100_000, 1);
+    const permit = await createServiceAiPermit(context, new SqliteAiUsageStore(db), 'auto-tag', 'test', 100_000, 1);
 
     // The reasoning chain is Sonnet then Haiku: the timeout falls back, the 401 ends the chain.
     await runWithAiUsagePermit(permit, () =>
@@ -327,7 +325,7 @@ describe('AI quota admission and accounting', () => {
     const timeout = Object.assign(new Error('aborted'), { name: 'TimeoutError' });
     const embedder = fakeEmbedder('openai:text-embedding-3-small', async () => { throw timeout; });
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const permit = createServiceAiPermit(context, db, 'embedding-query', 'test', 1000, 1);
+    const permit = await createServiceAiPermit(context, new SqliteAiUsageStore(db), 'embedding-query', 'test', 1000, 1);
 
     await runWithAiUsagePermit(permit, () => engine.generateEmbedding('a query worth embedding', embedder));
 
@@ -341,11 +339,11 @@ describe('AI quota admission and accounting', () => {
   it('weights the default Gemini models by their relative price', async () => {
     const db = database();
     db.ensureWorkspace('workspace-1');
-    const permit = createServiceAiPermit(context, db, 'weights', 'test', 100_000, 1);
+    const permit = await createServiceAiPermit(context, new SqliteAiUsageStore(db), 'weights', 'test', 100_000, 1);
     await runWithAiUsagePermit(permit, async () => {
       for (const model of ['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']) {
-        const reservationId = beginAiProviderAttempt({ model, inputCharacters: 400 });
-        recordAiProviderAttempt({ model, inputCharacters: 400, status: 'completed', attempt: 1, reservationId });
+        const reservationId = await beginAiProviderAttempt({ model, inputCharacters: 400 });
+        await recordAiProviderAttempt({ model, inputCharacters: 400, status: 'completed', attempt: 1, reservationId });
       }
     });
 
@@ -354,7 +352,7 @@ describe('AI quota admission and accounting', () => {
     expect(units).toEqual({ 'gemini-helium': 200, 'gemini-3.5-flash-lite': 50, 'gemini-3.1-flash-lite': 50 });
   });
 
-  it('charges a billed failure but reports it as a failure', () => {
+  it('charges a billed failure but reports it as a failure', async () => {
     const db = database();
     db.ensureWorkspace('workspace-1');
     const base = { actorId: 'service-1', workspaceId: 'workspace-1', operation: 'qa', model: 'gemini-helium', source: 'test',
@@ -367,10 +365,25 @@ describe('AI quota admission and accounting', () => {
     const since = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
     expect(db.getAiUsageBalance('workspace-1', since).used).toBe(50);
 
-    const stats = getPersistedOrchestratorStats(db, 'workspace-1', ModelOrchestrator.getStats(googleConfig));
+    const stats = await getPersistedOrchestratorStats(new SqliteAiUsageStore(db), 'workspace-1', ModelOrchestrator.getStats(googleConfig));
     expect(stats).toMatchObject({ totalRequests: 6, successCount: 1, failureCount: 5 });
     expect(stats.activeModels.find((item) => item.id === 'gemini-helium')?.status).toBe('degraded');
     const billed = stats.recentLogs.find((log) => log.id === 'billed-0');
     expect(billed).toMatchObject({ success: false, error: 'Provider attempt failed.' });
+  });
+
+  it('keeps a paid reply, and does not pay twice, when the usage record fails', async () => {
+    const db = database();
+    db.ensureWorkspace('workspace-1');
+    const usage = new SqliteAiUsageStore(db);
+    usage.record = () => Promise.reject(new Error('connection lost'));
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const generate = vi.fn(async () => ({ text: '{}', data: { tags: ['a'] } }));
+    const config = resolveAiConfig({ OMNILINK_AI_PROVIDER: 'anthropic', ANTHROPIC_API_KEY: 'k' })!;
+    const result = await runWithAiUsagePermit(await createServiceAiPermit(context, usage, 'auto-tag', 'test', 1000, 1), () =>
+      ModelOrchestrator.executeStructuredPrompt({ config, embedder: null, generator: { generate } } as any, { taskType: 'auto_tagging' }, 'Tag this'));
+    expect(result.data).toEqual({ tags: ['a'] });
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(errors).toHaveBeenCalledWith(expect.stringContaining('could not be recorded'));
   });
 });

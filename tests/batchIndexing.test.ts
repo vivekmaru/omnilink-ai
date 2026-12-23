@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EMBEDDING_BATCH } from '../server/ai/providers';
 import { AiQuotaExceededError, createServiceAiPermit, runWithAiUsagePermit } from '../server/aiUsage';
 import { LOCAL_WORKSPACE_ID, OmniLinkDB } from '../server/db';
+import { SqliteAiUsageStore } from '../server/storage/aiUsage';
 import { HybridSearchEngine } from '../server/hybridSearch';
 import type { LinkItem } from '../src/types';
 import { fakeEmbedder } from './fakeEmbedder';
@@ -231,7 +232,7 @@ describe('batched indexing', () => {
     db.ensureWorkspace('w');
     add(60, '', 'w');
     const context = { actor: { id: 's', kind: 'service' }, workspace: { id: 'w', role: 'owner' }, authMethod: 'service-token', mode: 'multi-user' } as const;
-    const permit = createServiceAiPermit(context, db, 'embedding-indexing', 'test', 100_000, 1);
+    const permit = await createServiceAiPermit(context, new SqliteAiUsageStore(db), 'embedding-indexing', 'test', 100_000, 1);
     const sent: number[] = [];
     await runWithAiUsagePermit(permit, () => engine.runBackgroundIndexing(fakeEmbedder('m', vi.fn(), async (texts) => {
       sent.push(texts.join('').length);
@@ -250,7 +251,7 @@ describe('batched indexing', () => {
     db.ensureWorkspace('w');
     add(3, '', 'w');
     const context = { actor: { id: 's', kind: 'service' }, workspace: { id: 'w', role: 'owner' }, authMethod: 'service-token', mode: 'multi-user' } as const;
-    const permit = createServiceAiPermit(context, db, 'embedding-indexing', 'test', 100_000, 1);
+    const permit = await createServiceAiPermit(context, new SqliteAiUsageStore(db), 'embedding-indexing', 'test', 100_000, 1);
     await runWithAiUsagePermit(permit, () => engine.runBackgroundIndexing(
       fakeEmbedder('m', async (text) => vectorFor(text), embedMany as () => Promise<number[][]>), 'w'));
     expect(db.getAiUsage('w').map((row) => row.status).filter((status) => status !== 'released').sort()).toEqual(['completed', 'completed', 'completed', expected].sort());
@@ -261,7 +262,7 @@ describe('batched indexing', () => {
     add(10, '', 'w');
     const context = { actor: { id: 's', kind: 'service' }, workspace: { id: 'w', role: 'owner' }, authMethod: 'service-token', mode: 'multi-user' } as const;
     const perLink = Math.ceil(HybridSearchEngine.formatLinkForEmbedding(db.getLinkById('l0', 'w')!).length / 4);
-    const permit = createServiceAiPermit(context, db, 'embedding-indexing', 'test', perLink * 4, 1);
+    const permit = await createServiceAiPermit(context, new SqliteAiUsageStore(db), 'embedding-indexing', 'test', perLink * 4, 1);
     const embedMany = vi.fn();
     await expect(runWithAiUsagePermit(permit, () => engine.runBackgroundIndexing(
       fakeEmbedder('m', async (text) => vectorFor(text), embedMany), 'w'))).rejects.toThrow(AiQuotaExceededError);
@@ -277,7 +278,7 @@ describe('batched indexing', () => {
     const link = db.getLinkById('l0', 'w')!;
     const units = Math.ceil(HybridSearchEngine.formatLinkForEmbedding(link).length / 4);
     const embed = vi.fn(async () => { db.updateLink('l0', { notes: 'edited' }, 'w'); return [1]; });
-    const run = (quota: number) => runWithAiUsagePermit(createServiceAiPermit(context, db, 'embedding-indexing', 'test', quota, 1),
+    const run = async (quota: number) => runWithAiUsagePermit(await createServiceAiPermit(context, new SqliteAiUsageStore(db), 'embedding-indexing', 'test', quota, 1),
       () => engine.indexLink(link, fakeEmbedder('m', embed), 'w'));
     await expect(run(units - 1)).rejects.toThrow(AiQuotaExceededError);
     expect(embed).not.toHaveBeenCalled();

@@ -3,7 +3,8 @@ import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mc
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { LOCAL_WORKSPACE_ID, omniDb } from './db.js';
-import { SqliteAccountStore } from './storage/accounts';
+import { SqliteAccountStore } from './storage/accounts.js';
+import { SqliteAiUsageStore } from './storage/aiUsage.js';
 import { hybridSearchEngine } from './hybridSearch.js';
 import { configuredAi, setAiSettingsSource } from './ai/index.js';
 import { loadAiSettings } from './aiSettingsRoutes.js';
@@ -105,9 +106,9 @@ export async function createOmniLinkMcpServer(options: OmniLinkMcpServerOptions 
   };
   const withAi = async <T>(operation: string, inputCharacters: number, action: () => Promise<T>): Promise<T> => {
     await requireScope('ai:execute');
-    const permit = createServiceAiPermit(
+    const permit = await createServiceAiPermit(
       mcpContext,
-      omniDb,
+      new SqliteAiUsageStore(omniDb),
       operation,
       'mcp',
       Number(process.env.OMNILINK_AI_QUOTA_MONTHLY_UNITS),

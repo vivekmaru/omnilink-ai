@@ -166,7 +166,7 @@ export class HybridSearchEngine {
     usable: (value: T) => boolean,
   ): Promise<{ value?: T; error?: unknown }> {
     const attempt = { model: embedder.model, inputCharacters };
-    const reservationId = beginAiProviderAttempt(attempt);
+    const reservationId = await beginAiProviderAttempt(attempt);
     let value: T | undefined;
     let error: unknown;
     let replied = false;
@@ -180,7 +180,7 @@ export class HybridSearchEngine {
     } finally {
       // A timed-out call or an unusable reply was probably still billed; charge its input.
       const status = value !== undefined ? 'completed' : replied || wasProbablyBilled(error) ? 'failed_billed' : 'failed';
-      recordAiProviderAttempt({ ...attempt, status, attempt: 1, reservationId });
+      await recordAiProviderAttempt({ ...attempt, status, attempt: 1, reservationId });
     }
     return { value, error };
   }

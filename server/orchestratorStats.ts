@@ -1,16 +1,16 @@
-import type { OmniLinkDB } from './db';
+import type { AiUsageStore } from './storage/aiUsage';
 import type { ModelOrchestratorStats, OrchestrationExecutionTelemetry } from '../src/types';
 
 /** Monthly workspace attempts survive restarts and never fall back to shared logs. */
-export function getPersistedOrchestratorStats(
-  db: OmniLinkDB,
+export async function getPersistedOrchestratorStats(
+  usage: AiUsageStore,
   workspaceId: string,
   catalog: ModelOrchestratorStats,
   now = new Date(),
-): ModelOrchestratorStats {
+): Promise<ModelOrchestratorStats> {
   const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
   const nextMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)).toISOString();
-  const { groups, recent } = db.getAiAttemptStats(workspaceId, monthStart, nextMonth);
+  const { groups, recent } = await usage.getAttemptStats(workspaceId, monthStart, nextMonth);
   const modelBreakdown: Record<string, number> = Object.create(null);
   const taskBreakdown: Record<string, number> = Object.create(null);
   const failures: Record<string, number> = Object.create(null);

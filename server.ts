@@ -42,6 +42,7 @@ import { describeUnsafeRemoteWarning, loadRuntimeConfig } from './server/runtime
 import { asyncHandler, asyncRoutes } from './server/asyncRoutes';
 import { createAuthStack } from './server/auth/http';
 import { SqliteAccountStore } from './server/storage/accounts';
+import { SqliteAiUsageStore } from './server/storage/aiUsage';
 import { createLocalRequestGuard } from './server/localRequestGuard';
 import { AiQuotaExceededError, createAiAdmissionMiddleware, currentAiUsagePermit } from './server/aiUsage';
 
@@ -49,6 +50,7 @@ dotenv.config();
 
 const app = express();
 const routes = asyncRoutes(app);
+const aiUsage = new SqliteAiUsageStore(omniDb);
 const runtimeConfig = loadRuntimeConfig();
 const authStackPromise = createAuthStack(runtimeConfig, new SqliteAccountStore(omniDb));
 // In multi-user mode the operator's environment decides, not a saved choice.
@@ -92,7 +94,7 @@ app.use(asyncHandler(async (req, res, next) => {
   };
   run();
 }));
-app.use(createAiAdmissionMiddleware(runtimeConfig, omniDb));
+app.use(createAiAdmissionMiddleware(runtimeConfig, aiUsage));
 
 app.use('/api/settings/ai', createAiSettingsRouter({
   db: omniDb,
@@ -1203,14 +1205,14 @@ Allowed Categories: Dev & Tech, AI & Machine Learning, Design & UI, Reddit Discu
 });
 
 // GET /api/ai/orchestrator-stats - Real-time Model Routing & Telemetry Stats
-routes.get('/api/ai/orchestrator-stats', (req, res) => {
+routes.get('/api/ai/orchestrator-stats', async (req, res) => {
   try {
     const liveStats = ModelOrchestrator.getStats(configuredAi()?.config ?? null);
     // Local mode does not record quota attempts. Multi-user telemetry must
     // always come from the current workspace, including an empty history.
     const stats = runtimeConfig.mode === 'local'
       ? liveStats
-      : getPersistedOrchestratorStats(omniDb, workspaceFor(req), liveStats);
+      : await getPersistedOrchestratorStats(aiUsage, workspaceFor(req), liveStats);
     res.json({ success: true, stats });
   } catch (err: any) {
     res.status(500).json({ error: err.message || 'Failed to fetch orchestrator stats' });
@@ -1218,13 +1220,13 @@ routes.get('/api/ai/orchestrator-stats', (req, res) => {
 });
 
 // GET /api/ai/usage - Current workspace's monthly AI allowance.
-routes.get('/api/ai/usage', (req, res) => {
+routes.get('/api/ai/usage', async (req, res) => {
   try {
     const workspaceId = workspaceFor(req);
     const now = new Date();
     const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
     const resetAt = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
-    const { used, reserved } = omniDb.getAiUsageBalance(workspaceId, monthStart.toISOString());
+    const { used, reserved } = await aiUsage.getBalance(workspaceId, monthStart.toISOString());
     const limit = runtimeConfig.mode === 'local' ? null : runtimeConfig.quotaMonthlyUnits;
     res.json({
       used,

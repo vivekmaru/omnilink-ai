@@ -396,7 +396,7 @@ export class ModelOrchestrator {
         const remainingMs = ORCHESTRATION_DEADLINE_MS - (Date.now() - startTime);
         if (remainingMs < MIN_ATTEMPT_MS) break;
         try {
-          attemptReservationId = beginAiProviderAttempt({ model: currentModel, inputCharacters: prompt.length });
+          attemptReservationId = await beginAiProviderAttempt({ model: currentModel, inputCharacters: prompt.length });
           attemptedModel = currentModel;
           const result = await ai.generator.generate<T>({
             model: current,
@@ -408,7 +408,7 @@ export class ModelOrchestrator {
           });
           const rawText = result.text || null;
           providerCompleted = true;
-          recordAiProviderAttempt({
+          await recordAiProviderAttempt({
             model: currentModel,
             inputCharacters: prompt.length,
             outputCharacters: rawText?.length || 0,
@@ -449,7 +449,7 @@ export class ModelOrchestrator {
           if (err instanceof AiQuotaExceededError) throw err;
           if (!providerCompleted) {
             const billed = billedOutputCharacters(err, limitRole);
-            recordAiProviderAttempt({
+            await recordAiProviderAttempt({
               model: currentModel,
               inputCharacters: prompt.length,
               ...(billed !== null ? { outputCharacters: billed } : {}),
